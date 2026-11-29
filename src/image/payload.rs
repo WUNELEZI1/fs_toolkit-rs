@@ -1,0 +1,649 @@
+//! Android / ChromeOS OTA `payload.bin` 解析与分区提取，零第三方依赖。
+//!
+//! 权威格式来源：AOSP `system/update_engine/update_metadata.proto`（`CrAU`）。
+//! 本模块实现「读」侧：
+//! - 自研 protobuf wire decoder（varint / fixed64 / length-delimited / fixed32）。
+//! - 解析 header（magic/version/manifest_size/signature_size）与 DeltaArchiveManifest。
+//! - 从 blobs 区按 InstallOperation 提取分区镜像（REPLACE/REPLACE_XZ/REPLACE_BZ/ZERO）。
+//! - 可选 SHA256 校验（复用 crate::image::sha256）。
+//!
+//! 不依赖 google/protobuf runtime，不整包驻留内存：调用方持有 `RandomRead`，
+//! 仅 manifest（通常 < 1MiB）与单个目标分区驻留。
+//!
+//! 布局：
+//! ```text
+//! "CrAU" | file_format_version:u64BE | manifest_size:u64BE
+//!        | [v>=2] metadata_signature_size:u32BE
+//!        | manifest[manifest_size] (protobuf DeltaArchiveManifest)
+//!        | metadata_signature_message[metadata_signature_size]
+//!        | blobs[]  (operations[i].data_offset 指向这里，相对整个 payload 文件)
+//! ```
+
+use crate::error::{Error, Result};
+use crate::image::sha256::digest as sha256;
+use crate::io::RandomRead;
+
+const PAYLOAD_MAGIC: &[u8; 4] = b"CrAU";
+
+// ---- protobuf wire decoder -------------------------------------------------
+
+/// 一个 protobuf 字段：字段号、wire type 与原始值。
+/// Fixed64/Fixed32 的 payload 值由 pb_parse 消费，生产路径不直接读取字段值，
+/// 但保留完整 wire type 支持（protobuf 规范要求）。
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+enum Field {
+    Varint(u64),
+    Fixed64(u64),
+    Len(Vec<u8>),
+    Fixed32(u32),
+}
+
+#[derive(Debug, Clone)]
+struct PbField {
+    num: u32,
+    val: Field,
+}
+
+/// 最小 protobuf 解析器：输入一段 length-delimited message，返回字段列表。
+/// 支持 wire type 0/1/2/5；wire 3/4（group）明确报错，不静默跳过。
+fn pb_parse(buf: &[u8]) -> Result<Vec<PbField>> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < buf.len() {
+        let (key, n) = read_varint(buf, i)?;
+        i = n;
+        let num = (key >> 3) as u32;
+        let wt = (key & 7) as u8;
+        if num == 0 {
+            return Err(Error::msg("protobuf 字段号 0 非法"));
+        }
+        let val = match wt {
+            0 => {
+                let (v, n2) = read_varint(buf, i)?;
+                i = n2;
+                Field::Varint(v)
+            }
+            1 => {
+                if i + 8 > buf.len() {
+                    return Err(Error::msg("protobuf fixed64 截断"));
+                }
+                let v = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
+                i += 8;
+                Field::Fixed64(v)
+            }
+            2 => {
+                let (len, n2) = read_varint(buf, i)?;
+                i = n2;
+                let len = usize::try_from(len).map_err(|_| Error::msg("protobuf 长度溢出 usize"))?;
+                if i + len > buf.len() {
+                    return Err(Error::msg("protobuf length-delimited 截断"));
+                }
+                let v = buf[i..i + len].to_vec();
+                i += len;
+                Field::Len(v)
+            }
+            5 => {
+                if i + 4 > buf.len() {
+                    return Err(Error::msg("protobuf fixed32 截断"));
+                }
+                let v = u32::from_le_bytes(buf[i..i + 4].try_into().unwrap());
+                i += 4;
+                Field::Fixed32(v)
+            }
+            _ => return Err(Error::msg(format!("不支持的 protobuf wire type {wt}"))),
+        };
+        out.push(PbField { num, val });
+    }
+    Ok(out)
+}
+
+fn read_varint(buf: &[u8], mut i: usize) -> Result<(u64, usize)> {
+    let mut v = 0u64;
+    let mut shift = 0;
+    while i < buf.len() && shift < 64 {
+        let b = buf[i];
+        i += 1;
+        v |= ((b & 0x7F) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Ok((v, i));
+        }
+        shift += 7;
+    }
+    Err(Error::msg("protobuf varint 未终止"))
+}
+
+fn f_varint(f: &PbField) -> u64 {
+    match f.val {
+        Field::Varint(v) => v,
+        _ => 0,
+    }
+}
+
+fn f_bytes(f: &PbField) -> Vec<u8> {
+    match &f.val {
+        Field::Len(v) => v.clone(),
+        _ => Vec::new(),
+    }
+}
+
+fn field(fields: &[PbField], num: u32) -> Option<&PbField> {
+    fields.iter().find(|f| f.num == num)
+}
+
+fn all_fields(fields: &[PbField], num: u32) -> impl Iterator<Item = &PbField> + '_ {
+    fields.iter().filter(move |f| f.num == num)
+}
+
+// ---- manifest 数据结构 -----------------------------------------------------
+
+/// Extent：start_block / num_blocks（块号，块大小见 Manifest::block_size）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Extent {
+    pub start_block: u64,
+    pub num_blocks: u64,
+}
+
+impl Extent {
+    fn parse(buf: &[u8]) -> Result<Self> {
+        let f = pb_parse(buf)?;
+        Ok(Self {
+            start_block: field(&f, 1).map(f_varint).unwrap_or(0),
+            num_blocks: field(&f, 2).map(f_varint).unwrap_or(0),
+        })
+    }
+    fn byte_len(&self, bs: u64) -> u64 {
+        self.num_blocks.saturating_mul(bs)
+    }
+    /// 稀疏洞哨兵：start_block == u64::MAX。
+    fn is_sparse(&self) -> bool {
+        self.start_block == u64::MAX
+    }
+}
+
+/// InstallOperation.Type（AOSP update_metadata.proto）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum OpType {
+    Replace = 0,
+    ReplaceBz = 1,
+    Move = 2,
+    Bsdiff = 3,
+    SourceCopy = 4,
+    SourceBsdiff = 5,
+    Zero = 6,
+    Discard = 7,
+    ReplaceXz = 8,
+    Puffdiff = 9,
+    BrotliBsdiff = 10,
+    Zucchini = 11,
+    Lz4DiffBsdiff = 12,
+    Lz4DiffPuffdiff = 13,
+    Zstd = 14, // 社区/厂商扩展 REPLACE_ZSTD
+    Unknown(u32),
+}
+
+impl OpType {
+    fn from_u32(v: u32) -> Self {
+        match v {
+            0 => Self::Replace,
+            1 => Self::ReplaceBz,
+            2 => Self::Move,
+            3 => Self::Bsdiff,
+            4 => Self::SourceCopy,
+            5 => Self::SourceBsdiff,
+            6 => Self::Zero,
+            7 => Self::Discard,
+            8 => Self::ReplaceXz,
+            9 => Self::Puffdiff,
+            10 => Self::BrotliBsdiff,
+            11 => Self::Zucchini,
+            12 => Self::Lz4DiffBsdiff,
+            13 => Self::Lz4DiffPuffdiff,
+            14 => Self::Zstd,
+            n => Self::Unknown(n),
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Replace => "REPLACE",
+            Self::ReplaceBz => "REPLACE_BZ",
+            Self::Move => "MOVE",
+            Self::Bsdiff => "BSDIFF",
+            Self::SourceCopy => "SOURCE_COPY",
+            Self::SourceBsdiff => "SOURCE_BSDIFF",
+            Self::Zero => "ZERO",
+            Self::Discard => "DISCARD",
+            Self::ReplaceXz => "REPLACE_XZ",
+            Self::Puffdiff => "PUFFDIFF",
+            Self::BrotliBsdiff => "BROTLI_BSDIFF",
+            Self::Zucchini => "ZUCCHINI",
+            Self::Lz4DiffBsdiff => "LZ4DIFF_BSDIFF",
+            Self::Lz4DiffPuffdiff => "LZ4DIFF_PUFFDIFF",
+            Self::Zstd => "ZSTD",
+            Self::Unknown(_) => "UNKNOWN",
+        }
+    }
+}
+
+/// 一个安装操作：类型、blob 偏移/长度、目标 extent、可选 SHA256。
+#[derive(Debug, Clone)]
+pub struct InstallOp {
+    pub ty: OpType,
+    pub data_offset: u64,
+    pub data_length: u64,
+    pub dst_extents: Vec<Extent>,
+    pub dst_length: u64,
+    pub data_sha256: Vec<u8>,
+}
+
+impl InstallOp {
+    fn parse(buf: &[u8]) -> Result<Self> {
+        let f = pb_parse(buf)?;
+        let ty = field(&f, 1).map(f_varint).unwrap_or(0) as u32;
+        let mut dst_extents = Vec::new();
+        for fb in all_fields(&f, 6) {
+            if let Field::Len(b) = &fb.val {
+                dst_extents.push(Extent::parse(b)?);
+            }
+        }
+        Ok(Self {
+            ty: OpType::from_u32(ty),
+            data_offset: field(&f, 2).map(f_varint).unwrap_or(0),
+            data_length: field(&f, 3).map(f_varint).unwrap_or(0),
+            dst_extents,
+            dst_length: field(&f, 7).map(f_varint).unwrap_or(0),
+            data_sha256: field(&f, 8).map(f_bytes).unwrap_or_default(),
+        })
+    }
+    fn dst_bytes(&self, bs: u64) -> u64 {
+        if self.dst_length != 0 {
+            self.dst_length
+        } else {
+            self.dst_extents.iter().map(|e| e.byte_len(bs)).sum()
+        }
+    }
+}
+
+/// 一个分区更新描述。
+#[derive(Debug, Clone)]
+pub struct PartitionUpdate {
+    pub name: String,
+    /// 新分区大小（字节），来自 new_partition_info.size。
+    pub new_size: u64,
+    pub operations: Vec<InstallOp>,
+}
+
+impl PartitionUpdate {
+    fn parse(buf: &[u8]) -> Result<Self> {
+        let f = pb_parse(buf)?;
+        let name = field(&f, 1)
+            .map(f_bytes)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        let new_size = match field(&f, 7) {
+            Some(pf) => {
+                let nf = pb_parse(&f_bytes(pf))?;
+                field(&nf, 2).map(f_varint).unwrap_or(0)
+            }
+            None => 0,
+        };
+        let mut operations = Vec::new();
+        for fb in all_fields(&f, 8) {
+            if let Field::Len(b) = &fb.val {
+                operations.push(InstallOp::parse(b)?);
+            }
+        }
+        Ok(Self { name, new_size, operations })
+    }
+}
+
+/// payload 清单（DeltaArchiveManifest）。
+#[derive(Debug, Clone)]
+pub struct Manifest {
+    pub block_size: u64,
+    pub minor_version: u32,
+    pub partitions: Vec<PartitionUpdate>,
+    pub security_patch_level: String,
+    pub partial_update: bool,
+}
+
+impl Manifest {
+    fn parse(buf: &[u8]) -> Result<Self> {
+        let f = pb_parse(buf)?;
+        let block_size = field(&f, 3).map(f_varint).unwrap_or(4096);
+        if block_size == 0 {
+            return Err(Error::msg("payload manifest block_size=0 非法"));
+        }
+        let minor_version = field(&f, 12).map(f_varint).unwrap_or(0) as u32;
+        let partial_update = field(&f, 16).map(f_varint).unwrap_or(0) != 0;
+        let security_patch_level = field(&f, 18)
+            .map(f_bytes)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        let mut partitions = Vec::new();
+        for fb in all_fields(&f, 13) {
+            if let Field::Len(b) = &fb.val {
+                partitions.push(PartitionUpdate::parse(b)?);
+            }
+        }
+        Ok(Self { block_size, minor_version, partitions, security_patch_level, partial_update })
+    }
+}
+
+// ---- payload 容器 ----------------------------------------------------------
+
+/// 解析后的 payload 句柄：持有清单与 blobs 起点，具体分区按需从 IO 读取。
+#[derive(Debug, Clone)]
+pub struct Payload {
+    pub version: u64,
+    pub manifest: Manifest,
+    /// manifest 之后、blobs 之前的元数据签名长度。
+    pub metadata_signature_size: u32,
+    /// blobs 区起始偏移（== data_offset 基准 0）。
+    pub blobs_start: u64,
+}
+
+/// 从 ZIP 归档（OTA `.zip`）内读取 `payload.bin` 原始字节。
+///
+/// 真机 OTA 通常把 payload.bin 以 stored 方式放进 zip（便于就地 seek）；
+/// 这里统一解压读出。读出的字节可直接交给 [`Payload::parse`] + [`MemImage`](crate::io::MemImage)。
+/// 校验交由 payload 内的 SHA256 完成，故此处不强制 ZIP CRC32。
+pub fn payload_from_zip(io: &mut dyn RandomRead) -> Result<Vec<u8>> {
+    let z = crate::archive::zip::ZipArchive::open(io)?;
+    let name = z
+        .find("payload.bin")
+        .or_else(|| z.find("PAYLOAD.BIN"))
+        .map(|e| e.name.clone())
+        .ok_or_else(|| Error::msg("OTA zip 内无 payload.bin 条目"))?;
+    z.read(io, &name, false)
+}
+
+impl Payload {
+    /// 从 RandomRead 头部解析 payload header + manifest。
+    pub fn parse(io: &mut dyn RandomRead) -> Result<Self> {
+        let head = io.read_at(0, 32)?;
+        if head.len() < 20 || &head[0..4] != PAYLOAD_MAGIC {
+            return Err(Error::msg("payload magic 错误（非 CrAU）"));
+        }
+        let version = u64::from_be_bytes(head[4..12].try_into().unwrap());
+        let manifest_size = u64::from_be_bytes(head[12..20].try_into().unwrap());
+        let mut cur = 20u64;
+        let metadata_signature_size = if version >= 2 {
+            if head.len() < 24 {
+                return Err(Error::msg("payload v2 header 小于 24 字节"));
+            }
+            let s = u32::from_be_bytes(head[20..24].try_into().unwrap());
+            cur += 4;
+            s
+        } else {
+            0
+        };
+        let manifest_size_usize =
+            usize::try_from(manifest_size).map_err(|_| Error::msg("manifest_size 溢出 usize"))?;
+        let mbuf = io.read_at(cur, manifest_size)?;
+        if mbuf.len() != manifest_size_usize {
+            return Err(Error::msg("payload manifest 读取不足"));
+        }
+        let manifest = Manifest::parse(&mbuf)?;
+        let blobs_start = cur + manifest_size + metadata_signature_size as u64;
+        Ok(Self { version, manifest, metadata_signature_size, blobs_start })
+    }
+
+    /// 按分区名提取镜像字节。仅支持全量 payload 的 REPLACE 系列 + ZERO。
+    /// 增量操作（MOVE/BSDIFF 等）明确报错，不静默产出错误镜像。
+    pub fn extract(&self, io: &mut dyn RandomRead, name: &str) -> Result<Vec<u8>> {
+        let pu = self
+            .manifest
+            .partitions
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| Error::msg(format!("payload 无分区 {name}")))?;
+        let bs = self.manifest.block_size;
+        let mut out = vec![0u8; usize::try_from(pu.new_size).map_err(|_| Error::msg("分区大小溢出"))?];
+        for op in &pu.operations {
+            let dst_len = usize::try_from(op.dst_bytes(bs))
+                .map_err(|_| Error::msg("op 目标长度溢出 usize"))?;
+            let chunk = match op.ty {
+                OpType::Replace | OpType::ReplaceXz | OpType::ReplaceBz | OpType::Zstd => {
+                    let dl = usize::try_from(op.data_length)
+                        .map_err(|_| Error::msg("op data_length 溢出 usize"))?;
+                    let blob = io.read_at(self.blobs_start + op.data_offset, dl as u64)?;
+                    if blob.len() != dl {
+                        return Err(Error::msg(format!("分区 {name} 的 blob 读取不足")));
+                    }
+                    // SHA256 校验（若 manifest 提供）。
+                    if !op.data_sha256.is_empty() {
+                        let got = sha256(&blob);
+                        if got.as_slice() != op.data_sha256.as_slice() {
+                            return Err(Error::msg(format!(
+                                "分区 {name} op SHA256 校验失败（offset={}）",
+                                op.data_offset
+                            )));
+                        }
+                    }
+                    match op.ty {
+                        OpType::Replace => blob,
+                        OpType::ReplaceXz => crate::compress::xz::decompress(&blob)?,
+                        OpType::ReplaceBz => crate::compress::bzip2::decompress(&blob)?,
+                        OpType::Zstd => crate::compress::zstd::decompress(&blob)?,
+                        _ => unreachable!(),
+                    }
+                }
+                OpType::Zero => vec![0u8; dst_len],
+                OpType::Discard => vec![0u8; dst_len],
+                other => {
+                    return Err(Error::msg(format!(
+                        "分区 {name} 含不支持的增量操作 {}（需旧分区，非全量 payload）",
+                        other.name()
+                    )));
+                }
+            };
+            // 按 dst_extents 写入（稀疏洞跳过，保留 0）。
+            // 每个 extent 覆盖的字节数受 chunk 实际长度限制：REPLACE 的最后一块
+            // 常不足整块（data_length 不一定对齐 block_size），ZERO/DISCARD 则填满。
+            let mut pos = 0usize;
+            for e in &op.dst_extents {
+                if pos >= chunk.len() {
+                    break;
+                }
+                let span = usize::try_from(e.byte_len(bs)).unwrap_or(usize::MAX);
+                // 实际消费 chunk 的字节数（末块可能不满）。
+                let take = span.min(chunk.len() - pos);
+                if !e.is_sparse() {
+                    let start = usize::try_from(e.start_block.saturating_mul(bs))
+                        .map_err(|_| Error::msg("extent 目标偏移溢出 usize"))?;
+                    // new_size 可能小于末块对齐末尾，按 out 实际长度截断。
+                    let n = take.min(out.len().saturating_sub(start));
+                    if n > 0 {
+                        out[start..start + n].copy_from_slice(&chunk[pos..pos + n]);
+                    }
+                }
+                pos += take;
+            }
+        }
+        Ok(out)
+    }
+
+    /// 列出分区名。
+    pub fn partition_names(&self) -> Vec<&str> {
+        self.manifest.partitions.iter().map(|p| p.name.as_str()).collect()
+    }
+}
+
+// ---- 单测 -----------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn varint(mut v: u64) -> Vec<u8> {
+        let mut o = Vec::new();
+        loop {
+            let mut b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            o.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+        o
+    }
+    fn tag(num: u32, wt: u8) -> Vec<u8> {
+        varint(((num << 3) | wt as u32) as u64)
+    }
+    fn ld(num: u32, data: &[u8]) -> Vec<u8> {
+        let mut o = tag(num, 2);
+        o.extend(varint(data.len() as u64));
+        o.extend_from_slice(data);
+        o
+    }
+    fn vi(num: u32, v: u64) -> Vec<u8> {
+        let mut o = tag(num, 0);
+        o.extend(varint(v));
+        o
+    }
+
+    #[test]
+    fn pb_varint_roundtrip() {
+        for v in [0u64, 1, 127, 128, 300, u32::MAX as u64, u64::MAX] {
+            let mut b = varint(v);
+            b.push(0); // terminator guard
+            let (got, _) = read_varint(&b, 0).unwrap();
+            assert_eq!(got, v);
+        }
+    }
+
+    #[test]
+    fn pb_parse_all_wire_types() {
+        let mut b = Vec::new();
+        b.extend(vi(1, 150));
+        b.extend(tag(2, 1));
+        b.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        b.extend(ld(3, b"abc"));
+        b.extend(tag(4, 5));
+        b.extend_from_slice(&0xAABB_CCDDu32.to_le_bytes());
+        let f = pb_parse(&b).unwrap();
+        assert_eq!(f.len(), 4);
+        assert_eq!(f_varint(&f[0]), 150);
+        assert!(matches!(f[1].val, Field::Fixed64(0x1122_3344_5566_7788)));
+        assert_eq!(f_bytes(&f[2]), b"abc");
+        assert!(matches!(f[3].val, Field::Fixed32(0xAABB_CCDD)));
+    }
+
+    #[test]
+    fn pb_group_rejected() {
+        let b = [0x0B, 0x0C]; // wire type 3 then 4
+        assert!(pb_parse(&b).is_err());
+    }
+
+    #[test]
+    fn manifest_parse_fields() {
+        let mut ext = Vec::new();
+        ext.extend(vi(1, 0));
+        ext.extend(vi(2, 1));
+        let mut op = Vec::new();
+        op.extend(vi(1, 0)); // REPLACE
+        op.extend(vi(2, 0)); // data_offset
+        op.extend(vi(3, 4)); // data_length
+        op.extend(ld(6, &ext)); // dst_extents
+        let mut pinfo = vi(2, 4);
+        pinfo.extend(ld(1, b"new_size"));
+        let mut pu = ld(1, b"system");
+        pu.extend(ld(7, &pinfo));
+        pu.extend(ld(8, &op));
+        let mut m = vi(3, 4096);
+        m.extend(vi(12, 2));
+        m.extend(ld(13, &pu));
+        m.extend(ld(18, b"2026-01-01"));
+        let man = Manifest::parse(&m).unwrap();
+        assert_eq!(man.block_size, 4096);
+        assert_eq!(man.minor_version, 2);
+        assert_eq!(man.security_patch_level, "2026-01-01");
+        assert_eq!(man.partitions.len(), 1);
+        assert_eq!(man.partitions[0].name, "system");
+        assert_eq!(man.partitions[0].new_size, 4);
+        assert_eq!(man.partitions[0].operations[0].ty, OpType::Replace);
+    }
+
+    /// 构造一个完整 payload：版本 2，blobs 内含 "DATA" 的 REPLACE 操作。
+    fn make_payload() -> Vec<u8> {
+        let mut ext = Vec::new();
+        ext.extend(vi(1, 0));
+        ext.extend(vi(2, 1));
+        let mut op = Vec::new();
+        op.extend(vi(1, 0)); // REPLACE
+        op.extend(vi(2, 0)); // data_offset 0
+        op.extend(vi(3, 4)); // data_length 4
+        op.extend(ld(6, &ext));
+        // data_sha256 of "DATA"
+        op.extend(ld(8, &sha256(b"DATA")));
+        let pinfo = vi(2, 4);
+        let mut pu = ld(1, b"system");
+        pu.extend(ld(7, &pinfo));
+        pu.extend(ld(8, &op));
+        let mut m = vi(3, 4096);
+        m.extend(ld(13, &pu));
+        let mut out = Vec::new();
+        out.extend_from_slice(PAYLOAD_MAGIC);
+        out.extend_from_slice(&2u64.to_be_bytes());
+        out.extend_from_slice(&(m.len() as u64).to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes()); // metadata_signature_size
+        out.extend_from_slice(&m);
+        out.extend_from_slice(b"DATA");
+        out
+    }
+
+    #[test]
+    fn parse_and_extract_full_payload() {
+        let img = make_payload();
+        let blobs_expect = img.len() - 4; // blobs 起点 = 末尾 DATA 偏移
+        let mut io = crate::io::MemImage::new(img);
+        let p = Payload::parse(&mut io).unwrap();
+        assert_eq!(p.version, 2);
+        assert_eq!(p.manifest.block_size, 4096);
+        assert_eq!(p.partition_names(), vec!["system"]);
+        assert_eq!(p.blobs_start as usize, blobs_expect);
+        let data = p.extract(&mut io, "system").unwrap();
+        assert_eq!(data, b"DATA");
+    }
+
+    #[test]
+    fn sha256_mismatch_rejected() {
+        let mut img = make_payload();
+        // 篡改 blob 数据（最后一个字节），SHA256 必须失败。
+        let n = img.len();
+        img[n - 1] ^= 0xFF;
+        let mut io = crate::io::MemImage::new(img);
+        let p = Payload::parse(&mut io).unwrap();
+        assert!(p.extract(&mut io, "system").is_err());
+    }
+
+    #[test]
+    fn unsupported_op_rejected() {
+        // 构造 SOURCE_BSDIFF 操作，应明确报错。
+        let mut ext = Vec::new();
+        ext.extend(vi(1, 0));
+        ext.extend(vi(2, 1));
+        let mut op = Vec::new();
+        op.extend(vi(1, 5)); // SOURCE_BSDIFF
+        op.extend(ld(6, &ext));
+        let mut pu = ld(1, b"system");
+        pu.extend(ld(8, &op));
+        let mut m = vi(3, 4096);
+        m.extend(ld(13, &pu));
+        let mut img = Vec::new();
+        img.extend_from_slice(PAYLOAD_MAGIC);
+        img.extend_from_slice(&2u64.to_be_bytes());
+        img.extend_from_slice(&(m.len() as u64).to_be_bytes());
+        img.extend_from_slice(&0u32.to_be_bytes());
+        img.extend_from_slice(&m);
+        let mut io = crate::io::MemImage::new(img);
+        let p = Payload::parse(&mut io).unwrap();
+        let e = p.extract(&mut io, "system").unwrap_err();
+        assert!(e.message().contains("SOURCE_BSDIFF"));
+    }
+}
