@@ -226,15 +226,19 @@ impl OpType {
     }
 }
 
-/// 一个安装操作：类型、blob 偏移/长度、目标 extent、可选 SHA256。
+/// 一个安装操作：类型、blob 偏移/长度、源/目标 extent、可选 SHA256。
 #[derive(Debug, Clone)]
 pub struct InstallOp {
     pub ty: OpType,
     pub data_offset: u64,
     pub data_length: u64,
+    /// MOVE / SOURCE_COPY / *_BSDIFF 的源块范围。
+    pub src_extents: Vec<Extent>,
+    pub src_length: u64,
     pub dst_extents: Vec<Extent>,
     pub dst_length: u64,
     pub data_sha256: Vec<u8>,
+    pub src_sha256: Vec<u8>,
 }
 
 impl InstallOp {
@@ -247,13 +251,22 @@ impl InstallOp {
                 dst_extents.push(Extent::parse(b)?);
             }
         }
+        let mut src_extents = Vec::new();
+        for fb in all_fields(&f, 4) {
+            if let Field::Len(b) = &fb.val {
+                src_extents.push(Extent::parse(b)?);
+            }
+        }
         Ok(Self {
             ty: OpType::from_u32(ty),
             data_offset: field(&f, 2).map(f_varint).unwrap_or(0),
             data_length: field(&f, 3).map(f_varint).unwrap_or(0),
+            src_extents,
+            src_length: field(&f, 5).map(f_varint).unwrap_or(0),
             dst_extents,
             dst_length: field(&f, 7).map(f_varint).unwrap_or(0),
             data_sha256: field(&f, 8).map(f_bytes).unwrap_or_default(),
+            src_sha256: field(&f, 9).map(f_bytes).unwrap_or_default(),
         })
     }
     fn dst_bytes(&self, bs: u64) -> u64 {
@@ -465,10 +478,154 @@ impl Payload {
         Ok(out)
     }
 
+    /// 应用增量 payload：从旧分区镜像 `old` 出发，按 op 顺序执行，返回新分区镜像。
+    ///
+    /// 支持 REPLACE 系列 / ZERO / DISCARD / MOVE / SOURCE_COPY。BSDIFF、
+    /// SOURCE_BSDIFF、BROTLI_BSDIFF、PUFFDIFF、ZUCCHINI、LZ4DIFF_* 需要
+    /// bsdiff/puffdiff 补丁算法，明确报错而非静默产出错误数据。
+    pub fn extract_incremental(
+        &self,
+        io: &mut dyn RandomRead,
+        name: &str,
+        old: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
+        let pu = self
+            .manifest
+            .partitions
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| Error::msg(format!("payload 无分区 {name}")))?;
+        let bs = self.manifest.block_size;
+        let new_size =
+            usize::try_from(pu.new_size).map_err(|_| Error::msg("分区大小溢出 usize"))?;
+        let mut target = match old {
+            Some(d) => {
+                let mut v = d.to_vec();
+                v.resize(new_size, 0);
+                v
+            }
+            None => vec![0u8; new_size],
+        };
+
+        for op in &pu.operations {
+            match op.ty {
+                OpType::Replace | OpType::ReplaceXz | OpType::ReplaceBz | OpType::Zstd => {
+                    let dl = usize::try_from(op.data_length)
+                        .map_err(|_| Error::msg("op data_length 溢出 usize"))?;
+                    let blob = io.read_at(self.blobs_start + op.data_offset, dl as u64)?;
+                    if blob.len() != dl {
+                        return Err(Error::msg(format!("分区 {name} 的 blob 读取不足")));
+                    }
+                    if !op.data_sha256.is_empty()
+                        && sha256(&blob).as_slice() != op.data_sha256.as_slice()
+                    {
+                        return Err(Error::msg(format!(
+                            "分区 {name} op SHA256 校验失败（offset={}）",
+                            op.data_offset
+                        )));
+                    }
+                    let chunk = match op.ty {
+                        OpType::Replace => blob,
+                        OpType::ReplaceXz => crate::compress::xz::decompress(&blob)?,
+                        OpType::ReplaceBz => crate::compress::bzip2::decompress(&blob)?,
+                        OpType::Zstd => crate::compress::zstd::decompress(&blob)?,
+                        _ => unreachable!(),
+                    };
+                    write_extents(&mut target, &op.dst_extents, &chunk, bs)?;
+                }
+                OpType::Zero | OpType::Discard => {
+                    let zeros = vec![0u8; usize::try_from(op.dst_bytes(bs))
+                        .map_err(|_| Error::msg("op 目标长度溢出 usize"))?];
+                    write_extents(&mut target, &op.dst_extents, &zeros, bs)?;
+                }
+                OpType::Move => {
+                    let src = read_extents(&target, &op.src_extents, bs)?;
+                    if !op.src_sha256.is_empty()
+                        && sha256(&src).as_slice() != op.src_sha256.as_slice()
+                    {
+                        return Err(Error::msg(format!("分区 {name} MOVE 源 SHA256 校验失败")));
+                    }
+                    write_extents(&mut target, &op.dst_extents, &src, bs)?;
+                }
+                OpType::SourceCopy => {
+                    let old = old.ok_or_else(|| {
+                        Error::msg(format!(
+                            "分区 {name} 含 SOURCE_COPY，需要旧分区镜像（--old）"
+                        ))
+                    })?;
+                    let src = read_extents(old, &op.src_extents, bs)?;
+                    if !op.src_sha256.is_empty()
+                        && sha256(&src).as_slice() != op.src_sha256.as_slice()
+                    {
+                        return Err(Error::msg(format!(
+                            "分区 {name} SOURCE_COPY 源 SHA256 校验失败"
+                        )));
+                    }
+                    write_extents(&mut target, &op.dst_extents, &src, bs)?;
+                }
+                other => {
+                    return Err(Error::msg(format!(
+                        "分区 {name} 含不支持的补丁操作 {}（需 bsdiff/puffdiff 解码器）",
+                        other.name()
+                    )));
+                }
+            }
+        }
+        Ok(target)
+    }
+
     /// 列出分区名。
     pub fn partition_names(&self) -> Vec<&str> {
         self.manifest.partitions.iter().map(|p| p.name.as_str()).collect()
     }
+}
+
+/// 按 extent 列表从 `data` 拼接源数据（稀疏洞生成 0）。
+fn read_extents(data: &[u8], extents: &[Extent], bs: u64) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for e in extents {
+        let span = usize::try_from(e.byte_len(bs))
+            .map_err(|_| Error::msg("extent 长度溢出 usize"))?;
+        if e.is_sparse() {
+            out.resize(out.len() + span, 0);
+            continue;
+        }
+        let start = usize::try_from(e.start_block.saturating_mul(bs))
+            .map_err(|_| Error::msg("extent 源偏移溢出 usize"))?;
+        let end = start
+            .checked_add(span)
+            .ok_or_else(|| Error::msg("extent 源范围溢出"))?;
+        if end > data.len() {
+            return Err(Error::msg(format!(
+                "extent 越界: start={start} len={span} data={}",
+                data.len()
+            )));
+        }
+        out.extend_from_slice(&data[start..end]);
+    }
+    Ok(out)
+}
+
+/// 按 extent 列表把 `data` 写入 `target`（稀疏洞跳过，越界按目标长度截断）。
+fn write_extents(target: &mut [u8], extents: &[Extent], data: &[u8], bs: u64) -> Result<()> {
+    let mut pos = 0usize;
+    for e in extents {
+        if pos >= data.len() {
+            break;
+        }
+        let span = usize::try_from(e.byte_len(bs)).unwrap_or(usize::MAX);
+        let take = span.min(data.len() - pos);
+        if !e.is_sparse() {
+            let start = usize::try_from(e.start_block.saturating_mul(bs))
+                .map_err(|_| Error::msg("extent 目标偏移溢出 usize"))?;
+            let n = take.min(target.len().saturating_sub(start));
+            if n > 0 {
+                target[start..start + n].copy_from_slice(&data[pos..pos + n]);
+            }
+        }
+        pos += take;
+    }
+    Ok(())
 }
 
 // ---- 单测 -----------------------------------------------------------------
@@ -645,5 +802,59 @@ mod tests {
         let p = Payload::parse(&mut io).unwrap();
         let e = p.extract(&mut io, "system").unwrap_err();
         assert!(e.message().contains("SOURCE_BSDIFF"));
+    }
+
+    /// 构造只含一个 MOVE / SOURCE_COPY op 的增量 payload（block_size=4，new_size=16）。
+    fn make_incremental_payload(op_ty: u32, src_block: u64, dst_block: u64) -> Vec<u8> {
+        let mut src = Vec::new();
+        src.extend(vi(1, src_block));
+        src.extend(vi(2, 1));
+        let mut dst = Vec::new();
+        dst.extend(vi(1, dst_block));
+        dst.extend(vi(2, 1));
+        let mut op = Vec::new();
+        op.extend(vi(1, op_ty as u64));
+        op.extend(ld(4, &src)); // src_extents
+        op.extend(ld(6, &dst)); // dst_extents
+        op.extend(vi(7, 4)); // dst_length
+        let mut pinfo = vi(2, 16);
+        pinfo.extend(ld(1, b"new_size"));
+        let mut pu = ld(1, b"system");
+        pu.extend(ld(7, &pinfo));
+        pu.extend(ld(8, &op));
+        let mut m = vi(3, 4); // block_size
+        m.extend(ld(13, &pu));
+        let mut out = Vec::new();
+        out.extend_from_slice(PAYLOAD_MAGIC);
+        out.extend_from_slice(&2u64.to_be_bytes());
+        out.extend_from_slice(&(m.len() as u64).to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&m);
+        out
+    }
+
+    #[test]
+    fn incremental_move_and_source_copy() {
+        let old = b"AAAABBBBCCCCDDDD".to_vec();
+
+        // MOVE：当前分区 block0 → block2
+        let img = make_incremental_payload(2, 0, 2);
+        let mut io = crate::io::MemImage::new(img);
+        let p = Payload::parse(&mut io).unwrap();
+        let got = p.extract_incremental(&mut io, "system", Some(&old)).unwrap();
+        assert_eq!(&got, b"AAAABBBBAAAADDDD");
+
+        // SOURCE_COPY：旧分区 block3 → 新分区 block0
+        let img = make_incremental_payload(4, 3, 0);
+        let mut io = crate::io::MemImage::new(img);
+        let p = Payload::parse(&mut io).unwrap();
+        let got = p.extract_incremental(&mut io, "system", Some(&old)).unwrap();
+        assert_eq!(&got, b"DDDDBBBBCCCCDDDD");
+
+        // 缺旧分区时 SOURCE_COPY 必须明确报错
+        let img = make_incremental_payload(4, 3, 0);
+        let mut io = crate::io::MemImage::new(img);
+        let p = Payload::parse(&mut io).unwrap();
+        assert!(p.extract_incremental(&mut io, "system", None).is_err());
     }
 }

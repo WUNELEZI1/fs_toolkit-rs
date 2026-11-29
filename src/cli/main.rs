@@ -41,9 +41,15 @@ FsToolkit-rs — 零依赖自研文件系统工具链
   fstool gpt dump <image>                     列出 GPT 分区
   fstool super info <super.img>               列出 super 逻辑分区
   fstool boot info <boot.img>                 boot/recovery 头 + ramdisk 信息
+  fstool boot unpack <boot.img> [-d <dir>]    解包 kernel/ramdisk/dtb/dtbo + manifest
+  fstool boot repack <dir> -o <out.img>       从解包目录重新打包 boot 镜像
+  fstool vboot info <vendor_boot.img>          vendor_boot v3/v4 头 + ramdisk 表
+  fstool vboot unpack <vendor_boot.img> [-d <dir>]  解包 vendor_ramdisk/dtb/bootconfig
+  fstool vboot repack <dir> -o <out.img>      从解包目录重新打包 vendor_boot
   fstool payload info <payload.bin>           OTA payload 头 + 分区清单
   fstool payload list <payload.bin>           列出 payload 内分区
   fstool payload extract <p.bin|ota.zip> -p <part> -o <file>  提取分区镜像
+  fstool payload apply <p.bin> -p <part> [--old <old.img>] -o <file>  应用增量 op
 ";
 
 fn main() {
@@ -68,6 +74,7 @@ fn dispatch(args: &[String]) -> Result<()> {
         "gpt" => cmd_gpt(&args[1..]),
         "super" => cmd_super(&args[1..]),
         "boot" => cmd_boot(&args[1..]),
+        "vboot" | "vendor_boot" => cmd_vboot(&args[1..]),
         "payload" => cmd_payload(&args[1..]),
         other => Err(Error::msg(format!("未知命令: {other}（见 fstool help）"))),
     }
@@ -80,6 +87,9 @@ fn detect_kind(path: &Path) -> Result<&'static str> {
     let head = f.read_at(0, 8)?;
     if head.len() == 8 && &head == b"ANDROID!" {
         return Ok("bootimg");
+    }
+    if head.len() == 8 && &head == b"VNDRBOOT" {
+        return Ok("vendor_boot");
     }
     if head.len() >= 4 && &head[0..4] == b"CrAU" {
         return Ok("payload");
@@ -286,8 +296,24 @@ fn parse_opt(a: &[String], key: &str) -> Option<String> {
 }
 
 fn cmd_boot(a: &[String]) -> Result<()> {
-    if a.first().map(|s| s.as_str()) != Some("info") {
-        return Err(Error::msg("用法: fstool boot info <boot.img>"));
+    let sub = a.first().map(|s| s.as_str()).unwrap_or("");
+    if sub == "unpack" {
+        let path = a.get(1).ok_or_else(|| Error::msg("用法: fstool boot unpack <boot.img> [-d <dir>]"))?;
+        let dir = parse_opt(a, "-d").unwrap_or_else(|| format!("{path}.unpacked"));
+        let mut io = FileImage::open(path)?;
+        let h = fs_toolkit::image::bootimg::unpack(&mut io, Path::new(&dir))?;
+        println!("OK: unpacked {path} ({}) -> {dir}", h.version);
+        return Ok(());
+    }
+    if sub == "repack" {
+        let dir = a.get(1).ok_or_else(|| Error::msg("用法: fstool boot repack <dir> -o <out.img>"))?;
+        let out = parse_opt(a, "-o").ok_or_else(|| Error::msg("repack 需要 -o <out.img>"))?;
+        fs_toolkit::image::bootimg::repack(Path::new(dir), Path::new(&out))?;
+        println!("OK: repacked {dir} -> {out}");
+        return Ok(());
+    }
+    if sub != "info" {
+        return Err(Error::msg("用法: fstool boot <info|unpack|repack> ..."));
     }
     let path = a.get(1).ok_or_else(|| Error::msg("缺少 boot.img 路径"))?;
     let mut io = FileImage::open(path)?;
@@ -298,16 +324,65 @@ fn cmd_boot(a: &[String]) -> Result<()> {
     println!("header_size:  {}", h.header_size);
     println!("name:         {}", h.name);
     println!("cmdline:      {}", h.cmdline);
-    println!("kernel:       off={:<12} size={}", h.kernel.offset, h.kernel.size);
-    println!("ramdisk:      off={:<12} size={}", h.ramdisk.offset, h.ramdisk.size);
+    if !h.extra_cmdline.is_empty() {
+        println!("extra_cmdline: {}", h.extra_cmdline);
+    }
+    println!("os_version:   0x{:08X}", h.os_version);
+    println!("kernel:       off={:<12} size={} addr=0x{:X}", h.kernel.offset, h.kernel.size, h.kernel_addr);
+    println!("ramdisk:      off={:<12} size={} addr=0x{:X}", h.ramdisk.offset, h.ramdisk.size, h.ramdisk_addr);
+    if h.second.size > 0 { println!("second:       off={:<12} size={}", h.second.offset, h.second.size); }
     if h.dtb.size > 0 { println!("dtb:          off={:<12} size={}", h.dtb.offset, h.dtb.size); }
     if h.dtbo.size > 0 { println!("dtbo:         off={:<12} size={}", h.dtbo.offset, h.dtbo.size); }
+    if h.signature.size > 0 { println!("signature:    off={:<12} size={}", h.signature.offset, h.signature.size); }
     let fmt = fs_toolkit::image::bootimg::ramdisk_format(&mut io, &h)?;
     println!("ramdisk_fmt:  {fmt}");
     if h.ramdisk.size > 0 {
         let entries = fs_toolkit::image::bootimg::ramdisk_cpio(&mut io, &h)?;
         println!("ramdisk:      {} cpio entries, kind={}", entries.len(),
                  fs_toolkit::image::bootimg::classify(&entries));
+    }
+    Ok(())
+}
+
+fn cmd_vboot(a: &[String]) -> Result<()> {
+    let sub = a.first().map(|s| s.as_str()).unwrap_or("");
+    if sub == "unpack" {
+        let path = a.get(1).ok_or_else(|| Error::msg("用法: fstool vboot unpack <vendor_boot.img> [-d <dir>]"))?;
+        let dir = parse_opt(a, "-d").unwrap_or_else(|| format!("{path}.unpacked"));
+        let mut io = FileImage::open(path)?;
+        let h = fs_toolkit::image::vboot::unpack(&mut io, Path::new(&dir))?;
+        println!("OK: unpacked {path} (v{}) -> {dir}", h.version);
+        return Ok(());
+    }
+    if sub == "repack" {
+        let dir = a.get(1).ok_or_else(|| Error::msg("用法: fstool vboot repack <dir> -o <out.img>"))?;
+        let out = parse_opt(a, "-o").ok_or_else(|| Error::msg("repack 需要 -o <out.img>"))?;
+        fs_toolkit::image::vboot::repack(Path::new(dir), Path::new(&out))?;
+        println!("OK: repacked {dir} -> {out}");
+        return Ok(());
+    }
+    if sub != "info" {
+        return Err(Error::msg("用法: fstool vboot <info|unpack|repack> ..."));
+    }
+    let path = a.get(1).ok_or_else(|| Error::msg("缺少 vendor_boot.img 路径"))?;
+    let mut io = FileImage::open(path)?;
+    let h = fs_toolkit::image::vboot::open(&mut io)?;
+    println!("image:         {path}");
+    println!("version:       v{}", h.version);
+    println!("page_size:     {}", h.page_size);
+    println!("header_size:   {}", h.header_size);
+    println!("name:          {}", h.name);
+    println!("cmdline:       {}", h.cmdline);
+    println!("kernel_addr:   0x{:X}", h.kernel_addr);
+    println!("ramdisk_addr:  0x{:X}", h.ramdisk_addr);
+    println!("vendor_ramdisk: off={:<10} size={}", h.vendor_ramdisk.offset, h.vendor_ramdisk.size);
+    println!("dtb:            off={:<10} size={} addr=0x{:X}", h.dtb.offset, h.dtb.size, h.dtb_addr);
+    if h.version == 4 {
+        println!("ramdisk_table:  off={:<10} size={} entries={}", h.table.offset, h.table.size, h.table_entry_num);
+        println!("bootconfig:     off={:<10} size={}", h.bootconfig.offset, h.bootconfig.size);
+        for e in fs_toolkit::image::vboot::ramdisk_table(&mut io, &h)? {
+            println!("  {:<24} type={:<10} off={:<10} size={}", e.name, e.ty.name(), e.offset, e.size);
+        }
     }
     Ok(())
 }
@@ -372,6 +447,21 @@ fn cmd_payload(a: &[String]) -> Result<()> {
             let data = p.extract(&mut io, part)?;
             std::fs::write(out, &data)?;
             println!("extracted {part} -> {out} ({} bytes)", data.len());
+        }
+        "apply" => {
+            let part = a.iter().position(|s| s == "-p")
+                .and_then(|i| a.get(i + 1))
+                .ok_or_else(|| Error::msg("apply 需要 -p <分区名>"))?;
+            let out = a.iter().position(|s| s == "-o")
+                .and_then(|i| a.get(i + 1))
+                .ok_or_else(|| Error::msg("apply 需要 -o <输出文件>"))?;
+            let old = match parse_opt(a, "--old") {
+                Some(pth) => Some(fs::read(&pth)?),
+                None => None,
+            };
+            let data = p.extract_incremental(&mut io, part, old.as_deref())?;
+            std::fs::write(out, &data)?;
+            println!("applied {part} -> {out} ({} bytes)", data.len());
         }
         other => return Err(Error::msg(format!("未知 payload 子命令 {other}"))),
     }
