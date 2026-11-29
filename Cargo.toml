@@ -1,4 +1,4 @@
-[package]
+﻿[package]
 name = "fs-toolkit"
 version = "0.1.0"
 edition = "2024"
@@ -19,7 +19,7 @@ path = "src/cli/main.rs"
 [dependencies]
 
 [profile.release]
-opt-level = 3
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
