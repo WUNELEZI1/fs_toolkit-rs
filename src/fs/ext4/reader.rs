@@ -26,7 +26,7 @@ struct Superblock {
     bgd_size: u64,
     blocks_per_group: u32,
     first_data_block: u32,
-    group_count: u32,
+    group_count: u64,
     has_64bit: bool,
     /// xattr block 数量（s_xattr_block_count @0x2B4，可选）
     xattr_blocks: u32,
@@ -91,10 +91,16 @@ impl<'a> Ext4Reader<'a> {
         let inodes_per_group = u32::from_le_bytes(d[40..44].try_into().unwrap());
         let inode_size = u16::from_le_bytes(d[88..90].try_into().unwrap()) as u64;
         let feature_incompat = u32::from_le_bytes(d[96..100].try_into().unwrap());
-        let blocks_count_hi = u32::from_le_bytes(d[152..156].try_into().unwrap());
-        let blocks_count_lo = u32::from_le_bytes(d[4..8].try_into().unwrap());
-        let blocks_count = blocks_count_lo as u64 | ((blocks_count_hi as u64) << 32);
         let has_64bit = feature_incompat & INCOMPAT_64BIT != 0;
+        let blocks_count_lo = u32::from_le_bytes(d[4..8].try_into().unwrap()) as u64;
+        // s_blocks_count_hi 位于 0x150（不是 0x98，那里是 s_last_mounted 区）；
+        // 仅 INCOMPAT_64BIT 开启时该字段有效，否则按 32 位块数处理。
+        let blocks_count = if has_64bit {
+            let hi = u32::from_le_bytes(d[0x150..0x154].try_into().unwrap()) as u64;
+            blocks_count_lo | (hi << 32)
+        } else {
+            blocks_count_lo
+        };
         let bgd_size = if has_64bit { 64 } else { 32 };
         let group_count = (blocks_count - first_data_block as u64).div_ceil(blocks_per_group as u64);
         let _ = INCOMPAT_FILETYPE; // 已解析，供后续扩展
@@ -105,7 +111,7 @@ impl<'a> Ext4Reader<'a> {
             bgd_size,
             blocks_per_group,
             first_data_block,
-            group_count: group_count as u32,
+            group_count,
             has_64bit,
             xattr_blocks: 0,
         })
@@ -124,12 +130,13 @@ impl<'a> Ext4Reader<'a> {
         if d.len() < 12 {
             return Err(Error::msg("BGD 短读"));
         }
-        Ok(u32::from_le_bytes(d[8..12].try_into().unwrap()) as u64
-            | if self.sb.has_64bit && d.len() >= 40 {
-                (u32::from_le_bytes(d[32..36].try_into().unwrap()) as u64) << 32
-            } else {
-                0
-            })
+        let lo = u32::from_le_bytes(d[8..12].try_into().unwrap()) as u64;
+        // bg_inode_table_hi 位于 64bit 描述符的 0x28（0x20 是 bg_block_bitmap_hi）。
+        Ok(if self.sb.has_64bit && d.len() >= 0x2C {
+            lo | ((u32::from_le_bytes(d[0x28..0x2C].try_into().unwrap()) as u64) << 32)
+        } else {
+            lo
+        })
     }
 
     fn read_inode_raw(&mut self, ino: u32) -> Result<Vec<u8>> {
@@ -580,5 +587,70 @@ impl FsReader for Ext4Reader<'_> {
 
     fn kind(&self) -> &'static str {
         "ext4"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::MemImage;
+
+    /// 构造仅含 superblock 的镜像；blocks_hi 写入 0x150（标准位置）。
+    fn sb_image(blocks_lo: u32, blocks_hi: u32, incompat: u32) -> Vec<u8> {
+        let mut img = vec![0u8; 2048];
+        let d = &mut img[1024..];
+        d[0..4].copy_from_slice(&1024u32.to_le_bytes()); // s_inodes_count
+        d[4..8].copy_from_slice(&blocks_lo.to_le_bytes()); // s_blocks_count_lo
+        d[24..28].copy_from_slice(&2u32.to_le_bytes()); // 4096 块
+        d[32..36].copy_from_slice(&32768u32.to_le_bytes()); // s_blocks_per_group
+        d[40..44].copy_from_slice(&8192u32.to_le_bytes()); // s_inodes_per_group
+        d[56..58].copy_from_slice(&EXT4_MAGIC.to_le_bytes());
+        d[88..90].copy_from_slice(&256u16.to_le_bytes()); // s_inode_size
+        d[96..100].copy_from_slice(&incompat.to_le_bytes());
+        d[0x150..0x154].copy_from_slice(&blocks_hi.to_le_bytes());
+        img
+    }
+
+    #[test]
+    fn superblock_64bit_large_image_blocks_count() {
+        // 0x3_F000_0000 块 ≈ 48 TiB，必须读 0x150 的高位才能得到正确 group 数。
+        let img = sb_image(0xF000_0000, 3, INCOMPAT_64BIT | 0x40 | 0x2);
+        let mut io = MemImage::new(img);
+        let sb = Ext4Reader::read_superblock(&mut io).unwrap();
+        assert!(sb.has_64bit);
+        let expected = 0xF000_0000u64 | (3u64 << 32);
+        assert_eq!(sb.group_count, expected.div_ceil(32768));
+    }
+
+    #[test]
+    fn superblock_32bit_image_ignores_hi_word_and_last_mounted() {
+        // 非 64bit：不读 0x150；0x98（旧实现误读位置）填垃圾也不应影响。
+        let mut img = sb_image(70000, 0xDEAD_BEEF, 0x40 | 0x2);
+        img[1024 + 0x98..1024 + 0x9C].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        let mut io = MemImage::new(img);
+        let sb = Ext4Reader::read_superblock(&mut io).unwrap();
+        assert!(!sb.has_64bit);
+        assert_eq!(sb.group_count, 70000u64.div_ceil(32768));
+    }
+
+    #[test]
+    fn bgd_64bit_inode_table_hi_offset() {
+        let bs = 4096usize;
+        let mut img = vec![0u8; bs * 2];
+        let d = &mut img[1024..2048];
+        d[4..8].copy_from_slice(&70000u32.to_le_bytes());
+        d[24..28].copy_from_slice(&2u32.to_le_bytes());
+        d[32..36].copy_from_slice(&32768u32.to_le_bytes());
+        d[40..44].copy_from_slice(&8192u32.to_le_bytes());
+        d[56..58].copy_from_slice(&EXT4_MAGIC.to_le_bytes());
+        d[88..90].copy_from_slice(&256u16.to_le_bytes());
+        d[96..100].copy_from_slice(&(INCOMPAT_64BIT | 0x40 | 0x2).to_le_bytes());
+        // group 1 的 BGD：block 1 + 64B。inode_table_hi 必须在 0x28。
+        let g1 = bs + 64;
+        img[g1 + 8..g1 + 12].copy_from_slice(&0x100u32.to_le_bytes());
+        img[g1 + 0x28..g1 + 0x2C].copy_from_slice(&0x3u32.to_le_bytes());
+        let mut io = MemImage::new(img);
+        let mut r = Ext4Reader::open(&mut io).unwrap();
+        assert_eq!(r.inode_table_block(1).unwrap(), 0x3_0000_0100);
     }
 }

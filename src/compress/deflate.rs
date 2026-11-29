@@ -363,6 +363,179 @@ impl<'a> BitReader<'a> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 压缩：fixed Huffman + LZ77 hash chain（RFC 1951 §3.2.6）
+// ---------------------------------------------------------------------------
+
+/// LSB-first 位写入器（与 DEFLATE 字节打包顺序一致）。
+struct BitWriter {
+    out: Vec<u8>,
+    acc: u64,
+    nbits: u8,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self { out: Vec::new(), acc: 0, nbits: 0 }
+    }
+
+    fn write_bits(&mut self, v: u32, n: u8) {
+        self.acc |= (v as u64) << self.nbits;
+        self.nbits += n;
+        while self.nbits >= 8 {
+            self.out.push((self.acc & 0xFF) as u8);
+            self.acc >>= 8;
+            self.nbits -= 8;
+        }
+    }
+
+    /// Huffman 码按 MSB-first 写入，故先反转位序。
+    fn write_huff(&mut self, code: u32, n: u8) {
+        self.write_bits(reverse_bits(code, n), n);
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.nbits > 0 {
+            self.out.push((self.acc & 0xFF) as u8);
+        }
+        self.out
+    }
+}
+
+fn reverse_bits(mut v: u32, n: u8) -> u32 {
+    let mut r = 0u32;
+    for _ in 0..n {
+        r = (r << 1) | (v & 1);
+        v >>= 1;
+    }
+    r
+}
+
+/// fixed Huffman 字面量/长度码（RFC 1951 §3.2.6）。
+fn fixed_litlen_code(sym: u16) -> (u32, u8) {
+    match sym {
+        0..=143 => (0x30 + sym as u32, 8),
+        144..=255 => (0x190 + (sym as u32 - 144), 9),
+        256..=279 => (sym as u32 - 256, 7),
+        _ => (0xC0 + (sym as u32 - 280), 8),
+    }
+}
+
+fn len_to_code(len: u16) -> (u16, u16, u8) {
+    // 反向查找，258 优先匹配 sym 285（0 extra bits）。
+    for i in (0..LEN_BASE.len()).rev() {
+        if len >= LEN_BASE[i] {
+            return (257 + i as u16, len - LEN_BASE[i], LEN_EXTRA[i]);
+        }
+    }
+    (257, 0, 0)
+}
+
+fn dist_to_code(dist: u16) -> (u8, u16, u8) {
+    for i in (0..DIST_BASE.len()).rev() {
+        if dist >= DIST_BASE[i] {
+            return (i as u8, dist - DIST_BASE[i], DIST_EXTRA[i]);
+        }
+    }
+    (0, 0, 0)
+}
+
+/// raw DEFLATE 压缩（单块 fixed Huffman，LZ77 窗口 32 KiB）。
+/// 输出可被本模块 [`inflate`] 及任何 RFC 1951 解码器还原。
+pub fn deflate_compress(data: &[u8]) -> Vec<u8> {
+    const HASH_BITS: usize = 15;
+    const HASH_SIZE: usize = 1 << HASH_BITS;
+    const WINDOW: usize = 32768;
+    const MAX_CHAIN: usize = 96;
+    const MAX_MATCH: usize = 258;
+
+    let n = data.len();
+    let mut bw = BitWriter::new();
+    bw.write_bits(1, 1); // BFINAL
+    bw.write_bits(1, 2); // BTYPE = 01 (fixed Huffman)
+
+    let hash_at = |i: usize| -> usize {
+        let a = data[i] as usize;
+        let b = data[i + 1] as usize;
+        let c = data[i + 2] as usize;
+        ((a << 10) ^ (b << 5) ^ c) & (HASH_SIZE - 1)
+    };
+
+    let mut head = vec![usize::MAX; HASH_SIZE];
+    let mut prev = vec![usize::MAX; n.max(1)];
+    let mut i = 0usize;
+    while i < n {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        if i + 2 < n {
+            let h = hash_at(i);
+            let mut cand = head[h];
+            let mut chain = 0usize;
+            let max_len = (n - i).min(MAX_MATCH);
+            while cand != usize::MAX && i - cand <= WINDOW && chain < MAX_CHAIN {
+                let mut l = 0usize;
+                while l < max_len && data[cand + l] == data[i + l] {
+                    l += 1;
+                }
+                if l > best_len {
+                    best_len = l;
+                    best_dist = i - cand;
+                    if l >= max_len {
+                        break;
+                    }
+                }
+                cand = prev[cand];
+                chain += 1;
+            }
+        }
+        if best_len >= 3 {
+            let (sym, extra, ebits) = len_to_code(best_len as u16);
+            let (code, bits) = fixed_litlen_code(sym);
+            bw.write_huff(code, bits);
+            if ebits > 0 {
+                bw.write_bits(extra as u32, ebits);
+            }
+            let (dcode, dextra, dbits) = dist_to_code(best_dist as u16);
+            bw.write_huff(dcode as u32, 5); // fixed 距离码固定 5 位
+            if dbits > 0 {
+                bw.write_bits(dextra as u32, dbits);
+            }
+            for k in 0..best_len {
+                let p = i + k;
+                if p + 2 < n {
+                    let h = hash_at(p);
+                    prev[p] = head[h];
+                    head[h] = p;
+                }
+            }
+            i += best_len;
+        } else {
+            let (code, bits) = fixed_litlen_code(data[i] as u16);
+            bw.write_huff(code, bits);
+            if i + 2 < n {
+                let h = hash_at(i);
+                prev[i] = head[h];
+                head[h] = i;
+            }
+            i += 1;
+        }
+    }
+    let (code, bits) = fixed_litlen_code(256); // end-of-block
+    bw.write_huff(code, bits);
+    bw.finish()
+}
+
+/// gzip 容器压缩（RFC 1952，单 member，无文件名/注释）。
+pub fn gzip_compress(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF];
+    out.extend_from_slice(&deflate_compress(data));
+    let mut crc = Crc32::new();
+    crc.feed(data);
+    out.extend_from_slice(&crc.finalize().to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,5 +601,33 @@ mod tests {
         gz.extend_from_slice(&0u32.to_le_bytes()); // 错误 CRC
         gz.extend_from_slice(&3u32.to_le_bytes());
         assert!(gzip_decompress(&gz).is_err());
+    }
+
+    #[test]
+    fn deflate_compress_roundtrip() {
+        let cases: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            b"a".to_vec(),
+            b"hello hello hello world".to_vec(),
+            (0..10_000u32).map(|i| (i * 7 % 251) as u8).collect(),
+            vec![b'x'; 100_000],
+            b"The quick brown fox jumps over the lazy dog. ".repeat(500),
+        ];
+        for data in cases {
+            let c = deflate_compress(&data);
+            assert_eq!(inflate(&c).unwrap(), data, "roundtrip len={}", data.len());
+        }
+    }
+
+    #[test]
+    fn gzip_compress_roundtrip() {
+        for data in [
+            Vec::new(),
+            b"boot ramdisk test ".repeat(500),
+            vec![0u8; 70_000],
+        ] {
+            let gz = gzip_compress(&data);
+            assert_eq!(gzip_decompress(&gz).unwrap(), data);
+        }
     }
 }

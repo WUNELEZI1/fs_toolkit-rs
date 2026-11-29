@@ -15,7 +15,9 @@ pub use lz4::{
     decompress_legacy as lz4_legacy_decompress,
     decompress_frame as lz4_frame_decompress,
 };
-pub use deflate::{inflate as deflate_inflate, gzip_decompress};
+pub use deflate::{
+    inflate as deflate_inflate, gzip_decompress, deflate_compress, gzip_compress,
+};
 pub use bzip2::decompress as bzip2_decompress;
 pub use zstd::decompress as zstd_decompress;
 
