@@ -1,0 +1,116 @@
+# FsToolkit-rs
+
+零第三方依赖、全部自研的 Android 文件系统 / 镜像读写擦工具链。
+
+- **定位**：可被其他 Rust 项目直接依赖的库 crate（`fs-toolkit`），价值在公开 API；`fstool` CLI 仅作开发期回归验证入口，不安装、不分发。
+- **平台**：Windows x86_64（nightly / edition 2024 / Rust 1.87+），亦可 host 侧跑回归测试。
+- **依赖**：`[dependencies]` 为空；压缩、加密、归档、文件系统全部自研。
+- **许可证**：MIT，见 [LICENSE](LICENSE)。作者：WUNELEZI1。
+- **仓库**：https://github.com/WUNELEZI1/fs_toolkit-rs
+
+## 1. 能力矩阵
+
+### 1.1 高层 API（`src/api.rs`，其他项目首选）
+
+```
+FsImage::detect(io)                        自动探测镜像类型（ext4 / f2fs / erofs / sparse）
+FsImage::walk(io)                          遍历节点树
+FsImage::read(io, path)                    读文件内容
+FsImage::commit(io, overlay, total_size, out)   应用 Overlay 并重建写回
+Overlay::put / remove / mkdir / attr       新增 / 替换 / 删除 / 改属性
+```
+
+改写语义为 **read-modify-rebuild**：读出原镜像全部节点，应用 Overlay，再由写侧重建成新镜像；未改动节点原样保留。sparse 是容器，需先展开。ext4 / f2fs / erofs 三种文件系统均可 `commit`。
+
+### 1.2 文件系统（`src/fs/`）
+
+| 文件系统 | 读 | 写 / 格式化 | 擦除 | 关键能力 |
+|---|---|---|---|---|
+| ext4 | ✅ | ✅ `build` / `format` | — | inode / extent / xattr，清单 TSV 打包 |
+| f2fs | ✅ | ✅ `create_minimal_f2fs` | ✅ `F2fsEraser` | segment / checkpoint 最小镜像，923 直接块 + 间接 node 大文件 |
+| erofs | ✅ | ✅ 只读侧完整 | — | legacy full index、COMPRESSED_COMPACT 多 pcluster、FLAT_INLINE、deflate / lz4 / zstd、xattr |
+
+erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、zstd 跨 block 历史窗口引用，面向真机大镜像。
+
+### 1.3 镜像格式（`src/image/`）
+
+| 模块 | 能力 |
+|---|---|
+| `sparse` | Android sparse 解析 / 展开，chunk 0xCAC1 RAW / 0xCAC2 FILL / 0xCAC3 DON'T_CARE / CRC32 |
+| `gpt` | GPT 分区表解析，列出分区 / GUID |
+| `superimg` | super 动态分区 + `lp_metadata` 解析与写侧（逻辑分区表） |
+| `bootimg` | boot / recovery 头解析（v0–v4）+ ramdisk 信息 |
+| `payload` | OTA `payload.bin` 解析 + 分区提取 |
+| `sha256` | 自研 SHA-256（FIPS 180-4） |
+
+### 1.4 压缩 / 归档 / 密码学（全部自研）
+
+| 模块 | 实现 |
+|---|---|
+| `lz4` | block / legacy / frame 解压 |
+| `deflate` | inflate + gzip 解压 |
+| `bzip2` | 完整解码器（BWT + MTF + Huffman） |
+| `xz` | xz 解压（LZMA2） |
+| `zstd` | 帧容器 + RAW / RLE / COMPRESSED block + FSE + Huffman + 跨 block 历史 |
+| `xxhash` | XXH64；zstd Content_Checksum = XXH64 低 32 bit |
+| `crc32c` | CRC32C |
+| `cpio` | newc 070701 / 070702(CRC)，boot ramdisk 解析与改写 |
+| `zip` | Central Directory 解析，OTA zip 内 `payload.bin` 提取 |
+| `rsa` | PKCS#1 v1.5 SHA-256 验签、X.509 SPKI / 证书 DER 解析、多精度模幂 |
+
+### 1.5 OTA payload 支持（`src/image/payload.rs`）
+
+| op | 支持 | 说明 |
+|---|---|---|
+| REPLACE (0) | ✅ | 全量 |
+| REPLACE_BZ (1) | ✅ | bzip2 |
+| REPLACE_XZ (8) | ✅ | xz / LZMA2 |
+| REPLACE_ZSTD (14) | ✅ | zstd |
+| ZERO / DISCARD | ✅ | |
+| MOVE / BSDIFF / SOURCE_COPY / SOURCE_BSDIFF / BROTLI_BSDIFF / PUFFDIFF | ❌ | 增量 op 需旧分区 + bsdiff，明确报错而非静默产出错误镜像 |
+
+## 2. fstool CLI
+
+```
+fstool detect <image>                         自动探测镜像类型
+fstool <ext4|f2fs|erofs> info <image>         文件系统信息
+fstool <ext4|f2fs|erofs> list <image> [p]     列目录（p 为根相对路径）
+fstool <ext4|f2fs|erofs> read <image> <p> [-o <file>]   读文件内容
+fstool <ext4|f2fs|erofs> extract <image> [-d <dir>]     全量提取到目录
+fstool ext4 build <src-dir> <manifest> <out.img> <size> 打包（清单 TSV）
+fstool <ext4|f2fs> format <out.img> <size>     格式化出空镜像
+fstool sparse info|unpack <file> [-o <file>]  sparse 信息 / 展开
+fstool gpt dump <image>                       列出 GPT 分区
+fstool super info <super.img>                 列出 super 逻辑分区
+fstool boot info <boot.img>                   boot / recovery 头 + ramdisk 信息
+fstool payload info <payload.bin>             OTA payload 头 + 分区清单
+fstool payload list <payload.bin>             列出 payload 内分区
+fstool payload extract <p.bin|ota.zip> -p <part> -o <file>   提取分区镜像
+```
+
+## 3. 构建与验证
+
+```bash
+rustup toolchain install nightly
+rustup target add x86_64-pc-windows-msvc
+cargo test --target x86_64-unknown-linux-gnu
+cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
+cargo check --target x86_64-pc-windows-msvc
+```
+
+最近一次完整回归（见开发记录）：**140 tests passed / 0 failed，clippy `-D warnings` 零告警，windows-msvc check 通过**。
+
+所有解码器均用外部权威工具交叉验证，不依赖自圆其说：Python `zlib` / `bz2` / `lzma` / `zstandard` / `xxhash`、`openssl` + `cryptography`、GNU cpio 2.15、`erofs-utils 1.9.4`、按 AOSP proto 生成的 payload 与 Python `zipfile`。见 `tests/*_external.rs` 与 `tests/fixtures/`。
+
+## 4. 已知边界（明确拒绝，非静默错误）
+
+- payload 增量 op（MOVE / BSDIFF / SOURCE_* / BROTLI / PUFFDIFF）
+- erofs：packed inode、fragment / interlaced、extent index（EXTENTS）、chunk-based（layout4）
+- bzip2 randomized、xz 非 LZMA2 过滤器、ZIP 多磁盘 / 其他压缩法、sparse minor > 1
+
+设计原则：**明确报错优先于静默产出错误数据**。
+
+## 5. 更多资料
+
+- `RESEARCH.md`：官方固件下载渠道、格式规范链接、技术要点、验证方法论。
+- `examples/verify_real_boot.rs` / `verify_real_ota.rs`：真机 boot / OTA 验证入口。
