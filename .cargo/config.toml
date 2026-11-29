@@ -1,0 +1,4 @@
+# 默认目标：Windows x86_64（nightly + edition 2024）。
+# host 侧（Linux）做单元/回归测试时用 --target x86_64-unknown-linux-gnu 覆盖。
+[build]
+target = "x86_64-pc-windows-msvc"
