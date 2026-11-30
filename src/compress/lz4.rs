@@ -270,6 +270,26 @@ pub fn compress_block(src: &[u8]) -> Vec<u8> {
     out
 }
 
+/// LZ4 legacy 容器压缩（magic 0x184C2102）：连续 [u32 压缩块长][block] 段，csize=0 结束。
+/// 块上限 4 MiB（legacy 规范），收益不足时直接写未压缩 LZ4 block（全 literals）。
+pub fn compress_legacy(src: &[u8]) -> Vec<u8> {
+    const BLOCK_SIZE: usize = 4 << 20;
+    let mut out = Vec::with_capacity(src.len() + 64);
+    out.extend_from_slice(&0x184C_2102u32.to_le_bytes());
+    let mut pos = 0usize;
+    while pos < src.len() {
+        let take = BLOCK_SIZE.min(src.len() - pos);
+        let chunk = &src[pos..pos + take];
+        pos += take;
+        let comp = compress_block(chunk);
+        let block = if comp.len() < chunk.len() { &comp[..] } else { chunk };
+        out.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        out.extend_from_slice(block);
+    }
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out
+}
+
 /// LZ4 frame 压缩（magic 0x184D2204）：64 KiB 块、无内容校验、头 XXH32 校验。
 /// 压缩收益不足的块自动以未压缩块存储（最高位置 1）。
 pub fn compress_frame(src: &[u8]) -> Vec<u8> {
@@ -436,6 +456,28 @@ mod tests {
         let raw_flag = 0x8000_0000u32 | src.len() as u32;
         assert!(frame[7..11] == raw_flag.to_le_bytes(), "不可压块应为未压缩存储");
         assert_eq!(decompress_frame(&frame).unwrap(), src);
+    }
+
+    #[test]
+    fn lz4_legacy_roundtrip() {
+        // 真机 boot ramdisk 常见格式（本工作区 boot_a.img 实测为 lz4-legacy）。
+        let mut src = Vec::new();
+        for i in 0..20_000 {
+            src.extend_from_slice(b"/system/bin/");
+            src.extend_from_slice(format!("lib{i}.so\0").as_bytes());
+        }
+        let legacy = compress_legacy(&src);
+        assert_eq!(u32::from_le_bytes(legacy[0..4].try_into().unwrap()), 0x184C_2102);
+        let out = decompress_legacy(&legacy).unwrap();
+        assert_eq!(out, src);
+    }
+
+    #[test]
+    fn lz4_legacy_empty_input() {
+        let src: Vec<u8> = Vec::new();
+        let legacy = compress_legacy(&src);
+        assert_eq!(legacy.len(), 8); // magic + csize=0
+        assert_eq!(decompress_legacy(&legacy).unwrap(), src);
     }
 
     #[test]

@@ -39,7 +39,7 @@ erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、
 | `sparse` | Android sparse 解析 / 展开，chunk 0xCAC1 RAW / 0xCAC2 FILL / 0xCAC3 DON'T_CARE / CRC32 |
 | `gpt` | GPT 分区表解析，列出分区 / GUID |
 | `superimg` | super 动态分区 + `lp_metadata` 解析与写侧（逻辑分区表） |
-| `bootimg` | boot / recovery v0–v4 完整头；解包 / 打包（kernel/ramdisk/second/dtb/dtbo/signature + manifest） |
+| `bootimg` | boot / recovery v0–v4 完整头；解包 / 打包（kernel/ramdisk/second/dtb/dtbo/signature + manifest）；ramdisk 重压支持 gzip / lz4-frame / lz4-legacy / raw |
 | `vboot` | vendor_boot v3/v4 解析；解包 / 打包（vendor_ramdisk 表、bootconfig） |
 | `payload` | OTA `payload.bin` 解析 + 全量/增量分区提取（REPLACE 系列、ZERO/DISCARD、MOVE、SOURCE_COPY、BSDIFF/SOURCE_BSDIFF） |
 | `sha256` | 自研 SHA-256（FIPS 180-4） |
@@ -48,7 +48,7 @@ erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、
 
 | 模块 | 实现 |
 |---|---|
-| `lz4` | block / legacy / frame 解压；LZ4 block + frame 压缩（64KiB 块、XXH32 头校验） |
+| `lz4` | block / legacy / frame 解压；LZ4 block / legacy / frame 压缩（frame 64KiB 块 + XXH32 头校验） |
 | `deflate` | inflate + gzip 解压；fixed Huffman + LZ77 压缩（gzip 写侧） |
 | `bzip2` | 完整解码器（BWT + MTF + Huffman） |
 | `xz` | xz 解压（LZMA2） |
@@ -107,9 +107,11 @@ cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
 cargo check --target x86_64-pc-windows-msvc
 ```
 
-最近一次完整回归（见开发记录）：**163 tests passed / 0 failed，clippy `-D warnings` 零告警，windows-msvc check 通过**。
+最近一次完整回归（见开发记录）：**165 tests passed / 0 failed，clippy `-D warnings` 零告警，windows-msvc check 通过**。
 
 所有解码器均用外部权威工具交叉验证，不依赖自圆其说：Python `zlib` / `bz2` / `lzma` / `zstandard` / `xxhash`、`openssl` + `cryptography`、GNU cpio 2.15、`erofs-utils 1.9.4`、按 AOSP proto 生成的 payload 与 Python `zipfile`。见 `tests/*_external.rs` 与 `tests/fixtures/`。
+
+**真机镜像回归**：现场 32MB boot（v4 + lz4-legacy ramdisk）与 9MB boot（v0 + gzip）解包成功；v4 lz4-legacy 镜像改 cmdline → repack → 再解包，kernel 20MB 与 cpio 2.1MB 字节完全一致。
 
 ## 4. 已知边界（明确拒绝，非静默错误）
 
