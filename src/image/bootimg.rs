@@ -490,6 +490,7 @@ fn compress_ramdisk(cpio: &[u8], fmt: &str) -> Result<Vec<u8>> {
     match fmt {
         "gzip" => Ok(crate::compress::gzip_compress(cpio)),
         "lz4-frame" => Ok(crate::compress::lz4_frame_compress(cpio)),
+        "lz4-legacy" => Ok(crate::compress::lz4_legacy_compress(cpio)),
         "raw" | "none" | "" => Ok(cpio.to_vec()),
         other => Err(Error::msg(format!(
             "ramdisk 原格式 {other} 暂不支持重新压缩；可保留原 ramdisk 文件，或改 manifest 的 ramdisk_format=gzip / lz4-frame"

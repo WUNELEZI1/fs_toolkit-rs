@@ -13,6 +13,7 @@ pub(crate) mod xxhash;
 pub use lz4::{
     compress_block as lz4_block_compress,
     compress_frame as lz4_frame_compress,
+    compress_legacy as lz4_legacy_compress,
     decompress as lz4_decompress,
     decompress_legacy as lz4_legacy_decompress,
     decompress_frame as lz4_frame_decompress,
