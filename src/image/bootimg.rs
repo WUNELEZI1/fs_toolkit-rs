@@ -485,13 +485,14 @@ fn read_opt(path: &PathBuf) -> Vec<u8> {
     fs::read(path).unwrap_or_default()
 }
 
-/// ramdisk 重新压缩。仅支持 gzip / raw；其余格式在修改 cpio 后明确报错。
+/// ramdisk 重新压缩。支持 gzip / lz4-frame / raw；其余格式在修改 cpio 后明确报错。
 fn compress_ramdisk(cpio: &[u8], fmt: &str) -> Result<Vec<u8>> {
     match fmt {
         "gzip" => Ok(crate::compress::gzip_compress(cpio)),
+        "lz4-frame" => Ok(crate::compress::lz4_frame_compress(cpio)),
         "raw" | "none" | "" => Ok(cpio.to_vec()),
         other => Err(Error::msg(format!(
-            "ramdisk 原格式 {other} 暂不支持重新压缩；可保留原 ramdisk 文件，或改 manifest 的 ramdisk_format=gzip"
+            "ramdisk 原格式 {other} 暂不支持重新压缩；可保留原 ramdisk 文件，或改 manifest 的 ramdisk_format=gzip / lz4-frame"
         ))),
     }
 }
@@ -747,6 +748,50 @@ mod tests {
         let entries = ramdisk_cpio(&mut io, &h).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "init");
+    }
+
+    #[test]
+    fn lz4_frame_ramdisk() {
+        let cpio = crate::archive::cpio::build(&[
+            CpioEntry::file("init", b"ok".to_vec()),
+            CpioEntry::file("fstab", b"/dev/root / ext4 ro\n".repeat(20)),
+        ])
+        .unwrap();
+        let lz4 = crate::compress::lz4_frame_compress(&cpio);
+        let img = make_boot(&lz4);
+        let mut io = MemImage::new(&img);
+        let h = open(&mut io).unwrap();
+        assert_eq!(ramdisk_format(&mut io, &h).unwrap(), "lz4-frame");
+        let entries = ramdisk_cpio(&mut io, &h).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "init");
+    }
+
+    #[test]
+    fn unpack_repack_roundtrip_lz4_frame() {
+        let cpio = crate::archive::cpio::build(&[CpioEntry::file(
+            "init",
+            b"echo lz4 ramdisk\n".repeat(64),
+        )])
+        .unwrap();
+        let img = make_boot(&crate::compress::lz4_frame_compress(&cpio));
+        let mut io = MemImage::new(&img);
+        let dir = std::env::temp_dir().join(format!("fstool-boot-lz4-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        unpack(&mut io, &dir).unwrap();
+        // 删除原始 ramdisk → repack 必须从 ramdisk.cpio 按 manifest 格式重压
+        fs::remove_file(dir.join("ramdisk")).unwrap();
+
+        let out = dir.join("repacked.img");
+        repack(&dir, &out).unwrap();
+        let bytes = fs::read(&out).unwrap();
+        let mut io2 = MemImage::new(bytes);
+        let h2 = open(&mut io2).unwrap();
+        assert_eq!(ramdisk_format(&mut io2, &h2).unwrap(), "lz4-frame");
+        let entries = ramdisk_cpio(&mut io2, &h2).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "init");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -72,6 +72,69 @@ pub fn content_checksum(data: &[u8]) -> u32 {
     xxh64(data) as u32
 }
 
+// ---------------------------------------------------------------------------
+// XXH32（LZ4 frame 头校验）
+// ---------------------------------------------------------------------------
+
+const P1_32: u32 = 0x9E37_79B1;
+const P2_32: u32 = 0x85EB_CA77;
+const P3_32: u32 = 0xC2B2_AE3D;
+const P4_32: u32 = 0x27D4_EB2F;
+const P5_32: u32 = 0x1656_67B1;
+
+#[inline]
+fn round32(acc: u32, input: u32) -> u32 {
+    acc.wrapping_add(input.wrapping_mul(P2_32))
+        .rotate_left(13)
+        .wrapping_mul(P1_32)
+}
+
+/// XXH32 32bit 摘要（seed=0）。
+pub fn xxh32(data: &[u8]) -> u32 {
+    let len = data.len();
+    let mut p = 0usize;
+    let mut h: u32;
+    if len >= 16 {
+        let mut v1 = P1_32.wrapping_add(P2_32);
+        let mut v2 = P2_32;
+        let mut v3 = 0u32;
+        let mut v4 = 0u32.wrapping_sub(P1_32);
+        while p + 16 <= len {
+            v1 = round32(v1, u32::from_le_bytes(data[p..p + 4].try_into().unwrap()));
+            v2 = round32(v2, u32::from_le_bytes(data[p + 4..p + 8].try_into().unwrap()));
+            v3 = round32(v3, u32::from_le_bytes(data[p + 8..p + 12].try_into().unwrap()));
+            v4 = round32(v4, u32::from_le_bytes(data[p + 12..p + 16].try_into().unwrap()));
+            p += 16;
+        }
+        h = v1
+            .rotate_left(1)
+            .wrapping_add(v2.rotate_left(7))
+            .wrapping_add(v3.rotate_left(12))
+            .wrapping_add(v4.rotate_left(18));
+    } else {
+        h = P5_32;
+    }
+    h = h.wrapping_add(len as u32);
+    while p + 4 <= len {
+        h = h.wrapping_add(
+            u32::from_le_bytes(data[p..p + 4].try_into().unwrap()).wrapping_mul(P3_32),
+        );
+        h = h.rotate_left(17).wrapping_mul(P4_32);
+        p += 4;
+    }
+    while p < len {
+        h = h.wrapping_add((data[p] as u32).wrapping_mul(P5_32));
+        h = h.rotate_left(11).wrapping_mul(P1_32);
+        p += 1;
+    }
+    h ^= h >> 15;
+    h = h.wrapping_mul(P2_32);
+    h ^= h >> 13;
+    h = h.wrapping_mul(P3_32);
+    h ^= h >> 16;
+    h
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
