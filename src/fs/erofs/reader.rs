@@ -36,6 +36,8 @@ struct Superblock {
     feature_incompat: u32,
     /// superblock 可用的压缩算法位图（Z_EROFS_COMPRESSION_*）。
     available_compr_algs: u16,
+    /// fragment 数据使用的 packed inode（0 表示无 fragment 特性）。
+    packed_nid: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -70,12 +72,14 @@ struct LCluster {
 pub struct ErofsReader<'a> {
     io: &'a mut dyn RandomRead,
     sb: Superblock,
+    /// packed inode 解压后的完整数据（fragment 文件从此切片），惰性加载。
+    packed_cache: Option<Vec<u8>>,
 }
 
 impl<'a> ErofsReader<'a> {
     pub fn open(io: &'a mut dyn RandomRead) -> Result<Self> {
         let sb = Self::read_super(io)?;
-        Ok(Self { io, sb })
+        Ok(Self { io, sb, packed_cache: None })
     }
 
     fn read_super(io: &mut dyn RandomRead) -> Result<Superblock> {
@@ -116,6 +120,8 @@ impl<'a> ErofsReader<'a> {
         let xattr_blkaddr = u32::from_le_bytes(head[44..48].try_into().unwrap()) as u64;
         let feature_incompat = u32::from_le_bytes(head[0x50..0x54].try_into().unwrap());
         let available_compr_algs = u16::from_le_bytes(head[0x54..0x56].try_into().unwrap());
+        // packed_nid @ 0x60（96）：fragment 特性下指向存放 fragment 数据的 packed inode。
+        let packed_nid = u64::from_le_bytes(head[0x60..0x68].try_into().unwrap());
         Ok(Superblock {
             block_size,
             blkszbits,
@@ -125,6 +131,7 @@ impl<'a> ErofsReader<'a> {
             xattr_blkaddr,
             feature_incompat,
             available_compr_algs,
+            packed_nid,
         })
     }
 
@@ -210,9 +217,91 @@ impl<'a> ErofsReader<'a> {
         self.io.read_at(blkaddr * self.sb.block_size, self.sb.block_size)
     }
 
+    /// 解析 inode 的 `z_erofs_map_header`（紧邻 inode 元数据之后，8 字节）。
+    /// 返回 `Some(fragmentoff)` 表示整文件存放在 packed inode；
+    /// 返回 `None` 表示普通文件；尾部 fragment（非整文件）明确报错。
+    fn fragment_offset(&mut self, inode: &Inode) -> Result<Option<u64>> {
+        let hdr_off = self.inode_abs_offset(inode)
+            + self.inode_ondisk_size(inode) as u64
+            + self.inline_xattr_bytes(inode) as u64;
+        let raw = self.io.read_at(hdr_off, 8)?;
+        if raw.len() != 8 {
+            return Err(Error::msg("erofs map header 短读"));
+        }
+        let v = u64::from_le_bytes(raw[..8].try_into().unwrap());
+        if v >> 63 != 0 {
+            return Ok(Some(v & !(1u64 << 63)));
+        }
+        // 非整文件 fragment：h_advise bit5（FRAGMENT_PCLUSTER）表示尾部 pcluster 在 packed inode。
+        let advise = u16::from_le_bytes([raw[4], raw[5]]);
+        if advise & 0x0020 != 0 {
+            return Err(Error::msg(
+                "erofs fragment: 仅尾部 pcluster 打包（非整文件）暂不支持",
+            ));
+        }
+        Ok(None)
+    }
+
+    /// inode 在镜像内的绝对字节偏移。
+    fn inode_abs_offset(&self, inode: &Inode) -> u64 {
+        let per_block = self.sb.block_size / 32;
+        let blk = self.sb.meta_blkaddr + inode.nid / per_block;
+        blk * self.sb.block_size + (inode.nid % per_block) * 32
+    }
+
+    /// 从 packed inode 的已解压数据中切片得到 fragment 文件内容。
+    fn read_fragment(&mut self, frag_off: u64, size: usize) -> Result<Vec<u8>> {
+        let packed = self.packed_bytes()?;
+        let start = usize::try_from(frag_off).map_err(|_| Error::msg("fragment 偏移溢出"))?;
+        let end = start
+            .checked_add(size)
+            .ok_or_else(|| Error::msg("fragment 范围溢出"))?;
+        if end > packed.len() {
+            return Err(Error::msg(format!(
+                "erofs fragment 越界: off={start} len={size} packed={}",
+                packed.len()
+            )));
+        }
+        Ok(packed[start..end].to_vec())
+    }
+
+    /// 惰性加载 packed inode 的完整数据（其为普通压缩/flat inode，不会自引用）。
+    fn packed_bytes(&mut self) -> Result<Vec<u8>> {
+        if let Some(v) = &self.packed_cache {
+            return Ok(v.clone());
+        }
+        if self.sb.packed_nid == 0 {
+            return Err(Error::msg("erofs fragment: superblock 无 packed_nid"));
+        }
+        let inode = self.read_inode(self.sb.packed_nid)?;
+        // packed inode 若使用 interlaced pcluster（advise bit4），其块内多 pcluster 交错，
+        // 当前 compact/full index 解码不还原该布局，继续读会得到部分错误数据 —— 必须明确拒绝。
+        if inode.datalayout == 1 || inode.datalayout == 3 {
+            let (advise, _, _) = self.z_map_header(&inode)?;
+            const INTERLACED: u16 = 0x10;
+            if advise & INTERLACED != 0 {
+                return Err(Error::msg(
+                    "erofs fragment: packed inode 使用 interlaced pcluster，暂不支持",
+                ));
+            }
+        }
+        let data = self.read_file_data(&inode)?;
+        self.packed_cache = Some(data.clone());
+        Ok(data)
+    }
+
     /// 读取文件的原始内容。
     fn read_file_data(&mut self, inode: &Inode) -> Result<Vec<u8>> {
         let size = inode.size as usize;
+        // fragment：数据存放在 packed inode。先处理「整文件即 fragment」的情况
+        // （map header 最高位为 1，其余 63 位为 packed 内偏移）。
+        // 只有压缩布局（1/3）才有 map header；layout4 的 inode 后紧跟 chunk index 数组，
+        // 不能按 map header 解析。
+        if inode.datalayout == 1 || inode.datalayout == 3 {
+            if let Some(frag_off) = self.fragment_offset(inode)? {
+                return self.read_fragment(frag_off, size);
+            }
+        }
         match inode.datalayout {
             0 => {
                 // FLAT_PLAIN：i_u.blkaddr 指向数据块起点，连续 nblocks 块（不压缩）
@@ -265,8 +354,77 @@ impl<'a> ErofsReader<'a> {
                 Ok(out)
             }
             3 => self.read_compressed_modern(inode, size),
+            4 => self.read_chunk_based(inode, size),
             _ => Err(Error::msg(format!("erofs 未知 datalayout {}", inode.datalayout))),
         }
+    }
+
+    /// chunk-based 布局（datalayout=4）：文件按固定大小 chunk 切分，每 chunk 映射到
+    /// 独立物理块；blkaddr=0 表示稀疏洞（全零）。
+    ///
+    /// on-disk（Linux `erofs_fs.h`）：
+    /// - `i_u.chunk_info.format`：低 5 位为 chunkbits **增量**（chunkbits = blkszbits + 值），
+    ///   bit5 = INDEXES。有 INDEXES 时每个 chunk 用 8 字节索引
+    ///   （`startblk_hi/advise:u16, device_id:u16, blkaddr:u32`）；无 INDEXES 时为
+    ///   紧凑的 4 字节 blkaddr 数组。
+    /// - 索引/数组紧跟 inode 元数据（inode_isize + xattr_isize）之后。
+    fn read_chunk_based(&mut self, inode: &Inode, size: usize) -> Result<Vec<u8>> {
+        const CHUNK_FORMAT_BLKBITS_MASK: u32 = 0x1F;
+        const CHUNK_FORMAT_INDEXES: u32 = 0x20;
+
+        let format = inode.iu & 0xFFFF;
+        let blkszbits = self.sb.block_size.trailing_zeros();
+        let chunkbits = blkszbits + (format & CHUNK_FORMAT_BLKBITS_MASK);
+        if chunkbits > 30 {
+            return Err(Error::msg(format!("erofs chunk-based: 非法 chunkbits {chunkbits}")));
+        }
+        let chunk_size = 1usize << chunkbits;
+        let nchunks = size.div_ceil(chunk_size);
+        // 有 INDEXES → 8 字节索引；否则 4 字节 blkaddr 数组。
+        let has_indexes = format & CHUNK_FORMAT_INDEXES != 0;
+        let entry_size = if has_indexes { 8u64 } else { 4u64 };
+
+        // 数组起点 = inode 位置 + inode 结构大小 + inline xattr
+        let per_block = self.sb.block_size / 32;
+        let ino_off = self.sb.meta_blkaddr * self.sb.block_size
+            + (inode.nid / per_block) * self.sb.block_size
+            + (inode.nid % per_block) * 32;
+        let idx_off = ino_off
+            + self.inode_ondisk_size(inode) as u64
+            + self.inline_xattr_bytes(inode) as u64;
+
+        let mut out = Vec::with_capacity(size);
+        for i in 0..nchunks {
+            let raw = self.io.read_at(idx_off + (i as u64) * entry_size, entry_size)?;
+            if raw.len() != entry_size as usize {
+                return Err(Error::msg("erofs chunk index 短读"));
+            }
+            let device_id = u16::from_le_bytes([raw[2], raw[3]]);
+            let blkaddr = if has_indexes {
+                u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]])
+            } else {
+                u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+            };
+            let take = chunk_size.min(size - i * chunk_size);
+            if blkaddr == 0 {
+                // 稀疏洞
+                out.resize(out.len() + take, 0);
+                continue;
+            }
+            if device_id != 0 {
+                return Err(Error::msg(format!(
+                    "erofs chunk-based: 多设备 chunk（device_id={device_id}）不支持"
+                )));
+            }
+            let pa = blkaddr as u64 * self.sb.block_size;
+            let data = self.io.read_at(pa, take as u64)?;
+            if data.len() != take {
+                return Err(Error::msg("erofs chunk 数据短读"));
+            }
+            out.extend_from_slice(&data);
+        }
+        out.truncate(size);
+        Ok(out)
     }
 
     fn inode_ondisk_size(&self, inode: &Inode) -> usize {

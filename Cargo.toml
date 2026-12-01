@@ -7,7 +7,6 @@ description = "零依赖、全自研的 Android 文件系统/镜像读写擦工�
 license = "MIT"
 authors = ["WUNELEZI1"]
 repository = "https://github.com/WUNELEZI1/fs_toolkit-rs"
-homepage = "https://github.com/WUNELEZI1/fs_toolkit-rs"
 readme = "README.md"
 keywords = ["android", "ext4", "f2fs", "erofs", "bootimg"]
 categories = ["filesystem", "embedded", "command-line-utilities", "development-tools"]
