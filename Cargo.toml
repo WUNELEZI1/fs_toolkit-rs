@@ -3,9 +3,14 @@ name = "fs-toolkit"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.87"
-description = "零依赖、全自研的 Android 文件系统/镜像读写擦工具链（ext4/f2fs/erofs/sparse/gpt/super/lz4）"
+description = "零依赖、全自研的 Android 文件系统/镜像读写擦工具链（ext4/f2fs/erofs/sparse/gpt/super/boot/payload/压缩）"
 license = "MIT"
 authors = ["WUNELEZI1"]
+repository = "https://github.com/WUNELEZI1/fs_toolkit-rs"
+readme = "README.md"
+keywords = ["android", "ext4", "f2fs", "erofs", "bootimg"]
+categories = ["filesystem", "embedded", "command-line-utilities", "development-tools"]
+exclude = ["/.workbuddy", "/AGENTS.md", "/target"]
 
 [lib]
 name = "fs_toolkit"
