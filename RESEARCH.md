@@ -56,7 +56,9 @@
 - **erofs**：Linux kernel `Documentation/filesystems/erofs.rst`；
   - `include/erofs_fs.h`（inode datalayout 枚举：0=FLAT_PLAIN, 1=COMPRESSED_FULL, 2=FLAT_INLINE, 3=COMPRESSED_COMPACT, 4=CHUNK_BASED）
   - CHUNK_BASED 要点：`i_u.chunk_info.format` 低 5 位是 chunkbits **增量**（chunkbits = blkszbits + 值），bit5=INDEXES；有 INDEXES 时每 chunk 8B（`startblk_hi/advise:u16, device_id:u16, blkaddr:u32`），无 INDEXES 时为紧凑 4B blkaddr 数组；数组紧跟在 inode 元数据（inode_isize + xattr_isize）之后，blkaddr=0 表示稀疏洞。
-  - fragment：superblock `packed_nid` @0x60 指向 packed inode；整文件 fragment 的 `z_erofs_map_header` 最高位为 1、低 63 位是 packed 内偏移。erofs-utils 默认给 packed inode 启用 interlaced pcluster（advise bit4），当前明确拒绝。
+  - fragment：superblock `packed_nid` @0x60 指向 packed inode。整文件 fragment 的 `z_erofs_map_header` 最高位为 1、低 63 位为 packed 内偏移；仅尾部 pcluster 打包时 `h_advise` bit5 置位，偏移取 header 低 32 位（`h_fragmentoff`）。尾部 extent 的判定是「覆盖到文件末尾的那个 HEAD」，与 lcn 是否越过 totalidx 无关。
+  - PLAIN head 分两种物理布局：SHIFTED（无 INTERLACED，物理从 `pblk*blksize` 起）与 INTERLACED（advise bit4，物理从 `pblk*blksize + clusterofs` 起）。搞错会得到整段错位或全零。
+  - compact index 的 `fragmentoff` 定位在 map header；packed inode 本身常为 COMPRESSED_COMPACT + interlaced pcluster，需先能正确解压它才能取 fragment 数据。
   - `lib/zmap.c`（`z_erofs_load_compact_lcluster` / `z_erofs_map_blocks_fo` / `get_compacted_la_distance`）——本工具 compact index 解码的权威参照
   - `lib/data.c` tailpacking 分支——FLAT_INLINE 两段拼接的语义来源
   - 参考实现：erofs-utils（`mkfs.erofs` / `fsck.erofs` / `dump.erofs`）
@@ -114,7 +116,7 @@
 
 ## 5. 待办 / 未覆盖
 
-- erofs 高级布局：packed inode / fragment（packed inode 使用 interlaced pcluster，erofs-utils 默认产物）、extent index(EXTENTS)。CHUNK_BASED(layout4) 已支持。
+- erofs 高级布局：extent index(EXTENTS)。CHUNK_BASED(layout4) 与 fragment/packed inode 已支持。
 - payload 增量 op 剩余：BROTLI_BSDIFF / PUFFDIFF / ZUCCHINI / LZ4DIFF_*（BSDIFF / SOURCE_BSDIFF 已实现）。
 - f2fs 压缩文件读取（Android 13+ `FS_COMPR_FL`，本机无此类样本）。
 - 压缩写侧仅 lz4（block/legacy/frame）、gzip 与 xz（LZMA2）；bzip2 / zstd 仍只有解压。

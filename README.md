@@ -30,9 +30,9 @@ Overlay::put / remove / mkdir / attr       新增 / 替换 / 删除 / 改属性
 |---|---|---|---|---|
 | ext4 | ✅ | ✅ `build` / `format` | — | inode / extent / xattr，清单 TSV 打包；支持 64BIT 大镜像（>16 TiB）解析 |
 | f2fs | ✅ | ✅ `create_minimal_f2fs` | ✅ `F2fsEraser` | segment / checkpoint 最小镜像，923 直接块 + 间接 node 大文件 |
-| erofs | ✅ | ✅ `commit` 重建 | — | legacy full index、COMPRESSED_COMPACT 多 pcluster、big pcluster、FLAT_INLINE、**CHUNK_BASED(layout4)**、deflate / lz4 / zstd、xattr |
+| erofs | ✅ | ✅ `commit` 重建 | — | legacy full index、COMPRESSED_COMPACT 多 pcluster、big pcluster、FLAT_INLINE、CHUNK_BASED(layout4)、**fragment / packed inode（含尾部 pcluster 与 interlaced）**、deflate / lz4 / zstd、xattr |
 
-erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、zstd 跨 block 历史窗口引用，面向真机大镜像。`CHUNK_BASED`（layout4，含 4 字节 blkaddr 数组与 8 字节 index 两种形态）已完整支持。
+erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、zstd 跨 block 历史窗口引用，面向真机大镜像。`CHUNK_BASED`（layout4，含 4 字节 blkaddr 数组与 8 字节 index 两种形态）与 `fragment`（整文件打包 / 仅尾部 pcluster 打包，packed inode 为 interlaced 亦可）已完整支持，erofs-utils 1.7.1 生成的 4 类镜像 96 个文件全部逐字节比对通过。
 
 ### 1.3 镜像格式（`src/image/`）
 
@@ -118,7 +118,7 @@ cargo check --target x86_64-pc-windows-msvc
 ## 4. 已知边界（明确拒绝，非静默错误）
 
 - payload 补丁 op（BROTLI_BSDIFF / PUFFDIFF / ZUCCHINI / LZ4DIFF_*）
-- erofs：packed inode / fragment（packed inode 为 interlaced pcluster，erofs-utils 默认产物，明确报错）、extent index（EXTENTS）
+- erofs：extent index（EXTENTS）布局
 - 压缩写侧覆盖 lz4（block / legacy / frame）、gzip、xz（LZMA2）；bzip2 / zstd 仍只有解压
 - bzip2 randomized、xz 非 LZMA2 过滤器、ZIP 多磁盘 / 其他压缩法、sparse minor > 1
 

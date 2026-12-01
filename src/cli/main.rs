@@ -165,6 +165,26 @@ fn cmd_fs(kind: &str, a: &[String]) -> Result<()> {
                 None => { std::io::stdout().write_all(&data)?; }
             }
         }
+        "nid" => {
+            // 调试用：按 nid 读取 inode 数据（packed inode 等无路径节点）。仅 erofs 支持。
+            if kind != "erofs" {
+                return Err(Error::msg("nid 仅支持 erofs"));
+            }
+            let nid_s = a.get(2).ok_or_else(|| Error::msg("用法: ... nid <image> <nid> [-o file]"))?;
+            let nid: u64 = nid_s
+                .parse()
+                .map_err(|_| Error::msg(format!("非法 nid: {nid_s}")))?;
+            let data = fs_toolkit::fs::erofs::ErofsReader::open(&mut io)?.read_nid(nid)?;
+            match parse_opt(a, "-o") {
+                Some(p) => {
+                    fs::write(&p, &data)?;
+                    println!("OK: wrote {} bytes (nid={nid}) to {p}", data.len());
+                }
+                None => {
+                    std::io::stdout().write_all(&data)?;
+                }
+            }
+        }
         "extract" => {
             let dir = parse_opt(a, "-d").unwrap_or_else(|| "extracted".to_string());
             fs::create_dir_all(&dir)?;
