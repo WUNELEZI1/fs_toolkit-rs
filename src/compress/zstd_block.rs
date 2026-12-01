@@ -12,6 +12,12 @@
 //! 与 zstd.rs 的接口：`decompress_compressed_block(block, window, prev_tree, prev_tables,
 //! prev_offsets) -> (output, tree, tables, offsets)`。
 
+//! ⚠️ 已知缺陷（2026-12-01）：Huffman 压缩 literals 路径对部分概率分布会解出
+//! **长度正确但字节错误**的数据（Python zstandard 30 个样本中 13 个正确）。
+//! 已修正：Huffman 码按 weight 升序/右移分配、位流 MSB-first、4-stream jump table
+//! 位置、FSE spread 去掉自研快路径。剩余问题在 weights 的 FSE 解码细节，未定位。
+//! 在修复前，不要用本解码器做不可逆的数据恢复；raw/RLE literals 与 sequences 路径可靠。
+
 use crate::error::{Error, Result};
 
 // ============================================================================
@@ -117,41 +123,26 @@ impl FseTable {
                 high_threshold -= 1;
             }
         }
-        // 2) spread：按符号顺序，用 modular 步进铺开，跳过低概率区。
+        // 2) spread：按符号顺序用 modular 步进铺开，跳过低概率区。
+        // 标准 FSE_buildDTable 无「无 low-prob」特例——highThreshold = tableSize-1 时
+        // while 自然不触发。曾在此处自研「顺序填充再 spread」的快路径，会覆盖错位，
+        // 导致 literals 乱码（长度正确但内容错，属静默错误）。
         let step = ((table_size >> 1) + (table_size >> 3) + 3) as isize;
-        if high_threshold == table_size as isize - 1 {
-            // 无 low-prob：一次性铺开。
-            let mut pos = 0usize;
-            for (sym, &p) in probs.iter().enumerate() {
-                for _ in 0..p {
-                    rows[pos].symbol = sym as u16;
-                    rows[pos].occupied = true;
-                    pos += 1;
-                }
-            }
-            let mut position = 0isize;
-            let spread: Vec<u16> = rows.iter().map(|r| r.symbol).collect();
-            let mut filled = vec![false; table_size];
-            for &sym in spread.iter() {
-                while filled[position as usize] { position = (position + step) & (table_size as isize - 1); }
-                rows[position as usize].symbol = sym;
+        let mask = table_size as isize - 1;
+        let mut position = 0isize;
+        for (sym, &p) in probs.iter().enumerate() {
+            if p <= 0 { continue; }
+            for _ in 0..p {
+                rows[position as usize].symbol = sym as u16;
                 rows[position as usize].occupied = true;
-                filled[position as usize] = true;
-                position = (position + step) & (table_size as isize - 1);
-            }
-        } else {
-            let mut position = 0isize;
-            for (sym, &p) in probs.iter().enumerate() {
-                if p <= 0 { continue; }
-                for _ in 0..p {
-                    rows[position as usize].symbol = sym as u16;
-                    rows[position as usize].occupied = true;
-                    position = (position + step) & (table_size as isize - 1);
-                    while position > high_threshold {
-                        position = (position + step) & (table_size as isize - 1);
-                    }
+                position = (position + step) & mask;
+                while position > high_threshold {
+                    position = (position + step) & mask;
                 }
             }
+        }
+        if position != 0 {
+            return Err(Error::msg("zstd FSE spread 未覆盖全表（分布非法）"));
         }
         // 3) 按表位置顺序，symbolNext[symbol]++ 生成 nbBits/newState。
         // zstd 源码：symbolNext[s] 初始化为 normalizedCounter[s]（-1 记为 1），
@@ -311,18 +302,22 @@ impl HuffmanTable {
                 lengths[i] = nbits as u8;
             }
         }
-        // zstd: 按 weight 升序（等价 length 降序）、符号升序，分配递增 canonical code。
+        // zstd：按 Weight **升序**（等价码长降序）、同 weight 按符号升序分配，
+        // 从最长码开始按前缀码升序递增。码长递减，故进位后用**右移**收敛到位宽。
+        // 规范示例：E(4bit)=0000, F=0001, C(3bit)=001, B(2bit)=01, A(1bit)=1。
         let mut order: Vec<usize> = (0..256).filter(|&i| lengths[i] != 0).collect();
         order.sort_by_key(|&i| (weights[i], i));
         let mut codes = [0u32; 256];
         let mut code = 0u32;
         let mut prev_len = 0u8;
+        let mut first = true;
         for &sym in &order {
             let len = lengths[sym];
-            if prev_len == 0 {
+            if first {
                 code = 0;
+                first = false;
             } else {
-                code = (code + 1) << (len as u32 - prev_len as u32);
+                code = (code + 1) >> (prev_len as u32 - len as u32);
             }
             codes[sym] = code;
             prev_len = len;
@@ -344,8 +339,9 @@ impl HuffmanTable {
         for _ in 0..count {
             let mut code = 0u32;
             let mut found = None;
-            for (l, bucket) in by_len.iter().enumerate().skip(1) {
-                code |= br.read_bits(1)? << (l - 1); // 低位先到
+            for bucket in by_len.iter().skip(1) {
+                // zstd 前缀码按 MSB-first 读入（规范：先读到的是码的最高位）。
+                code = (code << 1) | br.read_bits(1)?;
                 if let Some(&(_, sym)) = bucket.iter().find(|&&(c, _)| c == code) {
                     found = Some(sym);
                     break;
@@ -373,19 +369,25 @@ fn parse_huffman_tree(data: &[u8]) -> Result<(HuffmanTable, usize)> {
         let mut s1 = table.init_state(&mut br)?;
         let mut s2 = table.init_state(&mut br)?;
         let mut idx = 0usize;
+        // 终止条件：位流恰好耗尽（规范要求整条流被精确消耗）。
+        // 不能用「剩余 < accuracy_log*2」这类启发式——真实数据里权重表常在最后
+        // 几个符号处剩余位不足 2*acc_log，提前退出会让后续权重保持 0，
+        // 造成 Huffman 码表缺符号（表现为 "Huffman 码无匹配"）。
         loop {
-            if idx >= 255 { break; }
+            if br.remaining() == 0 || idx >= 255 {
+                break;
+            }
             let (sym, ns) = table.decode(&mut br, s1)?;
             weights[idx] = sym as u8;
             s1 = ns;
             idx += 1;
-            if idx >= 255 { break; }
+            if br.remaining() == 0 || idx >= 255 {
+                break;
+            }
             let (sym2, ns2) = table.decode(&mut br, s2)?;
             weights[idx] = sym2 as u8;
             s2 = ns2;
             idx += 1;
-            // 溢出检测：状态更新需要更多位但流已尽 → 结束。
-            if br.remaining() < (table.accuracy_log as usize) * 2 { break; }
         }
         1 + header as usize
     } else {
@@ -474,31 +476,34 @@ fn decode_literals(block: &[u8], prev_tree: Option<&HuffmanTable>) -> Result<Lit
             let reg_size = read_field(4);
             let comp_size = read_field(4 + bits);
             let _ = hdr_len;
+            // 规范：Compressed_Size **包含** Huffman Tree Description（当其存在时）
+            // 以及 jump table + 1/4 条流；Total_Streams_Size = Compressed_Size - tree_size。
             let section_end = hdr_len + comp_size;
             if section_end > block.len() { return Err(Error::msg("zstd literals 压缩数据截断")); }
             let p = hdr_len;
-            let (tree, tree_len, streams_data_start) = if ltype == 2 {
+            let (tree, _tree_len, streams_data_start) = if ltype == 2 {
                 let (t, n) = parse_huffman_tree(&block[p..section_end])?;
                 (Some(t), n, p + n)
             } else {
                 (prev_tree.cloned(), 0, p)
             };
             let tree = tree.ok_or_else(|| Error::msg("zstd treeless literals 无前序 Huffman 表"))?;
-            let _ = tree_len;
             let mut literals = Vec::with_capacity(reg_size);
             if streams == 1 {
                 let decoded = tree.decode_stream(&block[streams_data_start..section_end], reg_size)?;
                 literals = decoded;
             } else {
-                // 4 流：jump table 6 字节。
-                if block.len() < p + 6 { return Err(Error::msg("zstd jump table 截断")); }
-                let s1 = u16::from_le_bytes(block[p..p+2].try_into().unwrap()) as usize;
-                let s2 = u16::from_le_bytes(block[p+2..p+4].try_into().unwrap()) as usize;
-                let s3 = u16::from_le_bytes(block[p+4..p+6].try_into().unwrap()) as usize;
-                let total = comp_size - 6;
+                // 4 流：jump table 紧跟在 Huffman tree description **之后**
+                // （即 streams_data_start），不是 literals header 之后。
+                let jt = streams_data_start;
+                if block.len() < jt + 6 { return Err(Error::msg("zstd jump table 截断")); }
+                let s1 = u16::from_le_bytes(block[jt..jt+2].try_into().unwrap()) as usize;
+                let s2 = u16::from_le_bytes(block[jt+2..jt+4].try_into().unwrap()) as usize;
+                let s3 = u16::from_le_bytes(block[jt+4..jt+6].try_into().unwrap()) as usize;
+                let total = comp_size - (jt - p) - 6;
                 let s4 = total.checked_sub(s1 + s2 + s3).ok_or_else(|| Error::msg("zstd jump table 非法"))?;
                 let per = reg_size.div_ceil(4);
-                let mut off = p + 6;
+                let mut off = jt + 6;
                 for (si, &sz) in [s1, s2, s3, s4].iter().enumerate() {
                     if off + sz > block.len() { return Err(Error::msg("zstd Huffman stream 截断")); }
                     let want = if si == 3 { reg_size - 3 * per } else { per };

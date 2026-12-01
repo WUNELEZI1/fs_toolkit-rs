@@ -41,7 +41,7 @@ erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、
 | `sparse` | Android sparse 解析 / 展开，chunk 0xCAC1 RAW / 0xCAC2 FILL / 0xCAC3 DON'T_CARE / CRC32 |
 | `gpt` | GPT 分区表解析，列出分区 / GUID |
 | `superimg` | super 动态分区 + `lp_metadata` 解析与写侧（逻辑分区表） |
-| `bootimg` | boot / recovery v0–v4 完整头；解包 / 打包（kernel/ramdisk/second/dtb/dtbo/signature + manifest）；ramdisk 重压支持 gzip / lz4-frame / lz4-legacy / xz / raw |
+| `bootimg` | boot / recovery v0–v4 完整头；解包 / 打包（kernel/ramdisk/second/dtb/dtbo/signature + manifest）；ramdisk 重压支持 gzip / lz4-frame / lz4-legacy / xz / zstd / raw |
 | `vboot` | vendor_boot v3/v4 解析；解包 / 打包（vendor_ramdisk 表、bootconfig） |
 | `payload` | OTA `payload.bin` 解析 + 全量/增量分区提取（REPLACE 系列、ZERO/DISCARD、MOVE、SOURCE_COPY、BSDIFF/SOURCE_BSDIFF） |
 | `sha256` | 自研 SHA-256（FIPS 180-4） |
@@ -54,7 +54,8 @@ erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、
 | `deflate` | inflate + gzip 解压；fixed Huffman + LZ77 压缩（gzip 写侧） |
 | `bzip2` | 完整解码器（BWT + MTF + Huffman） |
 | `xz` | xz 解压 + **压缩**（LZMA2 range encoder / LZ77 hash chain / 完整 xz 容器，Python lzma 严格校验通过） |
-| `zstd` | 帧容器 + RAW / RLE / COMPRESSED block + FSE + Huffman + 跨 block 历史 |
+| `zstd` | 解压支持 raw / RLE / Huffman literals（**Huffman 路径有已知缺陷，见边界**）；**压缩**输出 raw/RLE block，Python zstandard 校验通过 |
+| `zstd` | 帧容器 + RAW / RLE / COMPRESSED block + FSE + Huffman + 跨 block 历史（Huffman literals 有已知缺陷，见第 4 节） |
 | `xxhash` | XXH64 + XXH32；zstd Content_Checksum、LZ4 frame HC 校验 |
 | `crc32c` | CRC32C |
 | `cpio` | newc 070701 / 070702(CRC)，boot ramdisk 解析与改写 |
@@ -119,7 +120,8 @@ cargo check --target x86_64-pc-windows-msvc
 
 - payload 补丁 op（BROTLI_BSDIFF / PUFFDIFF / ZUCCHINI / LZ4DIFF_*）
 - erofs：extent index（EXTENTS）布局
-- 压缩写侧覆盖 lz4（block / legacy / frame）、gzip、xz（LZMA2）；bzip2 / zstd 仍只有解压
+- 压缩写侧覆盖 lz4（block / legacy / frame）、gzip、xz（LZMA2）、zstd（raw/RLE block，不做熵编码）；bzip2 仍只有解压
+- **zstd 解压的 Huffman literals 路径存在已知缺陷**：Python zstandard 生成的 30 个样本中 17 个解出的内容与原文不一致（长度正确、字节错）。当前只保证 raw/RLE literals 正确；关键数据请用 `zstd -t` 交叉验证。该问题已在跟进，未修复前不要依赖 zstd 解压做数据恢复
 - bzip2 randomized、xz 非 LZMA2 过滤器、ZIP 多磁盘 / 其他压缩法、sparse minor > 1
 
 设计原则：**明确报错优先于静默产出错误数据**。
