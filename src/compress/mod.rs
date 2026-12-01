@@ -23,7 +23,7 @@ pub use deflate::{
     inflate as deflate_inflate, gzip_decompress, deflate_compress, gzip_compress,
 };
 pub use bzip2::decompress as bzip2_decompress;
-pub use zstd::decompress as zstd_decompress;
+pub use zstd::{compress as zstd_compress, decompress as zstd_decompress};
 pub use xz::compress as xz_compress;
 
 /// 按数据头 magic 自动识别并解压 boot ramdisk / erofs 内容。
@@ -41,6 +41,10 @@ pub fn decompress_auto(data: &[u8]) -> crate::error::Result<Vec<u8>> {
         }
         if data[0..4] == [0xFD, 0x37, 0x7A, 0x58] {
             return crate::compress::xz::decompress(data);
+        }
+        // zstd frame magic 0xFD2FB528（LE 字节序 28 B5 2F FD）
+        if data[0..4] == [0x28, 0xB5, 0x2F, 0xFD] {
+            return zstd::decompress(data);
         }
     }
     // 未压缩：原样返回。
