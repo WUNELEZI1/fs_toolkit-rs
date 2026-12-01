@@ -41,6 +41,9 @@
 | 小米 | Redmi Note 10 Pro 4G (sweet, MTK Helio G95) | EEA Recovery OTA `V14.0.9.0.TKFEUXM`，`miui_SWEETEEAGlobal_..._13.0.zip` | 4.0 GB | 见 `tests/real_firmware_roundtrip.rs` / 本轮实测 |
 | 小米 | Redmi Note 10 Pro 4G (sweet) | EEA Fastboot `.tgz` `sweet_eea_global_images_..._f8148fe5db.tgz` | 6.5 GB | 含裸分区 img / super |
 | 小米 | 小米 17 (pudding, HyperOS 4 / Android 17) | Recovery OTA `OS4.0.1.0.XPCMIXM` | ~8 GB | 直链已验证可下 |
+| 通用 | boot_a.img（厂商 v4 boot） | `boot_a.zip` | 32 MiB | **v4 + lz4-legacy ramdisk**；unpack → 改 cmdline → repack → 再 unpack，kernel/cpio 字节一致 |
+| 通用 | boot.img（旧 Android qcom） | `update.zip` | 9 MiB | **v0 + gzip ramdisk**；info/unpack 通过 |
+| 通用 | system.img（753 MiB ext4） | `HW_Kitty_system.img` | 753 MiB | `ext4 info` 枚举 2132 条目、根目录正确列出，验证 64bit 大镜像解析 |
 
 ---
 
@@ -59,8 +62,16 @@
 ### 3.2 压缩
 
 - **DEFLATE**：RFC 1951；**gzip**：RFC 1952。
+- **LZ4**：block / legacy / frame 三种容器。
+  - block：token 高 4 位 literals 长度、低 4 位 match 长度-4，均以 0xFF 续长；offset 小端 u16。
+  - legacy：magic `0x184C2102` + 连续 `[u32 csize][block]`，`csize=0` 结束；块上限 4 MiB。
+  - frame：magic `0x184D2204`，FLG（version 01 / B.Indep / B.Checksum / C.Size / C.Checksum / DictID）、BD（bit4..6 块大小：4=64KiB…7=4MiB）、HC=`xxh32(FLG..DictID)>>8`；块长最高位 1 表示未压缩存储。
+  - 写侧约束：最后一个 match 不得进入输入末尾 12 字节，末 5 字节必须为 literals（否则标准解码器判非法）。
+- **XXH32**：LZ4 frame 头校验必需；与 XXH64 同族不同常量（P1 0x9E3779B1 等）。
 - **bzip2**：BWT + MTF + Huffman；`blockRandomised` 为可选项（本工具拒绝）。
 - **LZMA / xz**：xz 格式 `.xz`，LZMA2 filter（本工具仅支持 LZMA2，BCJ 等过滤器拒绝）。
+  - 写侧实现要点（踩过的坑）：range encoder 的 `low = (u32)low << 8` 必须按 32 位截断，写成 u64 左移会使整个位流错位；footer CRC32 覆盖 Backward Size(4) + Stream Flags(2) 共 6 字节，不是仅 4 字节；LZMA2 后续 chunk 用 reset mode 2（0xC0，不重置字典），首个 chunk 才用 mode 3（0xE0），因为字典重置后 prev 字节被规范为 0；chunk 边界 literal context 需传上一 chunk 末字节。
+  - LZMA2 chunk 的 packed_size 字段是 u16（≤65536），压缩后超限或压不动时回退未压缩块（ctrl 0x01/0x02）。
 - **ZSTD**：RFC 8878。
   - Frame：magic `0xFD2FB528`、Frame_Header_Descriptor、FCS flag（2 字节字段需 `+256`）、Window_Descriptor、字典 ID、Content_Checksum。
   - Block 类型：RAW / RLE / COMPRESSED。
@@ -78,6 +89,10 @@
 - **super / lp_metadata**：Android dynamic partitions，`lp_metadata` 结构 + `super` 头部。
 - **bootimg**：AOSP `system/core/mkbootimg/`；头 magic `ANDROID!`，版本 0/1/v2/v3/v4。
 - **OTA payload**：AOSP `update_engine`，`CrAU` header + protobuf `DeltaArchiveManifest`（`ota_update_metadata.proto` / `delta_archive.proto`）；`InstallOperation` type：REPLACE=0 / REPLACE_BZ=1 / MOVE=2 / BSDIFF=3 / SOURCE_COPY=4 / SOURCE_BSDIFF=5 / REPLACE_XZ=8 / REPLACE_ZSTD=14（社区扩展）。blob 从 `blobs` 区按 offset/length 取。
+  - **BSDIFF40**：头 `BSDIFF40` + 3×i64 大端（ctrl_size / diff_size / new_size），随后 ctrl / diff / extra 三块均 bzip2 压缩。
+  - ctrl 块每三元组 24 字节（3 × offtin）：`(diff_len, extra_len, seek_adj)`；offtin 为**固定 8 字节、buf[0] 最低位**，符号位在 `buf[7]&0x80`（`y = buf[7]&0x7F; y = y*256 + buf[6] … + buf[0]`）。
+  - 应用：`out += old[pos..pos+diff_len] + diff`，再追加 `extra_len` 字节，`pos += diff_len + seek_adj`。
+  - AOSP 语义：BSDIFF 源为当前目标缓冲区（分区内），SOURCE_BSDIFF 源为旧分区 `src_extents`。
 - **ZIP**：PKWARE APPNOTE；Central Directory 定位 EOCD；OTA zip 内 `payload.bin` + `payload_metadata.bin`。
 - **cpio**：newc 格式 magic `070701`，CRC 变体 `070702`；boot ramdisk 内常见。
 - **RSA/X.509**：PKCS#1 v1.5（RFC 8017），SPKI DER 解析；OTA metadata signature 验签。
@@ -98,6 +113,8 @@
 ## 5. 待办 / 未覆盖
 
 - erofs 高级布局：packed inode、fragment/interlaced、extent index(EXTENTS)、chunk-based(layout4)。
-- payload 增量 op：MOVE/BSDIFF/SOURCE_*/BROTLI_BSDIFF/ZUCCHINI/PUFFDIFF。
+- payload 增量 op 剩余：BROTLI_BSDIFF / PUFFDIFF / ZUCCHINI / LZ4DIFF_*（BSDIFF / SOURCE_BSDIFF 已实现）。
+- f2fs 压缩文件读取（Android 13+ `FS_COMPR_FL`，本机无此类样本）。
+- 压缩写侧仅 lz4（block/legacy/frame）、gzip 与 xz（LZMA2）；bzip2 / zstd 仍只有解压。
 - 边缘项：bzip2 randomized、xz 非 LZMA2 过滤器、ZIP 多磁盘/其他压缩法、sparse minor>1。
 - 上述均为现实 OTA 工具链不产生的格式，且缺可靠 oracle，设计上明确拒绝。

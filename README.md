@@ -28,7 +28,7 @@ Overlay::put / remove / mkdir / attr       新增 / 替换 / 删除 / 改属性
 |---|---|---|---|---|
 | ext4 | ✅ | ✅ `build` / `format` | — | inode / extent / xattr，清单 TSV 打包；支持 64BIT 大镜像（>16 TiB）解析 |
 | f2fs | ✅ | ✅ `create_minimal_f2fs` | ✅ `F2fsEraser` | segment / checkpoint 最小镜像，923 直接块 + 间接 node 大文件 |
-| erofs | ✅ | ✅ 只读侧完整 | — | legacy full index、COMPRESSED_COMPACT 多 pcluster、FLAT_INLINE、deflate / lz4 / zstd、xattr |
+| erofs | ✅ | ✅ `commit` 重建 | — | legacy full index、COMPRESSED_COMPACT 多 pcluster、FLAT_INLINE、deflate / lz4 / zstd、xattr |
 
 erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、zstd 跨 block 历史窗口引用，面向真机大镜像。
 
@@ -39,7 +39,7 @@ erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、
 | `sparse` | Android sparse 解析 / 展开，chunk 0xCAC1 RAW / 0xCAC2 FILL / 0xCAC3 DON'T_CARE / CRC32 |
 | `gpt` | GPT 分区表解析，列出分区 / GUID |
 | `superimg` | super 动态分区 + `lp_metadata` 解析与写侧（逻辑分区表） |
-| `bootimg` | boot / recovery v0–v4 完整头；解包 / 打包（kernel/ramdisk/second/dtb/dtbo/signature + manifest）；ramdisk 重压支持 gzip / lz4-frame / lz4-legacy / raw |
+| `bootimg` | boot / recovery v0–v4 完整头；解包 / 打包（kernel/ramdisk/second/dtb/dtbo/signature + manifest）；ramdisk 重压支持 gzip / lz4-frame / lz4-legacy / xz / raw |
 | `vboot` | vendor_boot v3/v4 解析；解包 / 打包（vendor_ramdisk 表、bootconfig） |
 | `payload` | OTA `payload.bin` 解析 + 全量/增量分区提取（REPLACE 系列、ZERO/DISCARD、MOVE、SOURCE_COPY、BSDIFF/SOURCE_BSDIFF） |
 | `sha256` | 自研 SHA-256（FIPS 180-4） |
@@ -51,7 +51,7 @@ erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、
 | `lz4` | block / legacy / frame 解压；LZ4 block / legacy / frame 压缩（frame 64KiB 块 + XXH32 头校验） |
 | `deflate` | inflate + gzip 解压；fixed Huffman + LZ77 压缩（gzip 写侧） |
 | `bzip2` | 完整解码器（BWT + MTF + Huffman） |
-| `xz` | xz 解压（LZMA2） |
+| `xz` | xz 解压 + **压缩**（LZMA2 range encoder / LZ77 hash chain / 完整 xz 容器，Python lzma 严格校验通过） |
 | `zstd` | 帧容器 + RAW / RLE / COMPRESSED block + FSE + Huffman + 跨 block 历史 |
 | `xxhash` | XXH64 + XXH32；zstd Content_Checksum、LZ4 frame HC 校验 |
 | `crc32c` | CRC32C |
@@ -107,7 +107,7 @@ cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
 cargo check --target x86_64-pc-windows-msvc
 ```
 
-最近一次完整回归（见开发记录）：**165 tests passed / 0 failed，clippy `-D warnings` 零告警，windows-msvc check 通过**。
+最近一次完整回归（见开发记录）：**169 tests passed / 0 failed，clippy `-D warnings` 零告警，windows-msvc check 通过**。
 
 所有解码器均用外部权威工具交叉验证，不依赖自圆其说：Python `zlib` / `bz2` / `lzma` / `zstandard` / `xxhash`、`openssl` + `cryptography`、GNU cpio 2.15、`erofs-utils 1.9.4`、按 AOSP proto 生成的 payload 与 Python `zipfile`。见 `tests/*_external.rs` 与 `tests/fixtures/`。
 
@@ -117,6 +117,7 @@ cargo check --target x86_64-pc-windows-msvc
 
 - payload 补丁 op（BROTLI_BSDIFF / PUFFDIFF / ZUCCHINI / LZ4DIFF_*）
 - erofs：packed inode、fragment / interlaced、extent index（EXTENTS）、chunk-based（layout4）
+- 压缩写侧覆盖 lz4（block / legacy / frame）、gzip、xz（LZMA2）；bzip2 / zstd 仍只有解压
 - bzip2 randomized、xz 非 LZMA2 过滤器、ZIP 多磁盘 / 其他压缩法、sparse minor > 1
 
 设计原则：**明确报错优先于静默产出错误数据**。

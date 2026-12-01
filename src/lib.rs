@@ -8,10 +8,10 @@
 //! 分层：
 //! - [`api`]：**高层统一入口**（探测/读取/提取/改写/写回），其他项目首选。
 //! - [`error`] / [`io`] / [`traits`] / [`xattr`]：核心抽象（随机读 IO、统一读写擦 trait）。
-//! - [`image`]：镜像层（sparse / gpt / super lp_metadata / bootimg）。
+//! - [`image`]：镜像层（sparse / gpt / super lp_metadata / bootimg / vendor_boot / payload）。
 //! - [`fs`]：文件系统层（ext4 / f2fs / erofs）。
-//! - [`compress`]：自研压缩（lz4 / DEFLATE / gzip / xz 解压）。
-//! - [`archive`]：归档层（cpio newc，boot ramdisk 解析/改写）。
+//! - [`compress`]：自研压缩（lz4 / DEFLATE / gzip / bzip2 / xz / zstd / xxhash；lz4 与 gzip 含压缩写侧）。
+//! - [`archive`]：归档层（cpio newc，boot ramdisk 解析/改写；zip 读取）。
 
 pub mod api;
 pub mod error;

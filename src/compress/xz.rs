@@ -248,6 +248,129 @@ fn lzma2_decompress(data: &[u8], _dict_size: u32) -> Result<(Vec<u8>, usize)> {
     Ok((out, pos))
 }
 
+/// xz 容器压缩（LZMA2 filter + CRC32 check）。供 boot xz ramdisk 重打包使用。
+///
+/// 输出为单个 Block 的完整 xz 流（stream header → block → index → footer），
+/// 任何标准 xz 实现（xz -d / Python lzma / 7z）均可解。
+pub fn compress(data: &[u8]) -> Result<Vec<u8>> {
+    use crate::compress::lzma::LzmaEncoder;
+
+    // check type 0x01 = CRC32
+    let flags: [u8; 2] = [0x00, 0x01];
+    let mut out = Vec::with_capacity(data.len() / 2 + 128);
+
+    // --- stream header ---
+    out.extend_from_slice(STREAM_MAGIC);
+    out.extend_from_slice(&flags);
+    out.extend_from_slice(&crc32(&flags).to_le_bytes());
+
+    // --- block header（size 字节 + flags/filter/props + CRC32）---
+    let dict_prop: u8 = 22; // 8 MiB 字典
+    let mut bh = Vec::with_capacity(8);
+    bh.push(0x00); // block flags：1 filter，无 size 字段
+    bh.push(0x21); // filter id = LZMA2
+    bh.push(0x01); // props size = 1
+    bh.push(dict_prop);
+    while (bh.len() + 1) % 4 != 0 {
+        bh.push(0x00);
+    }
+    // 总大小 = size 字节(1) + 内容 + CRC32(4)，且必须是 4 的倍数
+    let hsize = bh.len() + 1 + 4;
+    let mut hdr = Vec::with_capacity(hsize);
+    hdr.push((hsize / 4 - 1) as u8);
+    hdr.extend_from_slice(&bh);
+    hdr.extend_from_slice(&crc32(&hdr.clone()).to_le_bytes());
+    out.extend_from_slice(&hdr);
+
+    // --- block data：LZMA2 chunks ---
+    let data_start = out.len();
+    const CHUNK: usize = 64 << 10;
+    let mut first = true;
+    let mut prev_byte = 0u8;
+    for chunk in data.chunks(CHUNK) {
+        let mut enc = LzmaEncoder::new(3, 0, 2)?;
+        let packed = enc.compress_block(chunk, prev_byte)?;
+        // LZMA2 的 packed_size 字段是 u16（最大 65536）；超限或压不动时回退未压缩块。
+        if packed.len() > 0x1_0000 || packed.len() >= chunk.len() {
+            let ctrl = if first { 0x01 } else { 0x02 }; // 0x01 兼字典重置
+            out.push(ctrl);
+            let n = chunk.len() - 1;
+            out.extend_from_slice(&(n as u16).to_be_bytes());
+            out.extend_from_slice(chunk);
+        } else {
+            let unpacked_minus1 = chunk.len() - 1;
+            // ctrl bit7=1(LZMA)；bit5=state reset；bit6=新 props。
+            // 首个 chunk 还需字典重置（reset mode 3 = 0xE0，此时 prev 字节恒视为 0）；
+            // 后续 chunk 用 mode 2（0xC0，不重置字典），prev 字节沿用上一 chunk 末字节，
+            // 与 liblzma 的历史视图一致——否则 literal context 会错位。
+            let reset_bits: u8 = if first { 0x60 } else { 0x40 };
+            let ctrl = 0x80u8 | reset_bits | (((unpacked_minus1 >> 16) & 0x1F) as u8);
+            out.push(ctrl);
+            out.extend_from_slice(&((unpacked_minus1 & 0xFFFF) as u16).to_be_bytes());
+            out.extend_from_slice(&((packed.len() - 1) as u16).to_be_bytes());
+            out.push(enc.props_byte());
+            out.extend_from_slice(&packed);
+        }
+        first = false;
+        prev_byte = chunk[chunk.len() - 1];
+    }
+    out.push(0x00); // LZMA2 结束标记
+    let compressed_len = out.len() - data_start;
+
+    // block padding 到 4 字节对齐（不计入 unpadded size）
+    while out.len() % 4 != 0 {
+        out.push(0x00);
+    }
+    // check：CRC32(原始数据)
+    out.extend_from_slice(&crc32(data).to_le_bytes());
+
+    // index 记录的 Unpadded_Size = block header + 压缩数据 + check（不含 padding）
+    let unpadded_block_len = hsize + compressed_len + 4;
+
+    // --- index ---
+    let index_start = out.len();
+    out.push(0x00); // index indicator
+    push_varint(&mut out, 1); // 记录数
+    push_varint(&mut out, unpadded_block_len as u32);
+    push_varint(&mut out, data.len() as u32);
+    while out.len() % 4 != 0 {
+        out.push(0x00);
+    }
+    let index_len = out.len() - index_start + 4;
+    out.extend_from_slice(&crc32(&out[index_start..]).to_le_bytes());
+
+    // --- footer ---
+    // CRC32 覆盖 Backward Size(4) + Stream Flags(2) 共 6 字节（xz spec 5.2.1.2）。
+    let backward_size = (index_len / 4 - 1) as u32;
+    let mut ftr = Vec::with_capacity(6);
+    ftr.extend_from_slice(&backward_size.to_le_bytes());
+    ftr.extend_from_slice(&flags);
+    out.extend_from_slice(&crc32(&ftr).to_le_bytes());
+    out.extend_from_slice(&ftr);
+    out.extend_from_slice(b"YZ");
+    Ok(out)
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = crate::image::sparse::Crc32::new();
+    c.feed(data);
+    c.finalize()
+}
+
+fn push_varint(out: &mut Vec<u8>, mut v: u32) {
+    loop {
+        let mut b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,6 +445,45 @@ mod tests {
         let expect = b"The quick brown fox jumps over the lazy dog. ".repeat(20);
         let out = decompress(xz).unwrap();
         assert_eq!(out, expect);
+    }
+
+    #[test]
+    fn xz_compress_roundtrip_short() {
+        let data = b"The quick brown fox jumps over the lazy dog. ".repeat(20);
+        let xz = compress(&data).unwrap();
+        assert_eq!(&xz[0..6], STREAM_MAGIC);
+        assert_eq!(&xz[xz.len() - 2..], b"YZ");
+        let out = decompress(&xz).unwrap();
+        assert_eq!(out, data);
+        assert!(xz.len() < data.len(), "重复文本应压缩");
+    }
+
+    #[test]
+    fn xz_compress_roundtrip_multichunk() {
+        // > 64 KiB 触发多 LZMA2 chunk。
+        let mut data = Vec::new();
+        for i in 0..6000 {
+            data.extend_from_slice(format!("line {i}: cpio entry payload text\n").as_bytes());
+        }
+        let xz = compress(&data).unwrap();
+        assert_eq!(decompress(&xz).unwrap(), data);
+    }
+
+    #[test]
+    fn xz_compress_roundtrip_incompressible() {
+        // 高熵数据 → 部分 chunk 回退未压缩块，仍需正确往返。
+        let data: Vec<u8> = (0..200_000u64)
+            .map(|i| (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8)
+            .collect();
+        let xz = compress(&data).unwrap();
+        assert_eq!(decompress(&xz).unwrap(), data);
+    }
+
+    #[test]
+    fn xz_compress_empty() {
+        let xz = compress(b"").unwrap();
+        assert_eq!(&xz[0..6], STREAM_MAGIC);
+        assert_eq!(decompress(&xz).unwrap(), b"");
     }
 
     #[test]

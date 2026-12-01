@@ -1,4 +1,5 @@
-//! 自研压缩：lz4 block/legacy/frame、DEFLATE/gzip、xz —— 全部零依赖。
+//! 自研压缩：lz4 block/legacy/frame、DEFLATE/gzip、bzip2、xz、zstd —— 全部零依赖。
+//! lz4（block/legacy/frame）与 gzip 含**压缩写侧**；bzip2/xz/zstd 目前仅解压。
 //! boot ramdisk 支持 gzip / lz4-legacy / lz4-frame / xz / 未压缩。
 
 pub mod lz4;
@@ -23,6 +24,7 @@ pub use deflate::{
 };
 pub use bzip2::decompress as bzip2_decompress;
 pub use zstd::decompress as zstd_decompress;
+pub use xz::compress as xz_compress;
 
 /// 按数据头 magic 自动识别并解压 boot ramdisk / erofs 内容。
 pub fn decompress_auto(data: &[u8]) -> crate::error::Result<Vec<u8>> {
