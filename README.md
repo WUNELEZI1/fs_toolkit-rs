@@ -1,5 +1,7 @@
 # FsToolkit-rs
 
+[![CI](https://github.com/WUNELEZI1/fs_toolkit-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/WUNELEZI1/fs_toolkit-rs/actions/workflows/ci.yml)
+
 零第三方依赖、全部自研的 Android 文件系统 / 镜像读写擦工具链。
 
 - **定位**：可被其他 Rust 项目直接依赖的库 crate（`fs-toolkit`），价值在公开 API；`fstool` CLI 仅作开发期回归验证入口，不安装、不分发。
