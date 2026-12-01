@@ -68,6 +68,17 @@ struct LCluster {
     cblkcnt: u32,       // 由 CBLKCNT 解析出的压缩块数（0=未指定）
 }
 
+/// fragment 信息：数据的存放方式。
+#[derive(Debug, Clone, Copy)]
+enum Fragment {
+    /// 无 fragment，按常规解压。
+    None,
+    /// 整文件存放在 packed inode，值为 packed 内偏移。
+    Whole(u64),
+    /// 仅尾部 pcluster 在 packed inode，值为 packed 内偏移。
+    Tail(u64),
+}
+
 /// erofs 只读读取器。
 pub struct ErofsReader<'a> {
     io: &'a mut dyn RandomRead,
@@ -80,6 +91,12 @@ impl<'a> ErofsReader<'a> {
     pub fn open(io: &'a mut dyn RandomRead) -> Result<Self> {
         let sb = Self::read_super(io)?;
         Ok(Self { io, sb, packed_cache: None })
+    }
+
+    /// 按 nid 直接读取 inode 数据（调试用：可导出 packed inode 等无路径节点）。
+    pub fn read_nid(&mut self, nid: u64) -> Result<Vec<u8>> {
+        let inode = self.read_inode(nid)?;
+        self.read_file_data(&inode)
     }
 
     fn read_super(io: &mut dyn RandomRead) -> Result<Superblock> {
@@ -218,9 +235,11 @@ impl<'a> ErofsReader<'a> {
     }
 
     /// 解析 inode 的 `z_erofs_map_header`（紧邻 inode 元数据之后，8 字节）。
-    /// 返回 `Some(fragmentoff)` 表示整文件存放在 packed inode；
-    /// 返回 `None` 表示普通文件；尾部 fragment（非整文件）明确报错。
-    fn fragment_offset(&mut self, inode: &Inode) -> Result<Option<u64>> {
+    ///
+    /// - header 最高位为 1 → 整文件存放在 packed inode，其余 63 位为偏移；
+    /// - `h_advise` bit5（FRAGMENT_PCLUSTER）→ 仅尾部 pcluster 在 packed inode，
+    ///   偏移取 `h_fragmentoff`（header 低 32 位）。
+    fn fragment_info(&mut self, inode: &Inode) -> Result<Fragment> {
         let hdr_off = self.inode_abs_offset(inode)
             + self.inode_ondisk_size(inode) as u64
             + self.inline_xattr_bytes(inode) as u64;
@@ -230,16 +249,17 @@ impl<'a> ErofsReader<'a> {
         }
         let v = u64::from_le_bytes(raw[..8].try_into().unwrap());
         if v >> 63 != 0 {
-            return Ok(Some(v & !(1u64 << 63)));
+            return Ok(Fragment::Whole(v & !(1u64 << 63)));
         }
-        // 非整文件 fragment：h_advise bit5（FRAGMENT_PCLUSTER）表示尾部 pcluster 在 packed inode。
         let advise = u16::from_le_bytes([raw[4], raw[5]]);
-        if advise & 0x0020 != 0 {
-            return Err(Error::msg(
-                "erofs fragment: 仅尾部 pcluster 打包（非整文件）暂不支持",
-            ));
+        const FRAGMENT_PCLUSTER: u16 = 0x0020;
+        if advise & FRAGMENT_PCLUSTER != 0 {
+            // compact index（layout3）下 fragmentoff 为 32 位；
+            // full index（layout1）的高 32 位来自 m.pblk，真机极少见，这里按 32 位处理。
+            let frag_off = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as u64;
+            return Ok(Fragment::Tail(frag_off));
         }
-        Ok(None)
+        Ok(Fragment::None)
     }
 
     /// inode 在镜像内的绝对字节偏移。
@@ -274,17 +294,6 @@ impl<'a> ErofsReader<'a> {
             return Err(Error::msg("erofs fragment: superblock 无 packed_nid"));
         }
         let inode = self.read_inode(self.sb.packed_nid)?;
-        // packed inode 若使用 interlaced pcluster（advise bit4），其块内多 pcluster 交错，
-        // 当前 compact/full index 解码不还原该布局，继续读会得到部分错误数据 —— 必须明确拒绝。
-        if inode.datalayout == 1 || inode.datalayout == 3 {
-            let (advise, _, _) = self.z_map_header(&inode)?;
-            const INTERLACED: u16 = 0x10;
-            if advise & INTERLACED != 0 {
-                return Err(Error::msg(
-                    "erofs fragment: packed inode 使用 interlaced pcluster，暂不支持",
-                ));
-            }
-        }
         let data = self.read_file_data(&inode)?;
         self.packed_cache = Some(data.clone());
         Ok(data)
@@ -293,13 +302,14 @@ impl<'a> ErofsReader<'a> {
     /// 读取文件的原始内容。
     fn read_file_data(&mut self, inode: &Inode) -> Result<Vec<u8>> {
         let size = inode.size as usize;
-        // fragment：数据存放在 packed inode。先处理「整文件即 fragment」的情况
-        // （map header 最高位为 1，其余 63 位为 packed 内偏移）。
-        // 只有压缩布局（1/3）才有 map header；layout4 的 inode 后紧跟 chunk index 数组，
-        // 不能按 map header 解析。
+        // fragment：数据存放在 packed inode。只有压缩布局（1/3）才有 map header；
+        // layout4 的 inode 后紧跟 chunk index 数组，不能按 map header 解析。
+        let mut frag_tail: Option<u64> = None;
         if inode.datalayout == 1 || inode.datalayout == 3 {
-            if let Some(frag_off) = self.fragment_offset(inode)? {
-                return self.read_fragment(frag_off, size);
+            match self.fragment_info(inode)? {
+                Fragment::Whole(off) => return self.read_fragment(off, size),
+                Fragment::Tail(off) => frag_tail = Some(off),
+                Fragment::None => {}
             }
         }
         match inode.datalayout {
@@ -317,6 +327,11 @@ impl<'a> ErofsReader<'a> {
             1 => {
                 // COMPRESSED_FULL：现代 full index（有 map_header）用定长 index；
                 // 老式 VLE（无 map_header）回退到 decompressed index。
+                if frag_tail.is_some() {
+                    return Err(Error::msg(
+                        "erofs fragment: full index 的尾部 fragment 暂不支持",
+                    ));
+                }
                 if self.sb.feature_incompat & 0x1 != 0 {
                     self.read_compressed_full_index(inode, size)
                 } else {
@@ -353,7 +368,7 @@ impl<'a> ErofsReader<'a> {
                 out.truncate(size);
                 Ok(out)
             }
-            3 => self.read_compressed_modern(inode, size),
+            3 => self.read_compressed_modern(inode, size, frag_tail),
             4 => self.read_chunk_based(inode, size),
             _ => Err(Error::msg(format!("erofs 未知 datalayout {}", inode.datalayout))),
         }
@@ -659,7 +674,12 @@ impl<'a> ErofsReader<'a> {
     ///
     /// 逐 HEAD 遍历：解压每个 pcluster，逐 lcn 扫描定位下一个 HEAD 以确定
     /// 覆盖的逻辑区间，拼接所有区间。支持单 pcluster 与多 pcluster 大文件。
-    fn read_compressed_modern(&mut self, inode: &Inode, size: usize) -> Result<Vec<u8>> {
+    fn read_compressed_modern(
+        &mut self,
+        inode: &Inode,
+        size: usize,
+        frag_tail: Option<u64>,
+    ) -> Result<Vec<u8>> {
         let (advise, lclusterbits, alg_idx) = self.z_map_header(inode)?;
         // 算法 id：无 compr_cfgs 时 h_algorithmtype 直接是 Z_EROFS_COMPRESSION_*；
         // 有 compr_cfgs 时是 ccfg 索引，这里在单算法镜像下由 available_compr_algs 推断。
@@ -718,15 +738,55 @@ impl<'a> ErofsReader<'a> {
                 break;
             }
 
-            if cur.typ == 0 {
-                // PLAIN HEAD：未压缩，pblk 起连续块；数据对应 map_la（clusterofs 已含于 map_la）
-                let nblocks = covered.div_ceil(self.sb.block_size as usize);
-                let mut seg = Vec::with_capacity(nblocks * self.sb.block_size as usize);
-                for b in 0..nblocks {
-                    seg.extend_from_slice(&self.read_block(cur.pblk as u64 + b as u64)?);
+            // 尾部 pcluster 打包：最后一个 HEAD（其覆盖区间延伸到文件末尾）的数据不在
+            // 本 pcluster，而在 packed inode 的 fragmentoff 处，长度 = 该 extent 的逻辑长度。
+            // 尾部 extent = 覆盖到文件末尾的那个（内核 FINDTAIL 记录的 tailextent_headlcn），
+            // 与 next 是否越过 totalidx 无关。
+            let is_tail = covered_end >= size;
+            if let Some(fo) = frag_tail {
+                if is_tail {
+                    let packed = self.packed_bytes()?;
+                    let start =
+                        usize::try_from(fo).map_err(|_| Error::msg("fragment 偏移溢出"))?;
+                    let end = start
+                        .checked_add(covered)
+                        .ok_or_else(|| Error::msg("fragment 范围溢出"))?;
+                    if end > packed.len() {
+                        return Err(Error::msg(format!(
+                            "erofs 尾部 fragment 越界: off={start} len={covered} packed={}",
+                            packed.len()
+                        )));
+                    }
+                    out.extend_from_slice(&packed[start..end]);
+                    lcn = next;
+                    continue;
                 }
-                let take = covered.min(seg.len());
-                out.extend_from_slice(&seg[..take]);
+            }
+
+            if cur.typ == 0 {
+                // PLAIN HEAD：未压缩数据，直接物理拷贝。起点分两种（内核 zmap.c）：
+                // - SHIFTED（无 INTERLACED 标志）：物理从 pblk*block_size 起，
+                //   逻辑写到 map_la（块内 cofs 处）；
+                // - INTERLACED：物理从 pblk*block_size + clusterofs 起（数据与其它
+                //   pcluster 在块内交错存放）。
+                let bs = self.sb.block_size;
+                const ADVISE_INTERLACED: u16 = 0x0010;
+                let shift = if advise & ADVISE_INTERLACED != 0 {
+                    cur.clusterofs as u64
+                } else {
+                    0
+                };
+                let mut pos = cur.pblk as u64 * bs + shift;
+                let mut remaining = covered;
+                while remaining > 0 {
+                    let blk = pos / bs;
+                    let off = (pos % bs) as usize;
+                    let block = self.read_block(blk)?;
+                    let n = (bs as usize - off).min(remaining);
+                    out.extend_from_slice(&block[off..off + n]);
+                    pos += n as u64;
+                    remaining -= n;
+                }
             } else {
                 // 解压输出 decomp[0] 对应 map_la（内核 map.m_la = (lcn<<bits)|clusterofs，
                 // decompress 输出即该处数据）；clusterofs 只用于算 map_la/covered_end，
