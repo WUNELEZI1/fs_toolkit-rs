@@ -1,0 +1,10 @@
+# 测试 fixture 一律按二进制处理：erofs/ext4/zip 等镜像与 expected_* 原文
+# 必须逐字节保真，任何行尾转换都会让 include_bytes! 断言失败。
+tests/fixtures/** -text
+tests/fixtures/** binary
+
+# Rust 源码统一 LF 入库
+*.rs text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.md text eol=lf
