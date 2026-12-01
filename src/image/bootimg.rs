@@ -360,6 +360,10 @@ fn detect_format(raw: &[u8]) -> &'static str {
         if raw[0..4] == [0xFD, 0x37, 0x7A, 0x58] {
             return "xz";
         }
+        // zstd frame magic 0xFD2FB528（LE 字节序 28 B5 2F FD）
+        if raw[0..4] == [0x28, 0xB5, 0x2F, 0xFD] {
+            return "zstd";
+        }
     }
     "raw"
 }
@@ -492,6 +496,7 @@ fn compress_ramdisk(cpio: &[u8], fmt: &str) -> Result<Vec<u8>> {
         "lz4-frame" => Ok(crate::compress::lz4_frame_compress(cpio)),
         "lz4-legacy" => Ok(crate::compress::lz4_legacy_compress(cpio)),
         "xz" => crate::compress::xz_compress(cpio),
+        "zstd" => crate::compress::zstd_compress(cpio),
         "raw" | "none" | "" => Ok(cpio.to_vec()),
         other => Err(Error::msg(format!(
             "ramdisk 原格式 {other} 暂不支持重新压缩；可保留原 ramdisk 文件，或改 manifest 的 ramdisk_format=gzip / lz4-frame"

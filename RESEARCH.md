@@ -76,7 +76,9 @@
 - **LZMA / xz**：xz 格式 `.xz`，LZMA2 filter（本工具仅支持 LZMA2，BCJ 等过滤器拒绝）。
   - 写侧实现要点（踩过的坑）：range encoder 的 `low = (u32)low << 8` 必须按 32 位截断，写成 u64 左移会使整个位流错位；footer CRC32 覆盖 Backward Size(4) + Stream Flags(2) 共 6 字节，不是仅 4 字节；LZMA2 后续 chunk 用 reset mode 2（0xC0，不重置字典），首个 chunk 才用 mode 3（0xE0），因为字典重置后 prev 字节被规范为 0；chunk 边界 literal context 需传上一 chunk 末字节。
   - LZMA2 chunk 的 packed_size 字段是 u16（≤65536），压缩后超限或压不动时回退未压缩块（ctrl 0x01/0x02）。
-- **ZSTD**：RFC 8878。
+- **ZSTD**：RFC 8878。编码要点：literals 的 `Compressed_Size` **包含** Huffman Tree Description
+  （`Total_Streams_Size = Compressed_Size - tree_size`）；4-stream 的 jump table 紧跟 tree 之后；
+  Huffman 码按 weight 升序（码长降序）分配且进位后右移；位流反向读、码内 MSB-first。
   - Frame：magic `0xFD2FB528`、Frame_Header_Descriptor、FCS flag（2 字节字段需 `+256`）、Window_Descriptor、字典 ID、Content_Checksum。
   - Block 类型：RAW / RLE / COMPRESSED。
   - COMPRESSED：反向 bit reader、FSE normalized distribution + decoding table、Huffman tree description、Literals Section、Sequences Section、repeat offsets。
