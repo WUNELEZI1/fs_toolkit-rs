@@ -366,6 +366,14 @@ impl<'a> Ext4Reader<'a> {
             let name_len = data[pos] as usize;
             let name_index = data[pos + 1];
             let value_off = u16::from_le_bytes(data[pos + 2..pos + 4].try_into().unwrap()) as usize;
+            // e_value_inum != 0 表示值存在**另一个 inode** 里（ext4 的 xattr 跨 inode 场景）。
+            // fscrypt policy 不会用这种布局，但出现时必须明确拒绝，不能当成普通值读。
+            let value_inum = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
+            if value_inum != 0 {
+                return Err(Error::msg(format!(
+                    "ext4 xattr 值位于外部 inode（e_value_inum={value_inum}），暂不支持"
+                )));
+            }
             let value_size = u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap()) as usize;
             // 全 0 表示结束
             if name_len == 0 && value_off == 0 && value_size == 0 {
