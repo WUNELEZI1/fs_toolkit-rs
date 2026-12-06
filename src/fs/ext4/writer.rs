@@ -717,8 +717,9 @@ fn pack_ext4_inner(
             inode[0x28..0x28 + 60].copy_from_slice(&to.iblock);
         }
         // i_size_high（>4GB 才用，这里恒 0）
-        // i_extra_isize（标准 ext4 inode 内偏移 0x7C=124；此前误写 0x80 会覆盖扩展区起点）
-        put_u16(&mut inode, 0x7C, EXTRA_ISIZE);
+        // i_extra_isize 在 inode 内偏移 0x80（128 字节基础 inode 之后、osd2 尾部之前）。
+        // 注意 0x7C 是 osd2.linux2.l_i_checksum_lo，写那里内核读不到 extra_isize。
+        put_u16(&mut inode, 0x80, EXTRA_ISIZE);
         // xattr（内联优先，空间不足自动外部块）
         let xattr_external = write_xattr(&mut inode, &e.xattrs, &mut alloc, &mut out)?;
         if xattr_external {
@@ -1054,14 +1055,16 @@ fn write_xattr<W: Write + Seek>(
     alloc: &mut Allocator,
     out: &mut W,
 ) -> std::result::Result<bool, String> {
-    // 先尝试内联（头部 4 字节 magic，entry 从 160 起，值从 256 反向）
-    if layout_xattr(&mut inode[156..256], 4, xattrs).is_ok() {
+    // 先尝试内联（ibody header 仅 4 字节 magic，entries 从 160 起，值从 256 反向；
+    // e_value_offs 相对 entries 起点，即 buf 内偏移 4）
+    if layout_xattr(&mut inode[156..256], 4, 4, xattrs).is_ok() {
         return Ok(false);
     }
-    // 内联放不下 → 外部 xattr 块（头部 16 字节，entry 从 16 起，整块 4096 字节）
+    // 内联放不下 → 外部 xattr 块（header 32 字节，entries 从块首+32 起，
+    // e_value_offs 相对**块首**，即 buf 内偏移 0）
     let block = alloc.alloc_one()?;
     let mut buf = vec![0u8; BLOCK_SIZE as usize];
-    layout_xattr(&mut buf, 16, xattrs)
+    layout_xattr(&mut buf, 32, 0, xattrs)
         .map_err(|e| format!("xattr 过大，无法写入外部块: {}", e))?;
     out.seek(SeekFrom::Start(block * BLOCK_SIZE))
         .map_err(|e| format!("定位外部 xattr 块失败: {}", e))?;
@@ -1073,21 +1076,25 @@ fn write_xattr<W: Write + Seek>(
 }
 
 /// 在给定缓冲区里布局 xattr（头部 + 条目 + 末尾值反向生长）。
-/// header_size：内联为 4（仅 magic），外部块为 16（magic+refcount+blocks+hash）。
+/// header_size：ibody 为 4（仅 magic），外部块为 32（magic+refcount+blocks+hash+checksum+reserved）。
+/// value_base：`e_value_offs` 的基准（ibody = 4 即 entries 起点；外部块 = 0 即块首）。
 /// entry 区从 header_size 起，值区从缓冲区末尾反向。空间不足返回 Err（不写半截数据）。
 fn layout_xattr(
     buf: &mut [u8],
     header_size: usize,
+    value_base: usize,
     xattrs: &[(String, Vec<u8>)],
 ) -> std::result::Result<(), String> {
     let entry_start = header_size;
     let region_end = buf.len();
     // 头部
     put_u32(buf, 0, XATTR_MAGIC);
-    if header_size >= 16 {
+    if header_size >= 32 {
         put_u32(buf, 4, 1); // h_refcount
         put_u32(buf, 8, 1); // h_blocks
         put_u32(buf, 12, 0); // h_hash
+        put_u32(buf, 16, 0); // h_checksum
+        // h_reserved[3] 保持 0
     }
     // 先放置值（从末尾反向），记录每个值的偏移
     let mut value_cursor = region_end;
@@ -1123,7 +1130,8 @@ fn layout_xattr(
         let (prefix_magic, suffix) = xattr_prefix(name);
         let nb = suffix.as_bytes();
         let vo = val_offsets[i];
-        let e_value_off = (vo - entry_start) as u16;
+        // e_value_offs 相对 value_base（ibody 为 entries 起点，外部块为块首）
+        let e_value_off = (vo - value_base) as u16;
         buf[eoff] = nb.len() as u8; // e_name_len（仅后缀长度）
         buf[eoff + 1] = prefix_magic; // e_name_prefix_magic
         put_u16(buf, eoff + 2, e_value_off); // e_value_off

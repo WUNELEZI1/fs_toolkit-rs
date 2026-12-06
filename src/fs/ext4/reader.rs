@@ -30,6 +30,9 @@ struct Superblock {
     has_64bit: bool,
     /// xattr block 数量（s_xattr_block_count @0x2B4，可选）
     xattr_blocks: u32,
+    /// `s_uuid` @0x68（16 字节）。fscrypt `IV_INO_LBLK_64/32` 的 per-mode key
+    /// 派生需要它：HKDF info = `mode_num(1) || fs_uuid(16)`。
+    pub fs_uuid: [u8; 16],
 }
 
 /// ext4 只读读取器。
@@ -38,13 +41,15 @@ pub struct Ext4Reader<'a> {
     sb: Superblock,
     /// super 内分区的逻辑→物理转换器（identity 表示独立分区）。
     translator: Option<&'a crate::image::superimg::LpTranslator>,
+    /// inode → 目录项原始名字节 的缓存（fscrypt 需要按 inode 反查密文名）。
+    name_cache: Option<std::collections::HashMap<u32, Vec<u8>>>,
 }
 
 impl<'a> Ext4Reader<'a> {
     /// 打开独立 ext4 分区（identity 映射）。
     pub fn open(io: &'a mut dyn RandomRead) -> Result<Self> {
         let sb = Self::read_superblock(io)?;
-        Ok(Self { io, sb, translator: None })
+        Ok(Self { io, sb, translator: None, name_cache: None })
     }
 
     /// 打开 super 内的逻辑分区（经 LpTranslator 映射）。
@@ -53,7 +58,7 @@ impl<'a> Ext4Reader<'a> {
         tr: &'a crate::image::superimg::LpTranslator,
     ) -> Result<Self> {
         let sb = Self::read_superblock_with(io, Some(tr))?;
-        Ok(Self { io, sb, translator: Some(tr) })
+        Ok(Self { io, sb, translator: Some(tr), name_cache: None })
     }
 
     fn phys(&self, logical: u64) -> Result<u64> {
@@ -102,6 +107,8 @@ impl<'a> Ext4Reader<'a> {
             blocks_count_lo
         };
         let bgd_size = if has_64bit { 64 } else { 32 };
+        let mut fs_uuid = [0u8; 16];
+        fs_uuid.copy_from_slice(&d[0x68..0x78]);
         let group_count = (blocks_count - first_data_block as u64).div_ceil(blocks_per_group as u64);
         let _ = INCOMPAT_FILETYPE; // 已解析，供后续扩展
         Ok(Superblock {
@@ -114,6 +121,7 @@ impl<'a> Ext4Reader<'a> {
             group_count,
             has_64bit,
             xattr_blocks: 0,
+            fs_uuid,
         })
     }
 
@@ -305,34 +313,54 @@ impl<'a> Ext4Reader<'a> {
     /// 读取 inode 的 xattr（标准 ext4_xattr_ibody / 外部 block 布局）。
     fn read_xattrs(&mut self, inode: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
         let mut out = BTreeMap::new();
-        let extra_isize = u16::from_le_bytes(inode[124..126].try_into().unwrap()) as usize;
-        if extra_isize == 0 || inode.len() < 128 + extra_isize + 4 {
-            return Ok(out);
+        // i_extra_isize 在 0x80（128 字节 inode 没有该字段；0x7C 是
+        // osd2.linux2.l_i_checksum_lo，不是 extra_isize —— 读错会导致
+        // 真实 ext4 镜像的 xattr 永远读不出来）。
+        let extra_isize = if inode.len() > 128 {
+            u16::from_le_bytes(inode[0x80..0x82].try_into().unwrap()) as usize
+        } else {
+            0
+        };
+        // 128 字节 inode 没有 ibody（extra_isize == 0），但**外部 xattr block 依然有效**，
+        // 所以这里不能提前返回 —— 早退会让外部块里的 xattr 永远读不到。
+        if extra_isize > 0 && inode.len() >= 128 + extra_isize + 4 {
+            let header_off = 128 + extra_isize;
+            let magic = u32::from_le_bytes(inode[header_off..header_off + 4].try_into().unwrap());
+            if magic == XATTR_MAGIC {
+                // ibody：header 仅 4 字节 magic，entries 从 header_off+4 起，
+                // e_value_offs 相对 entries 起点（即 header_off+4）。
+                let region_end = inode.len();
+                self.parse_xattr_entries(&inode[header_off..region_end], 4, 4, &mut out)?;
+            }
         }
-        let header_off = 128 + extra_isize;
-        let magic = u32::from_le_bytes(inode[header_off..header_off + 4].try_into().unwrap());
-        if magic != XATTR_MAGIC {
-            return Ok(out);
-        }
-        // inode 内嵌 entry 区从 header_off+4 到 inode_size；value 相对该区起始。
-        let entries_start = header_off + 4;
-        let region_end = inode.len();
-        self.parse_xattr_entries(&inode[entries_start..region_end], &mut out)?;
 
         // 外部 xattr block @ i_file_acl_lo (0x68)
         let block = u32::from_le_bytes(inode[0x68..0x6C].try_into().unwrap()) as u64;
         if block != 0 {
             let d = self.read_block(block, self.sb.block_size)?;
-            if d.len() >= 16 && u32::from_le_bytes(d[0..4].try_into().unwrap()) == XATTR_MAGIC {
-                // 外部块 header 16 字节，entry 区从 16 起
-                self.parse_xattr_entries(&d[16..], &mut out)?;
+            // 外部块 header 32 字节（magic+refcount+blocks+hash+checksum+reserved），
+            // entries 从块首+32 起，e_value_offs 相对**块首**。
+            if d.len() >= 32 && u32::from_le_bytes(d[0..4].try_into().unwrap()) == XATTR_MAGIC {
+                self.parse_xattr_entries(&d, 32, 0, &mut out)?;
             }
         }
         Ok(out)
     }
 
-    /// 解析 ext4_xattr_entry 序列：16 字节固定头 + name（4 对齐），value 区相对 entry 起始反向。
-    fn parse_xattr_entries(&self, data: &[u8], out: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
+    /// 解析 ext4_xattr_entry 序列：16 字节固定头 + name（4 对齐）。
+    ///
+    /// `region` 是 xattr 区域（ibody 从 header 起 / 外部块整块）；
+    /// `entries_off` 是 entry 区在 region 内的起点；
+    /// `value_base` 是 `e_value_offs` 的基准在 region 内的偏移
+    /// （ibody = 4，即 entries 起点；外部块 = 0，即块首）。
+    fn parse_xattr_entries(
+        &self,
+        region: &[u8],
+        entries_off: usize,
+        value_base: usize,
+        out: &mut BTreeMap<String, Vec<u8>>,
+    ) -> Result<()> {
+        let data = &region[entries_off.min(region.len())..];
         let mut pos = 0usize;
         while pos + 16 <= data.len() {
             let name_len = data[pos] as usize;
@@ -349,12 +377,16 @@ impl<'a> Ext4Reader<'a> {
                 break;
             }
             let suffix = String::from_utf8_lossy(&data[name_start..name_end]).into_owned();
-            let val_start = value_off;
-            let val_end = value_off + value_size;
-            if val_end > data.len() {
+            // 值位置 = region[value_base + e_value_offs]
+            let val_start = value_base.saturating_add(value_off);
+            let val_end = val_start.saturating_add(value_size);
+            if val_end > region.len() {
                 break;
             }
-            out.insert(Self::xattr_full_name(name_index, &suffix), data[val_start..val_end].to_vec());
+            out.insert(
+                Self::xattr_full_name(name_index, &suffix),
+                region[val_start..val_end].to_vec(),
+            );
             // 下一 entry：16 + name_len，4 字节对齐
             pos = name_end;
             pos = (pos + 3) & !3;
@@ -374,17 +406,29 @@ impl<'a> Ext4Reader<'a> {
     }
 
     fn entry_from_inode(&mut self, name: &str, path: &str, ino: u32) -> Result<Entry> {
+        self.entry_from_inode_raw(name.as_bytes(), name, path, ino)
+    }
+
+    /// 同 `entry_from_inode`，但名字的原始字节单独传入（加密目录用）。
+    fn entry_from_inode_raw(
+        &mut self,
+        raw_name: &[u8],
+        name: &str,
+        path: &str,
+        ino: u32,
+    ) -> Result<Entry> {
         let inode = self.read_inode_raw(ino)?;
         let mode = u16::from_le_bytes([inode[0], inode[1]]);
         // ext4 inode 布局：i_uid@0x02(u16 低16位)、i_gid@0x18(u16 低16位)；
-        // 高 16 位在 osd2 的 i_uid_high@0x80 / i_gid_high@0x82（本实现与写侧均只写低16位）。
-        let uid_hi = if inode.len() >= 0x82 {
-            (u16::from_le_bytes([inode[0x80], inode[0x81]]) as u32) << 16
+        // 高 16 位在 osd2.linux2 的 l_i_uid_high@0x78 / l_i_gid_high@0x7A
+        // （注意不是 0x80/0x82 —— 那是 osd2 尾部的 checksum/ctime_extra）。
+        let uid_hi = if inode.len() >= 0x7A {
+            (u16::from_le_bytes([inode[0x78], inode[0x79]]) as u32) << 16
         } else {
             0
         };
-        let gid_hi = if inode.len() >= 0x84 {
-            (u16::from_le_bytes([inode[0x82], inode[0x83]]) as u32) << 16
+        let gid_hi = if inode.len() >= 0x7C {
+            (u16::from_le_bytes([inode[0x7A], inode[0x7B]]) as u32) << 16
         } else {
             0
         };
@@ -396,6 +440,7 @@ impl<'a> Ext4Reader<'a> {
         let mtime = u32::from_le_bytes(inode[0x10..0x14].try_into().unwrap()) as i64;
         let xattrs = self.read_xattrs(&inode)?;
         let mut e = Entry::new(name, path, EntryKind::from_mode(mode));
+        e.name_raw = raw_name.to_vec();
         e.mode = mode;
         e.uid = uid;
         e.gid = gid;
@@ -410,7 +455,11 @@ impl<'a> Ext4Reader<'a> {
         Ok(e)
     }
 
-    fn parse_dir_entries(&mut self, data: &[u8]) -> Result<Vec<(String, u32, u8)>> {
+    /// 解析目录项，返回 **(原始名字节, inode, 文件类型)**。
+    ///
+    /// 名字保留 `d_name` 原始字节：fscrypt 加密目录里文件名是任意二进制，
+    /// 一旦 `from_utf8_lossy` 就不可逆丢失字节。
+    fn parse_dir_entries(&mut self, data: &[u8]) -> Result<Vec<(Vec<u8>, u32, u8)>> {
         let mut out = Vec::new();
         let mut pos = 0usize;
         while pos + 8 <= data.len() {
@@ -423,8 +472,8 @@ impl<'a> Ext4Reader<'a> {
                 let name_len = data[pos + 6] as usize;
                 let ftype = data[pos + 7];
                 if pos + 8 + name_len <= pos + rec_len {
-                    let name = String::from_utf8_lossy(&data[pos + 8..pos + 8 + name_len]).into_owned();
-                    out.push((name, ino, ftype));
+                    let raw = data[pos + 8..pos + 8 + name_len].to_vec();
+                    out.push((raw, ino, ftype));
                 }
             }
             pos += rec_len;
@@ -452,7 +501,7 @@ impl<'a> Ext4Reader<'a> {
             let inode = self.read_inode_raw(current)?;
             let data = self.read_inode_data(&inode)?;
             let entries = self.parse_dir_entries(&data)?;
-            let found = entries.iter().find(|(n, _, _)| n == seg)
+            let found = entries.iter().find(|(n, _, _)| n.as_slice() == seg.as_bytes())
                 .ok_or_else(|| Error::msg(format!("路径未找到: {seg}")))?;
             current = found.1;
         }
@@ -480,7 +529,7 @@ impl<'a> Ext4Reader<'a> {
             let dir_inode = self.read_inode_raw(dir_ino)?;
             let dir_data = self.read_inode_data(&dir_inode)?;
             let entries = self.parse_dir_entries(&dir_data)?;
-            let found = entries.iter().find(|(n, _, _)| n == &seg)
+            let found = entries.iter().find(|(n, _, _)| n.as_slice() == seg.as_bytes())
                 .ok_or_else(|| Error::msg(format!("路径未找到: {path} (段 {seg})")))?;
             let child_ino = found.1;
             let child_inode = self.read_inode_raw(child_ino)?;
@@ -524,16 +573,204 @@ impl<'a> Ext4Reader<'a> {
         let data = self.read_inode_data(&inode)?;
         let entries = self.parse_dir_entries(&data)?;
         let mut out = Vec::new();
-        for (name, child_ino, _) in entries {
-            if name == "." || name == ".." {
+        for (raw, child_ino, _) in entries {
+            if raw.as_slice() == b"." || raw.as_slice() == b".." {
                 continue;
             }
+            // 展示用 lossy 名；定位一律用 name_raw / inode。
+            let name = String::from_utf8_lossy(&raw).into_owned();
             let child_path = if path.is_empty() || path == "/" {
                 name.clone()
             } else {
                 format!("{path}/{name}")
             };
-            out.push(self.entry_from_inode(&name, &child_path, child_ino)?);
+            out.push(self.entry_from_inode_raw(&raw, &name, &child_path, child_ino)?);
+        }
+        Ok(out)
+    }
+
+    // ── 按 inode 寻址的 API（fscrypt 支撑） ──────────────────────────────────
+
+    /// 递归扫描整棵树，建立 inode → 目录项原始名字节的映射。
+    ///
+    /// ext4 inode 没有「父指针」，只能从目录项反查；加密目录里名字是二进制，
+    /// 必须保留原始字节。缓存后重复查询零成本。
+    fn build_name_map(&mut self) -> Result<&std::collections::HashMap<u32, Vec<u8>>> {
+        if self.name_cache.is_none() {
+            let mut map: std::collections::HashMap<u32, Vec<u8>> = std::collections::HashMap::new();
+            let mut stack = vec![ROOT_INODE];
+            let mut visited = std::collections::HashSet::new();
+            while let Some(dir_ino) = stack.pop() {
+                if !visited.insert(dir_ino) {
+                    continue;
+                }
+                let inode = self.read_inode_raw(dir_ino)?;
+                if u16::from_le_bytes([inode[0], inode[1]]) & 0xF000 != 0x4000 {
+                    continue;
+                }
+                let data = self.read_inode_data(&inode)?;
+                let entries = self.parse_dir_entries(&data)?;
+                for (raw, child_ino, ftype) in entries {
+                    if raw.as_slice() == b"." || raw.as_slice() == b".." {
+                        continue;
+                    }
+                    // 硬链接时保留首次出现的名字（与 ls 顺序一致）。
+                    map.entry(child_ino).or_insert(raw);
+                    if ftype == 2 {
+                        stack.push(child_ino);
+                    }
+                }
+            }
+            self.name_cache = Some(map);
+        }
+        Ok(self.name_cache.as_ref().unwrap())
+    }
+
+    /// 按 inode 取目录项的原始名字节。
+    pub fn raw_name(&mut self, ino: u64) -> Result<Vec<u8>> {
+        let map = self.build_name_map()?;
+        map.get(&(ino as u32))
+            .cloned()
+            .ok_or_else(|| Error::msg(format!("未找到 inode {ino} 的目录项名")))
+    }
+
+    /// 按 inode 取扩展属性。
+    pub fn xattr_by_inode(&mut self, ino: u64, name: &str) -> Result<Option<Vec<u8>>> {
+        let inode = self.read_inode_raw(ino as u32)?;
+        let attrs = self.read_xattrs(&inode)?;
+        Ok(attrs.get(name).cloned())
+    }
+
+    /// 按 inode 读文件原始内容。
+    pub fn read_by_inode(&mut self, ino: u64) -> Result<Vec<u8>> {
+        let inode = self.read_inode_raw(ino as u32)?;
+        self.read_inode_data(&inode)
+    }
+
+    /// 按 inode 取**完整** fscrypt policy context 原始字节（v1 28B / v2 40B）。
+    ///
+    /// fscrypt policy 存在 name index **9**、名字 `c` 的扩展属性里。
+    /// 取的是原始字节，不做任何解析或截断——调用方需要全部字段来选 key、
+    /// 判断 `IV_INO_LBLK_64/32`。
+    pub fn fscrypt_context_by_inode(&mut self, ino: u64) -> Result<Option<Vec<u8>>> {
+        let inode = self.read_inode_raw(ino as u32)?;
+        let attrs = self.read_xattrs(&inode)?;
+        Ok(attrs.get(crate::crypto::fscrypt_policy::FSCRYPT_XATTR_NAME).cloned())
+    }
+
+    /// 文件系统 UUID（`s_uuid` @0x68）。
+    pub fn fs_uuid(&mut self) -> Result<[u8; 16]> {
+        Ok(self.sb.fs_uuid)
+    }
+
+    /// 按 inode 读文件数据，按**逻辑块号**返回数据单元。
+    ///
+    /// 返回 `(lblk, bytes, is_zero)`，按 lblk 升序：
+    /// - 物理 extent 按 `ee_block` 精确映射 lblk（碎片化文件不会错位）；
+    /// - extent 间隙（hole）与未初始化 extent（`ee_len & 0x8000`）→ `is_zero=true`，
+    ///   `bytes` 为等长零填充，调用方可跳过解密。
+    pub fn read_inode_data_units(&mut self, ino: u64) -> Result<Vec<crate::traits::DataUnit>> {
+        let inode = self.read_inode_raw(ino as u32)?;
+        let size = self.inode_size(&inode);
+        let bs = self.sb.block_size;
+        let flags = Self::inode_flags(&inode);
+        let nblocks = size.div_ceil(bs);
+        if nblocks == 0 {
+            return Ok(Vec::new());
+        }
+        // (lblk, pblock, len_blocks, is_unwritten)
+        let mut extents: Vec<(u64, u64, u64, bool)> = if flags & INODE_FLAG_EXTENTS != 0 {
+            self.parse_extents_exact(&inode[40..100.min(inode.len())])?
+        } else {
+            self.parse_indirect(&inode)?
+                .into_iter()
+                .map(|(lb, pb, ln)| (lb as u64, pb, ln as u64, false))
+                .collect()
+        };
+        extents.sort_by_key(|e| e.0);
+        extents.dedup_by_key(|e| e.0);
+
+        // 补齐逻辑空洞：extent 之间的间隙、文件尾部的空块。
+        let mut units: Vec<crate::traits::DataUnit> = Vec::new();
+        let mut next_lblk = 0u64;
+        for (lblk, pblock, len, unwritten) in extents {
+            if lblk > next_lblk {
+                let hole_blocks = lblk - next_lblk;
+                for i in 0..hole_blocks {
+                    if next_lblk + i >= nblocks {
+                        break;
+                    }
+                    units.push((next_lblk + i, vec![0u8; bs as usize], true));
+                }
+            }
+            let take_blocks = len.min(nblocks.saturating_sub(lblk));
+            for i in 0..take_blocks {
+                let lb = lblk + i;
+                if lb >= nblocks {
+                    break;
+                }
+                if unwritten {
+                    units.push((lb, vec![0u8; bs as usize], true));
+                } else {
+                    let abs = self.phys(pblock * bs + i * bs)?;
+                    let data = self.io.read_at(abs, bs)?;
+                    units.push((lb, data, false));
+                }
+            }
+            next_lblk = lblk + len;
+            if next_lblk >= nblocks {
+                break;
+            }
+        }
+        // 文件尾部未被任何 extent 覆盖的部分（稀疏文件尾部）
+        while next_lblk < nblocks {
+            units.push((next_lblk, vec![0u8; bs as usize], true));
+            next_lblk += 1;
+        }
+        units.sort_by_key(|u| u.0);
+        Ok(units)
+    }
+
+    /// 精确解析 extent tree：返回 (lblk, pblock, len, is_unwritten)。
+    ///
+    /// 与 `parse_extents` 的差别：
+    /// - depth > 0 时读 `ext4_extent_idx` 布局的子节点，**不**把父项 lblock
+    ///   加到子树叶子的 lblock 上（子树叶子的 `ee_block` 已是绝对逻辑块号）；
+    /// - 区分 unwritten extent（`ee_len & 0x8000`），供调用方识别为零填充。
+    fn parse_extents_exact(&mut self, i_block: &[u8]) -> Result<Vec<(u64, u64, u64, bool)>> {
+        if i_block.len() < 12 {
+            return Ok(Vec::new());
+        }
+        let magic = u16::from_le_bytes([i_block[0], i_block[1]]);
+        if magic != EXTENT_HEADER_MAGIC {
+            return Ok(Vec::new());
+        }
+        let entries = u16::from_le_bytes([i_block[2], i_block[3]]) as usize;
+        let depth = u16::from_le_bytes([i_block[6], i_block[7]]);
+        let mut out = Vec::new();
+        for i in 0..entries {
+            let off = 12 + i * 12;
+            if off + 12 > i_block.len() {
+                break;
+            }
+            let lblock = u32::from_le_bytes(i_block[off..off + 4].try_into().unwrap());
+            let len_raw = u16::from_le_bytes(i_block[off + 4..off + 6].try_into().unwrap());
+            if depth == 0 {
+                // 叶子：ext4_extent { ee_block, ee_len, ee_start_hi, ee_start_lo }
+                let unwritten = len_raw & 0x8000 != 0;
+                let len = (len_raw & 0x7FFF) as u64;
+                let hi = u16::from_le_bytes(i_block[off + 6..off + 8].try_into().unwrap()) as u64;
+                let lo = u32::from_le_bytes(i_block[off + 8..off + 12].try_into().unwrap()) as u64;
+                let pblock = (hi << 32) | lo;
+                out.push((lblock as u64, pblock, len, unwritten));
+            } else {
+                // 索引：ext4_extent_idx { ei_block, ei_leaf_lo, ei_leaf_hi, unused }
+                let lo = u32::from_le_bytes(i_block[off + 4..off + 8].try_into().unwrap()) as u64;
+                let hi = u16::from_le_bytes(i_block[off + 8..off + 10].try_into().unwrap()) as u64;
+                let child_block = (hi << 32) | lo;
+                let child = self.read_block(child_block, self.sb.block_size)?;
+                out.extend(self.parse_extents_exact(&child)?);
+            }
         }
         Ok(out)
     }
@@ -587,6 +824,30 @@ impl FsReader for Ext4Reader<'_> {
 
     fn kind(&self) -> &'static str {
         "ext4"
+    }
+
+    fn raw_name(&mut self, ino: u64) -> Result<Vec<u8>> {
+        Ext4Reader::raw_name(self, ino)
+    }
+
+    fn xattr_by_inode(&mut self, ino: u64, name: &str) -> Result<Option<Vec<u8>>> {
+        Ext4Reader::xattr_by_inode(self, ino, name)
+    }
+
+    fn read_by_inode(&mut self, ino: u64) -> Result<Vec<u8>> {
+        Ext4Reader::read_by_inode(self, ino)
+    }
+
+    fn fscrypt_context_by_inode(&mut self, ino: u64) -> Result<Option<Vec<u8>>> {
+        Ext4Reader::fscrypt_context_by_inode(self, ino)
+    }
+
+    fn fs_uuid(&mut self) -> Result<[u8; 16]> {
+        Ext4Reader::fs_uuid(self)
+    }
+
+    fn read_inode_data_units(&mut self, ino: u64) -> Result<Vec<crate::traits::DataUnit>> {
+        Ext4Reader::read_inode_data_units(self, ino)
     }
 }
 

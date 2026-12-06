@@ -21,6 +21,9 @@ use crate::error::{Error, Result};
 use crate::io::RandomRead;
 use crate::traits::{Entry, EntryKind, FsReader};
 
+/// erofs 目录项：(展示名, 原始名字节, inode, 文件类型)
+type DirEntry = (String, Vec<u8>, u64, u8);
+
 const EROFS_MAGIC: u32 = 0xE0F5_E1E2;
 const SUPER_OFFSET: u64 = 1024;
 
@@ -1027,7 +1030,7 @@ impl<'a> ErofsReader<'a> {
         self.read_block(blk)
     }
 
-    fn parse_dirents(&mut self, data: &[u8], _dir_size: usize) -> Result<Vec<(String, u64, u8)>> {
+    fn parse_dirents(&mut self, data: &[u8], _dir_size: usize) -> Result<Vec<DirEntry>> {
         // erofs 规范：dirent 数组紧跟名字区，第一个 dirent 的 nameoff 即名字区起点，
         // 也等于 dirent 数组字节数（每个 dirent 12B）。i_size 覆盖 dirent+名字区，
         // 故不能拿 i_size 当 dirent 边界（会把名字区误解析）。
@@ -1069,10 +1072,12 @@ impl<'a> ErofsReader<'a> {
             while nlen > 0 && data[nameoff + nlen - 1] == 0 {
                 nlen -= 1;
             }
-            let name = String::from_utf8_lossy(&data[nameoff..nameoff + nlen]).into_owned();
+            // 保留原始字节（fscrypt 场景下名字是二进制）。
+            let raw = data[nameoff..nameoff + nlen].to_vec();
+            let name = String::from_utf8_lossy(&raw).into_owned();
             // "." / ".." 是目录链接，不作为子项暴露，避免 walk 递归自引用。
             if name != "." && name != ".." {
-                out.push((name, nid, ftype));
+                out.push((name, raw, nid, ftype));
             }
         }
         Ok(out)
@@ -1084,9 +1089,9 @@ impl<'a> ErofsReader<'a> {
             let inode = self.read_inode(current)?;
             let data = self.read_dir_data(&inode)?;
             let entries = self.parse_dirents(&data, inode.size as usize)?;
-            let found = entries.iter().find(|(n, _, _)| n == seg)
+            let found = entries.iter().find(|(n, _, _, _)| n == seg)
                 .ok_or_else(|| Error::msg(format!("erofs 路径未找到: {path} ({seg})")))?;
-            current = found.1;
+            current = found.2;
         }
         Ok(current)
     }
@@ -1100,14 +1105,16 @@ impl<'a> ErofsReader<'a> {
         let data = self.read_dir_data(&inode)?;
         let entries = self.parse_dirents(&data, inode.size as usize)?;
         let mut out = Vec::new();
-        for (name, child_nid, _) in entries {
+        for (name, raw, child_nid, _) in entries {
             let child_path = if path.is_empty() || path == "/" {
                 name.clone()
             } else {
                 format!("{path}/{name}")
             };
             let child = self.read_inode(child_nid)?;
-            out.push(self.entry_from_inode(&name, &child_path, &child)?);
+            let mut e = self.entry_from_inode(&name, &child_path, &child)?;
+            e.name_raw = raw;
+            out.push(e);
         }
         Ok(out)
     }
@@ -1158,6 +1165,7 @@ impl FsReader for ErofsReader<'_> {
 mod tests {
     use super::*;
     use crate::io::MemImage;
+
 
     fn sample_erofs() -> Vec<u8> {
         let bs = 4096usize;
