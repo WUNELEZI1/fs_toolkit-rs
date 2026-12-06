@@ -285,7 +285,7 @@ impl<'a> F2fsReader<'a> {
         self.read_block(blk as u64)
     }
 
-    fn parse_dentry(&mut self, data: &[u8], _inode: &Inode) -> Result<Vec<(String, u32, u8)>> {
+    fn parse_dentry(&mut self, data: &[u8], _inode: &Inode) -> Result<Vec<(Vec<u8>, u32, u8)>> {
         if data.len() < DENTRY_FILENAMES + DENTRY_SLOTS * 8 {
             return Err(Error::msg("目录数据块过短"));
         }
@@ -311,8 +311,9 @@ impl<'a> F2fsReader<'a> {
                 slot += 1;
                 continue;
             }
+            // 保留原始字节：fscrypt 加密目录下文件名是任意二进制。
             let name = data[noff..noff + name_len].to_vec();
-            out.push((String::from_utf8_lossy(&name).into_owned(), ino, ftype));
+            out.push((name, ino, ftype));
             // 长文件名的后续 filename slot 属于同一 dentry，不作为独立条目解析。
             slot += nslots;
         }
@@ -350,7 +351,7 @@ impl<'a> F2fsReader<'a> {
             let inode = self.read_inode(current)?;
             let data = self.read_dir_data(&inode)?;
             let entries = self.parse_dentry(&data, &inode)?;
-            let found = entries.iter().find(|(n, _, _)| n == seg)
+            let found = entries.iter().find(|(n, _, _)| n.as_slice() == seg.as_bytes())
                 .ok_or_else(|| Error::msg(format!("f2fs 路径未找到: {path} ({seg})")))?;
             current = found.1;
         }
@@ -367,17 +368,20 @@ impl<'a> F2fsReader<'a> {
         let entries = self.parse_dentry(&data, &inode)?;
         let mut out = Vec::new();
         // 跳过 "." 和 ".."
-        for (name, child_nid, _) in entries {
-            if name == "." || name == ".." {
+        for (raw, child_nid, _) in entries {
+            if raw.as_slice() == b"." || raw.as_slice() == b".." {
                 continue;
             }
+            let name = String::from_utf8_lossy(&raw).into_owned();
             let child_path = if path.is_empty() || path == "/" {
                 name.clone()
             } else {
                 format!("{path}/{name}")
             };
             let child = self.read_inode(child_nid)?;
-            out.push(self.entry_from_inode(&name, &child_path, &child)?);
+            let mut e = self.entry_from_inode(&name, &child_path, &child)?;
+            e.name_raw = raw;
+            out.push(e);
         }
         Ok(out)
     }

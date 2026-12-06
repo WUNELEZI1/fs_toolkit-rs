@@ -51,6 +51,16 @@
 
 ### 3.1 文件系统
 
+- **ext4 真实布局（2026-12-06 用 mke2fs 1.47 真实镜像核对，修正 3 处历史错误）**：
+  - `i_extra_isize` 在 inode 偏移 **0x80**（128 字节基础 inode 之后），此前误读 0x7C
+    （那是 `osd2.linux2.l_i_checksum_lo`）→ 真实镜像的 xattr 永远读不出来。
+  - `osd2.linux2.l_i_uid_high` @ **0x78** / `l_i_gid_high` @ **0x7A**（此前误用 0x80/0x82）。
+  - **外部 xattr block 的 header 是 32 字节**（magic+refcount+blocks+hash+checksum+reserved），
+    entries 从块首+32 起，`e_value_offs` 相对**块首**；ibody 则 header 仅 4 字节、
+    entries 起点 = `128+i_extra_isize+4`、`e_value_offs` 相对 **entries 起点**。
+    两种布局的基准不同，必须分别处理。
+  - 128 字节 inode（`extra_isize == 0`）**没有 ibody 但外部 xattr block 依然有效**，
+    读侧不可因 `extra_isize == 0` 提前返回。
 - **ext4**：Linux kernel `Documentation/filesystems/ext4/`；Extent tree、inode i_block 内嵌 data。
 - **f2fs**：Linux kernel `Documentation/filesystems/f2fs/`；segment / checkpoint / NAT / SIT。
 - **erofs**：Linux kernel `Documentation/filesystems/erofs.rst`；

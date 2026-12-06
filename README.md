@@ -116,6 +116,23 @@ cargo check --target x86_64-pc-windows-msvc
 
 **真机镜像回归**：现场 32MB boot（v4 + lz4-legacy ramdisk）与 9MB boot（v0 + gzip）解包成功；v4 lz4-legacy 镜像改 cmdline → repack → 再解包，kernel 20MB 与 cpio 2.1MB 字节完全一致。
 
+### ext4 × fscrypt：原始字节名与按 inode 寻址
+
+fscrypt（FBE）加密目录里文件名是**任意二进制**，无法用 `String` 路径表达。本仓只负责
+**把原始字节原封不动交给调用方**，密码学（CTS / XTS / HKDF）全部在 mtkclient-rs 侧。
+
+| API | 说明 |
+|---|---|
+| `Entry::raw_name()` | 目录项 `d_name` 原始字节（`name` 仍是 lossy 展示值） |
+| `FsReader::raw_name(ino)` | 按 inode 反查原始名（ext4 无父指针，内部建 inode→name 映射并缓存） |
+| `FsReader::xattr_by_inode(ino, name)` | 按 inode 取 xattr |
+| `FsReader::read_by_inode(ino)` | 按 inode 读内容 |
+| `FsReader::fscrypt_context_by_inode(ino)` | 取**完整** policy context 原始字节（v1 28B / v2 40B），见 `crypto::fscrypt_policy` |
+| `FsReader::fs_uuid()` | `s_uuid`（超块 0x68），`IV_INO_LBLK_64/32` 的 per-mode key 派生必需 |
+| `FsReader::read_inode_data_units(ino)` | 按 `ee_block` 精确映射逻辑块，返回 `(lblk, bytes, is_zero)`；hole / unwritten 标 `is_zero=true` |
+
+fscrypt policy 的扩展属性名是 `c`、name index 是 **9**（`crypto::fscrypt_policy` 常量，已用单测锁定）。
+
 ## 4. 已知边界（明确拒绝，非静默错误）
 
 - payload 补丁 op（BROTLI_BSDIFF / PUFFDIFF / ZUCCHINI / LZ4DIFF_*）

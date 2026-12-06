@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// 目录项类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,8 +37,12 @@ impl EntryKind {
 /// 一个文件系统条目（读侧产出 / 写侧消费）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
-    /// 名称（不含路径）。
+    /// 名称（不含路径）。**仅供展示**：fscrypt 加密目录里文件名是任意二进制，
+    /// 此处为 `from_utf8_lossy` 的结果，不可用于定位。
     pub name: String,
+    /// 名称的**原始字节**（目录项 `d_name` / dentry name 原样）。
+    /// fscrypt 场景下这是 CTS 密文的输入，定位文件必须用它而非 `name`。
+    pub name_raw: Vec<u8>,
     /// 根相对路径，例如 `system/build.prop`。根为 `""`。
     pub path: String,
     pub kind: EntryKind,
@@ -58,8 +62,10 @@ pub struct Entry {
 
 impl Entry {
     pub fn new(name: impl Into<String>, path: impl Into<String>, kind: EntryKind) -> Self {
+        let name = name.into();
         Self {
-            name: name.into(),
+            name_raw: name.as_bytes().to_vec(),
+            name,
             path: path.into(),
             kind,
             size: 0,
@@ -73,6 +79,11 @@ impl Entry {
         }
     }
 
+    /// 取名称的原始字节（fscrypt CTS 密文输入）。
+    pub fn raw_name(&self) -> &[u8] {
+        &self.name_raw
+    }
+
     /// 取 security.selinux（去掉末尾 NUL）。
     pub fn selinux(&self) -> Option<&[u8]> {
         self.xattrs
@@ -80,6 +91,12 @@ impl Entry {
             .map(|v| v.strip_suffix(&[0]).unwrap_or(v))
     }
 }
+
+/// 一个文件数据单元：`(逻辑块号, 字节内容, 是否为零填充)`。
+///
+/// 零填充单元 = 稀疏文件的洞（hole）或 ext4 未初始化 extent（unwritten）；
+/// 调用方应直接跳过解密。
+pub type DataUnit = (u64, Vec<u8>, bool);
 
 /// 只读文件系统接口。
 pub trait FsReader {
@@ -95,6 +112,57 @@ pub trait FsReader {
     fn xattr(&mut self, path: &str, name: &str) -> Result<Option<Vec<u8>>>;
     /// 文件系统类型名。
     fn kind(&self) -> &'static str;
+
+    // ── 按 inode 寻址的扩展 API ────────────────────────────────────────────
+    //
+    // 用途：fscrypt（FBE）加密目录里文件名是**任意二进制**，无法用 `String`
+    // 路径表达；这些 API 绕开路径解析，把磁盘原始字节交给调用方，
+    // 由调用方（mtkclient-rs）负责 CTS/XTS/HKDF 等密码学。
+    //
+    // 默认实现返回「不支持」，各文件系统按需覆盖。
+
+    /// 按 inode 取目录项的原始名字节（fscrypt CTS 密文的输入）。
+    fn raw_name(&mut self, _ino: u64) -> Result<Vec<u8>> {
+        Err(Error::msg("该文件系统不支持按 inode 取原始文件名"))
+    }
+
+    /// 按 inode 取扩展属性（绕开密文路径）。
+    fn xattr_by_inode(&mut self, _ino: u64, _name: &str) -> Result<Option<Vec<u8>>> {
+        Err(Error::msg("该文件系统不支持按 inode 取 xattr"))
+    }
+
+    /// 按 inode 读文件原始内容（fscrypt 内容 XTS 的密文输入）。
+    fn read_by_inode(&mut self, _ino: u64) -> Result<Vec<u8>> {
+        Err(Error::msg("该文件系统不支持按 inode 读内容"))
+    }
+
+    /// 按 inode 取**完整**的 fscrypt policy context 原始字节。
+    ///
+    /// 返回 v1（28 字节）或 v2（40 字节）policy context，调用方据此解析
+    /// contents_mode / filenames_mode / flags / master_key_identifier / nonce。
+    /// 只给 nonce 无法选 key、无法判断 `IV_INO_LBLK_64/32`。
+    fn fscrypt_context_by_inode(&mut self, _ino: u64) -> Result<Option<Vec<u8>>> {
+        Err(Error::msg("该文件系统不支持按 inode 取 fscrypt context"))
+    }
+
+    /// 文件系统 UUID（ext4 超块 `s_uuid`）。
+    ///
+    /// `IV_INO_LBLK_64` / `IV_INO_LBLK_32` 的 per-mode key 派生需要它：
+    /// HKDF info = `mode_num(1) || fs_uuid(16)`。
+    fn fs_uuid(&mut self) -> Result<[u8; 16]> {
+        Err(Error::msg("该文件系统不支持取 fs_uuid"))
+    }
+
+    /// 按 inode 读文件数据，并按**逻辑块号**返回数据单元。
+    ///
+    /// 返回 `(lblk, bytes, is_zero)` 序列，按 `lblk` 升序：
+    /// - `lblk` 是逻辑块号（ext4 `ee_block`），供 fscrypt 的
+    ///   `IV_INO_LBLK_32/64` 派生 IV；
+    /// - `is_zero=true` 表示该单元是空洞（hole）或未初始化（unwritten），
+    ///   `bytes` 为等长零填充，调用方应对其直接跳过解密。
+    fn read_inode_data_units(&mut self, _ino: u64) -> Result<Vec<DataUnit>> {
+        Err(Error::msg("该文件系统不支持按 inode 取数据单元"))
+    }
 }
 
 /// 写侧输入节点：路径 + 内容来源。
@@ -149,6 +217,57 @@ pub trait FsWriter {
     fn build(&mut self, nodes: &[Node], total_size: u64, out: &mut dyn std::io::Write) -> Result<()>;
     /// 文件系统类型名。
     fn kind(&self) -> &'static str;
+
+    // ── 按 inode 寻址的扩展 API ────────────────────────────────────────────
+    //
+    // 用途：fscrypt（FBE）加密目录里文件名是**任意二进制**，无法用 `String`
+    // 路径表达；这些 API 绕开路径解析，把磁盘原始字节交给调用方，
+    // 由调用方（mtkclient-rs）负责 CTS/XTS/HKDF 等密码学。
+    //
+    // 默认实现返回「不支持」，各文件系统按需覆盖。
+
+    /// 按 inode 取目录项的原始名字节（fscrypt CTS 密文的输入）。
+    fn raw_name(&mut self, _ino: u64) -> Result<Vec<u8>> {
+        Err(Error::msg("该文件系统不支持按 inode 取原始文件名"))
+    }
+
+    /// 按 inode 取扩展属性（绕开密文路径）。
+    fn xattr_by_inode(&mut self, _ino: u64, _name: &str) -> Result<Option<Vec<u8>>> {
+        Err(Error::msg("该文件系统不支持按 inode 取 xattr"))
+    }
+
+    /// 按 inode 读文件原始内容（fscrypt 内容 XTS 的密文输入）。
+    fn read_by_inode(&mut self, _ino: u64) -> Result<Vec<u8>> {
+        Err(Error::msg("该文件系统不支持按 inode 读内容"))
+    }
+
+    /// 按 inode 取**完整**的 fscrypt policy context 原始字节。
+    ///
+    /// 返回 v1（28 字节）或 v2（40 字节）policy context，调用方据此解析
+    /// contents_mode / filenames_mode / flags / master_key_identifier / nonce。
+    /// 只给 nonce 无法选 key、无法判断 `IV_INO_LBLK_64/32`。
+    fn fscrypt_context_by_inode(&mut self, _ino: u64) -> Result<Option<Vec<u8>>> {
+        Err(Error::msg("该文件系统不支持按 inode 取 fscrypt context"))
+    }
+
+    /// 文件系统 UUID（ext4 超块 `s_uuid`）。
+    ///
+    /// `IV_INO_LBLK_64` / `IV_INO_LBLK_32` 的 per-mode key 派生需要它：
+    /// HKDF info = `mode_num(1) || fs_uuid(16)`。
+    fn fs_uuid(&mut self) -> Result<[u8; 16]> {
+        Err(Error::msg("该文件系统不支持取 fs_uuid"))
+    }
+
+    /// 按 inode 读文件数据，并按**逻辑块号**返回数据单元。
+    ///
+    /// 返回 `(lblk, bytes, is_zero)` 序列，按 `lblk` 升序：
+    /// - `lblk` 是逻辑块号（ext4 `ee_block`），供 fscrypt 的
+    ///   `IV_INO_LBLK_32/64` 派生 IV；
+    /// - `is_zero=true` 表示该单元是空洞（hole）或未初始化（unwritten），
+    ///   `bytes` 为等长零填充，调用方应对其直接跳过解密。
+    fn read_inode_data_units(&mut self, _ino: u64) -> Result<Vec<DataUnit>> {
+        Err(Error::msg("该文件系统不支持按 inode 取数据单元"))
+    }
 }
 
 /// 擦除 / 格式化接口。
