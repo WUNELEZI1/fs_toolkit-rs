@@ -97,6 +97,11 @@ fn detect_kind(path: &Path) -> Result<&'static str> {
     if head.len() >= 4 && u32::from_le_bytes(head[0..4].try_into().unwrap()) == fs_toolkit::image::sparse::SPARSE_MAGIC {
         return Ok("sparse");
     }
+    // 小于 superblock 起始偏移 + 最小头部的文件不可能是 ext4/f2fs/erofs：
+    // 避免把「无法识别」误报成底层短读错误。
+    if f.size() < 1024 + 58 {
+        return Err(Error::msg("无法识别镜像类型（文件过小）"));
+    }
     let sb = f.read_at(1024, 1024)?;
     if sb.len() >= 58 && u16::from_le_bytes([sb[56], sb[57]]) == 0xEF53 {
         return Ok("ext4");
