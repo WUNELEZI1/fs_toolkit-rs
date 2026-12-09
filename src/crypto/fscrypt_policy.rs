@@ -7,16 +7,23 @@
 //! 值是 policy context 二进制：
 //!
 //! ```text
-//! v1（28 字节）
+//! v1（28 字节，磁盘 context version = FSCRYPT_CONTEXT_V1 = 1）
 //!   version(1)=1 | contents_mode(1) | filenames_mode(1) | flags(1)
-//!   master_key_identifier(16) | nonce(8)
+//!   master_key_descriptor(8) | nonce(16)
 //!
-//! v2（40 字节）
+//! v2（40 字节，磁盘 context version = FSCRYPT_CONTEXT_V2 = 2）
 //!   version(1)=2 | contents_mode(1) | filenames_mode(1) | flags(1)
 //!   reserved(4) | master_key_identifier(16) | nonce(16)
 //! ```
 //!
-//! v1 的 nonce 只有 8 字节；v2 才有 16 字节 nonce 与 per-mode key 所需 flags。
+//! 注意区分两套 version 常量（极易混淆）：
+//! - 用户态 ioctl `fscrypt_policy_v1`：version = `FSCRYPT_POLICY_V1` = **0**；
+//! - 磁盘 xattr `fscrypt_context_v1`：version = `FSCRYPT_CONTEXT_V1` = **1**。
+//!
+//! 本文件解析的是磁盘 context，故 v1 的 version 字节为 1。
+//!
+//! v1/v2 的 nonce 均为 `FSCRYPT_FILE_NONCE_SIZE` = **16** 字节；
+//! v1 的 key 字段是 8 字节 descriptor，v2 才是 16 字节 identifier。
 
 use crate::error::{Error, Result};
 
@@ -34,7 +41,8 @@ pub const FSCRYPT_CONTEXT_V2_LEN: usize = 40;
 pub const FSCRYPT_FLAG_PAD_4: u8 = 0x00;
 pub const FSCRYPT_FLAG_PAD_8: u8 = 0x01;
 pub const FSCRYPT_FLAG_PAD_16: u8 = 0x02;
-pub const FSCRYPT_FLAG_UNIQUE_IDENTIFIER: u8 = 0x04;
+/// DIRECT_KEY：per-mode key，keysetup 用 context 3，本工具链不支持（内核 FSCRYPT_POLICY_FLAG_DIRECT_KEY）。
+pub const FSCRYPT_FLAG_DIRECT_KEY: u8 = 0x04;
 /// IV 使用 inode 号 + 逻辑块号（64 位）。
 pub const FSCRYPT_FLAG_IV_INO_LBLK_64: u8 = 0x08;
 /// IV 使用 inode 号 + 逻辑块号（32 位，需叠加 SipHash-2-4）。
@@ -51,9 +59,9 @@ pub struct FscryptContext {
     pub filenames_mode: u8,
     /// 原始 flags 字节。
     pub flags: u8,
-    /// master key 标识（16 字节）。
+    /// master key 标识（16 字节）；v1 为 8 字节 descriptor 放低 8 字节，高 8 字节补 0。
     pub master_key_identifier: [u8; 16],
-    /// nonce：v1 为 8 字节，v2 为 16 字节。
+    /// nonce：v1/v2 均为 16 字节（FSCRYPT_FILE_NONCE_SIZE）。
     pub nonce: Vec<u8>,
 }
 
@@ -73,9 +81,9 @@ impl FscryptContext {
         self.flags & FSCRYPT_FLAG_IV_INO_LBLK_32 != 0
     }
 
-    /// 唯一标识模式（`UNIQUE_IDENTIFIER` flag）。
-    pub fn unique_identifier(&self) -> bool {
-        self.flags & FSCRYPT_FLAG_UNIQUE_IDENTIFIER != 0
+    /// 是否使用 DIRECT_KEY（内核 `FSCRYPT_POLICY_FLAG_DIRECT_KEY`，本工具链不支持）。
+    pub fn direct_key(&self) -> bool {
+        self.flags & FSCRYPT_FLAG_DIRECT_KEY != 0
     }
 }
 
@@ -87,6 +95,8 @@ pub fn parse_context(bytes: &[u8]) -> Result<FscryptContext> {
     let version = bytes[0];
     match version {
         1 => {
+            // 磁盘 context v1：4B header + 8B master_key_descriptor + 16B nonce = 28B。
+            // 对齐内核 struct fscrypt_context_v1（FSCRYPT_FILE_NONCE_SIZE = 16）。
             if bytes.len() < FSCRYPT_CONTEXT_V1_LEN {
                 return Err(Error::msg(format!(
                     "fscrypt v1 context 长度不足（{} < {FSCRYPT_CONTEXT_V1_LEN}）",
@@ -94,14 +104,15 @@ pub fn parse_context(bytes: &[u8]) -> Result<FscryptContext> {
                 )));
             }
             let mut key_id = [0u8; 16];
-            key_id.copy_from_slice(&bytes[4..20]);
+            // descriptor 只有 8 字节，放 identifier 低 8 字节，高 8 字节保持 0。
+            key_id[..8].copy_from_slice(&bytes[4..12]);
             Ok(FscryptContext {
                 version,
                 contents_mode: bytes[1],
                 filenames_mode: bytes[2],
                 flags: bytes[3],
                 master_key_identifier: key_id,
-                nonce: bytes[20..28].to_vec(),
+                nonce: bytes[12..28].to_vec(), // 16B nonce
             })
         }
         2 => {
@@ -122,7 +133,9 @@ pub fn parse_context(bytes: &[u8]) -> Result<FscryptContext> {
                 nonce: bytes[24..40].to_vec(),
             })
         }
-        other => Err(Error::msg(format!("不支持的 fscrypt context 版本: {other}"))),
+        other => Err(Error::msg(format!(
+            "不支持的 fscrypt context 版本: {other}"
+        ))),
     }
 }
 
@@ -131,19 +144,20 @@ mod tests {
     use super::*;
 
     fn v1() -> Vec<u8> {
-        let mut v = vec![1u8]; // version
+        // 对齐内核 struct fscrypt_context_v1：version=1 + 4B header + 8B descriptor + 16B nonce
+        let mut v = vec![1u8]; // version = FSCRYPT_CONTEXT_V1
         v.push(1); // contents_mode = AES-256-XTS
-        v.push(1); // filenames_mode = AES-256-CTS
+        v.push(4); // filenames_mode = AES-256-CTS (内核 FSCRYPT_MODE_AES_256_CTS = 4)
         v.push(0); // flags
-        v.extend_from_slice(&[0x11u8; 16]); // master key id
-        v.extend_from_slice(&[0x22u8; 8]); // nonce (8B)
+        v.extend_from_slice(&[0x11u8; 8]); // master_key_descriptor (8B)
+        v.extend_from_slice(&[0x22u8; 16]); // nonce (FSCRYPT_FILE_NONCE_SIZE = 16)
         v
     }
 
     fn v2() -> Vec<u8> {
-        let mut v = vec![2u8]; // version
+        let mut v = vec![2u8]; // version = FSCRYPT_CONTEXT_V2
         v.push(1); // contents_mode
-        v.push(1); // filenames_mode
+        v.push(4); // filenames_mode = AES-256-CTS (内核 FSCRYPT_MODE_AES_256_CTS = 4)
         v.push(0x08); // flags = IV_INO_LBLK_64
         v.extend_from_slice(&[0u8; 4]); // reserved
         v.extend_from_slice(&[0x33u8; 16]); // master key id
@@ -160,24 +174,40 @@ mod tests {
     #[test]
     fn parse_v1_context() {
         let c = parse_context(&v1()).unwrap();
-        assert_eq!(c.version, 1);
+        assert_eq!(c.version, 1); // 磁盘 context v1 的 version 是 1，不是 0
         assert_eq!(c.contents_mode, 1);
-        assert_eq!(c.filenames_mode, 1);
+        assert_eq!(c.filenames_mode, 4); // AES-256-CTS
         assert_eq!(c.flags, 0);
-        assert_eq!(c.master_key_identifier, [0x11u8; 16]);
-        assert_eq!(c.nonce.len(), 8);
+        // descriptor 8B 放低 8 字节，高 8 字节补 0
+        let mut expect_id = [0u8; 16];
+        expect_id[..8].copy_from_slice(&[0x11u8; 8]);
+        assert_eq!(c.master_key_identifier, expect_id);
+        assert_eq!(c.nonce, vec![0x22u8; 16]); // 16B nonce
         assert!(!c.is_per_mode());
+        assert!(!c.direct_key());
     }
 
     #[test]
     fn parse_v2_context() {
         let c = parse_context(&v2()).unwrap();
         assert_eq!(c.version, 2);
+        assert_eq!(c.filenames_mode, 4); // AES-256-CTS
         assert_eq!(c.master_key_identifier, [0x33u8; 16]);
         assert_eq!(c.nonce.len(), 16);
         assert!(c.is_per_mode());
         assert!(c.iv_ino_lblk_64());
         assert!(!c.iv_ino_lblk_32());
+        assert!(!c.direct_key());
+    }
+
+    #[test]
+    fn direct_key_flag_is_recognized() {
+        // 0x04 是内核 FSCRYPT_POLICY_FLAG_DIRECT_KEY，不是 "UNIQUE_IDENTIFIER"。
+        let mut v = v2();
+        v[3] = FSCRYPT_FLAG_DIRECT_KEY;
+        let c = parse_context(&v).unwrap();
+        assert!(c.direct_key());
+        assert_eq!(c.flags, 0x04);
     }
 
     #[test]

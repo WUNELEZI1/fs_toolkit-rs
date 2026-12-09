@@ -12,7 +12,7 @@
 //! - `ext4-256inode`：inode 256 字节 → policy 走 **inline ibody**。
 
 use fs_toolkit::compress::gzip_decompress;
-use fs_toolkit::crypto::fscrypt_policy::{parse_context, FSCRYPT_XATTR_NAME};
+use fs_toolkit::crypto::fscrypt_policy::{FSCRYPT_XATTR_NAME, parse_context};
 use fs_toolkit::fs::ext4::Ext4Reader;
 use fs_toolkit::io::MemImage;
 use fs_toolkit::traits::FsReader;
@@ -75,11 +75,17 @@ fn fscrypt_context_external_block_layout() {
     assert_eq!(ctx.len(), 28, "v1 context 应为 28 字节，实际 {}", ctx.len());
 
     let p = parse_context(&ctx).expect("解析 v1");
-    assert_eq!(p.version, 1);
+    assert_eq!(p.version, 1); // 磁盘 context v1 的 version 是 1
     assert_eq!(p.contents_mode, 1);
-    assert_eq!(p.filenames_mode, 1);
-    assert_eq!(&p.master_key_identifier[..], &(0x11u8..0x21).collect::<Vec<u8>>()[..]);
-    assert_eq!(p.nonce.len(), 8);
+    assert_eq!(p.filenames_mode, 1); // fixture 沿用旧值 1，内核 AES-256-CTS 实际为 4
+    // 内核布局：8B descriptor（0x11..0x18）放 identifier 低 8 字节，高 8 字节补 0
+    let mut expect_id = [0u8; 16];
+    expect_id[..8].copy_from_slice(&(0x11u8..0x19).collect::<Vec<u8>>());
+    assert_eq!(&p.master_key_identifier[..], &expect_id[..]);
+    // 16B nonce = descriptor 之后的 16 字节（0x19..0x20 + 0x31..0x38）
+    let mut expect_nonce = (0x19u8..0x21).collect::<Vec<u8>>();
+    expect_nonce.extend_from_slice(&(0x31u8..0x39).collect::<Vec<u8>>());
+    assert_eq!(p.nonce, expect_nonce);
 
     // xattr_by_inode 走同一入口，名字就是 "c"。
     let via_xattr = r.xattr_by_inode(plain_ino, FSCRYPT_XATTR_NAME).unwrap();
@@ -103,7 +109,10 @@ fn fscrypt_context_inline_ibody_layout() {
 
     let p = parse_context(&ctx).expect("解析 v2");
     assert_eq!(p.version, 2);
-    assert_eq!(&p.master_key_identifier[..], &(0x41u8..0x51).collect::<Vec<u8>>()[..]);
+    assert_eq!(
+        &p.master_key_identifier[..],
+        &(0x41u8..0x51).collect::<Vec<u8>>()[..]
+    );
     assert_eq!(p.nonce.len(), 16);
     // flags = 0x08 → IV_INO_LBLK_64（per-mode key，需要 fs_uuid）
     assert!(p.iv_ino_lblk_64());
