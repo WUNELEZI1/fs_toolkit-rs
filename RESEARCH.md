@@ -38,7 +38,7 @@
 
 | 厂商 | 机型 | 包 | 大小 | 验证状态 |
 |---|---|---|---|---|
-| 小米 | Redmi Note 10 Pro 4G (sweet, MTK Helio G95) | EEA Recovery OTA `V14.0.9.0.TKFEUXM`，`miui_SWEETEEAGlobal_..._13.0.zip` | 4.0 GB | 见 `tests/real_firmware_roundtrip.rs` / 本轮实测 |
+| 小米 | Redmi Note 10 Pro 4G (sweet, MTK Helio G95) | EEA Recovery OTA `V14.0.9.0.TKFEUXM`，`miui_SWEETEEAGlobal_..._13.0.zip` | 4.0 GB | 见 `tests/real_firmware_roundtrip.rs` |
 | 小米 | Redmi Note 10 Pro 4G (sweet) | EEA Fastboot `.tgz` `sweet_eea_global_images_..._f8148fe5db.tgz` | 6.5 GB | 含裸分区 img / super |
 | 小米 | 小米 17 (pudding, HyperOS 4 / Android 17) | Recovery OTA `OS4.0.1.0.XPCMIXM` | ~8 GB | 直链已验证可下 |
 | 通用 | boot_a.img（厂商 v4 boot） | `boot_a.zip` | 32 MiB | **v4 + lz4-legacy ramdisk**；unpack → 改 cmdline → repack → 再 unpack，kernel/cpio 字节一致 |
@@ -51,7 +51,7 @@
 
 ### 3.1 文件系统
 
-- **ext4 真实布局（2026-12-06 用 mke2fs 1.47 真实镜像核对，修正 3 处历史错误）**：
+- **ext4 真实布局**（按上游内核与 e2fsprogs 定义）：
   - `i_extra_isize` 在 inode 偏移 **0x80**（128 字节基础 inode 之后），此前误读 0x7C
     （那是 `osd2.linux2.l_i_checksum_lo`）→ 真实镜像的 xattr 永远读不出来。
   - `osd2.linux2.l_i_uid_high` @ **0x78** / `l_i_gid_high` @ **0x7A**（此前误用 0x80/0x82）。

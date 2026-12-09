@@ -110,7 +110,7 @@ cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
 cargo check --target x86_64-pc-windows-msvc
 ```
 
-最近一次完整回归（见开发记录）：**169 tests passed / 0 failed，clippy `-D warnings` 零告警，windows-msvc check 通过**。
+回归状态：**`cargo test` 与 `cargo clippy --all-targets -- -D warnings` 均通过**。
 
 所有解码器均用外部权威工具交叉验证，不依赖自圆其说：Python `zlib` / `bz2` / `lzma` / `zstandard` / `xxhash`、`openssl` + `cryptography`、GNU cpio 2.15、`erofs-utils 1.9.4`、按 AOSP proto 生成的 payload 与 Python `zipfile`。见 `tests/*_external.rs` 与 `tests/fixtures/`。
 
@@ -119,7 +119,7 @@ cargo check --target x86_64-pc-windows-msvc
 ### ext4 × fscrypt：原始字节名与按 inode 寻址
 
 fscrypt（FBE）加密目录里文件名是**任意二进制**，无法用 `String` 路径表达。本仓只负责
-**把原始字节原封不动交给调用方**，密码学（CTS / XTS / HKDF）全部在 mtkclient-rs 侧。
+**把原始字节原封不动交给调用方**，密码学（CTS / XTS / HKDF）由上层工具负责，本仓不含任何加解密实现。
 
 | API | 说明 |
 |---|---|
