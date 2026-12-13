@@ -2,3 +2,5 @@
 *.exe
 /AGENTS.md
 /.workbuddy/
+__pycache__/
+*.pyc
