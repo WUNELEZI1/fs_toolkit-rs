@@ -8,3 +8,5 @@ tests/fixtures/** binary
 *.toml text eol=lf
 *.yml text eol=lf
 *.md text eol=lf
+*.sh text eol=lf
+*.py text eol=lf

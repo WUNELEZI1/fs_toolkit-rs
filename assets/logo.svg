@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="160" viewBox="0 0 640 160" role="img" aria-label="FsToolkit-rs">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#111827"/>
+      <stop offset="1" stop-color="#1f2937"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#a78bfa"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="640" height="160" rx="18" fill="url(#bg)"/>
+  <rect x="1" y="1" width="638" height="158" rx="17" fill="none" stroke="#374151" stroke-width="2"/>
+
+  <!-- Stylised stacked filesystem blocks -->
+  <g transform="translate(40 34)">
+    <rect x="0"  y="46" width="72" height="34" rx="7" fill="#1e3a5f" stroke="url(#accent)" stroke-width="2"/>
+    <rect x="12" y="23" width="72" height="34" rx="7" fill="#233b63" stroke="url(#accent)" stroke-width="2"/>
+    <rect x="24" y="0"  width="72" height="34" rx="7" fill="#2a4170" stroke="url(#accent)" stroke-width="2"/>
+    <circle cx="60" cy="17" r="4" fill="#38bdf8"/>
+    <circle cx="48" cy="40" r="4" fill="#818cf8"/>
+    <circle cx="36" cy="63" r="4" fill="#a78bfa"/>
+  </g>
+
+  <text x="152" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+        font-size="40" font-weight="700" fill="#f9fafb">FsToolkit<tspan fill="#38bdf8">-rs</tspan></text>
+  <text x="154" y="110" font-family="ui-sans-serif, system-ui, sans-serif"
+        font-size="17" fill="#9ca3af">Zero-dependency Android filesystem toolkit</text>
+  <text x="154" y="134" font-family="ui-monospace, monospace"
+        font-size="13" fill="#6b7280">ext4 · f2fs · erofs · sparse · boot · payload</text>
+</svg>

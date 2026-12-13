@@ -1,0 +1,145 @@
+# FsToolkit-rs
+
+![FsToolkit-rs](assets/logo.svg)
+
+[![CI](https://github.com/WUNELEZI1/fs_toolkit-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/WUNELEZI1/fs_toolkit-rs/actions/workflows/ci.yml)
+
+零第三方依赖、全部自研的 Android 文件系统 / 镜像读写擦工具链。
+
+[English](README.md) · 简体中文 · [Русский](README_ru.md)
+
+- **定位**：可被其他 Rust 项目直接依赖的库 crate（`fs-toolkit`），价值在公开 API；`fstool` CLI 仅作回归验证入口，不安装、不分发。
+- **平台**：Windows x86_64（nightly / edition 2024 / Rust 1.87+），亦可 host 侧跑回归测试。
+- **依赖**：`[dependencies]` 为空；压缩、加密、归档、文件系统全部自研。
+- **许可证**：MIT，见 [LICENSE](LICENSE)。
+
+## 1. 能力矩阵
+
+### 1.1 高层 API（`src/api.rs`，其他项目首选）
+
+```
+FsImage::detect(io)                        自动探测镜像类型（ext4 / f2fs / erofs / sparse）
+FsImage::walk(io)                          遍历节点树
+FsImage::read(io, path)                    读文件内容
+FsImage::commit(io, overlay, total_size, out)   应用 Overlay 并重建写回
+Overlay::put / remove / mkdir / attr       新增 / 替换 / 删除 / 改属性
+```
+
+改写语义为 **read-modify-rebuild**：读出原镜像全部节点，应用 Overlay，再由写侧重建成新镜像；未改动节点原样保留。sparse 是容器，需先展开。ext4 / f2fs / erofs 三种文件系统均可 `commit`。
+
+字节边界的统一门面见 [`FsCollection`](src/collection.rs)：稳定错误码 + 能力清单 + JSON 输出。
+
+### 1.2 文件系统（`src/fs/`）
+
+| 文件系统 | 读 | 写 / 格式化 | 擦除 | 关键能力 |
+|---|---|---|---|---|
+| ext4 | ✅ | ✅ `build` / `format` | — | inode / extent / xattr，清单 TSV 打包；支持 64BIT 大镜像（>16 TiB）解析 |
+| f2fs | ✅ | ✅ `create_minimal_f2fs` | ✅ `F2fsEraser` | segment / checkpoint 最小镜像，923 直接块 + 间接 node 大文件 |
+| erofs | ✅ | ✅ `commit` 重建 | — | legacy full index、COMPRESSED_COMPACT 多 pcluster、big pcluster、FLAT_INLINE、CHUNK_BASED(layout4)、fragment / packed inode（含尾部 pcluster 与 interlaced）、deflate / lz4 / zstd、xattr |
+
+erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、zstd 跨 block 历史窗口引用。`CHUNK_BASED`（4 字节 blkaddr 数组与 8 字节 index 两种形态）与 `fragment`（整文件打包 / 仅尾部 pcluster 打包，packed inode 为 interlaced 亦可）已完整支持。
+
+### 1.3 镜像格式（`src/image/`）
+
+| 模块 | 能力 |
+|---|---|
+| `sparse` | Android sparse 解析 / 展开，chunk 0xCAC1 RAW / 0xCAC2 FILL / 0xCAC3 DON'T_CARE / CRC32 |
+| `gpt` | GPT 分区表解析，列出分区 / GUID |
+| `superimg` | super 动态分区 + `lp_metadata` 解析与写侧（逻辑分区表） |
+| `bootimg` | boot / recovery v0–v4 完整头；解包 / 打包；ramdisk 重压支持 gzip / lz4-frame / lz4-legacy / xz / zstd / raw |
+| `vboot` | vendor_boot v3/v4 解析；解包 / 打包（vendor_ramdisk 表、bootconfig） |
+| `payload` | OTA `payload.bin` 解析 + 全量/增量分区提取（REPLACE 系列、ZERO/DISCARD、MOVE、SOURCE_COPY、BSDIFF / SOURCE_BSDIFF、PUFFDIFF） |
+| `sha256` | 自研 SHA-256（FIPS 180-4） |
+
+### 1.4 压缩 / 归档 / 密码学（全部自研）
+
+| 模块 | 实现 |
+|---|---|
+| `lz4` | block / legacy / frame 解压与压缩（frame 64KiB 块 + XXH32 头校验） |
+| `deflate` | inflate + gzip 解压；fixed Huffman + LZ77 压缩（gzip 写侧） |
+| `bzip2` | 完整解码器（BWT + MTF + Huffman）+ 编码器（RLE1 + BWT + MTF + RLE2 + Huffman），与 Python `bz2` 双向交叉验证 |
+| `xz` | xz 解压 + 压缩（LZMA2 range encoder / LZ77 hash chain / 完整容器，Python `lzma` 严格校验） |
+| `zstd` | 帧容器 + RAW / RLE / COMPRESSED block + FSE + Huffman + 跨 block 历史；RAW/RLE 与 COMPRESSED 两种写侧，Python `zstandard` 交叉验证 |
+| `xxhash` | XXH64 + XXH32；zstd Content_Checksum、LZ4 frame HC 校验 |
+| `crc32c` | CRC32C |
+| `cpio` | newc 070701 / 070702(CRC)，boot ramdisk 解析与改写 |
+| `zip` | Central Directory 解析，OTA zip 内 `payload.bin` 提取 |
+| `rsa` | PKCS#1 v1.5 SHA-256 验签、X.509 SPKI / 证书 DER 解析、多精度模幂 |
+
+### 1.5 OTA payload 支持（`src/image/payload.rs`）
+
+| op | 支持 | 说明 |
+|---|---|---|
+| REPLACE (0) | ✅ | 全量 |
+| REPLACE_BZ (1) | ✅ | bzip2 |
+| REPLACE_XZ (8) | ✅ | xz / LZMA2 |
+| REPLACE_ZSTD (14) | ✅ | zstd |
+| ZERO / DISCARD | ✅ | |
+| MOVE (2) / SOURCE_COPY (4) | ✅ | 需旧镜像；MOVE 同分区内移动、SOURCE_COPY 跨分区复制 |
+| BSDIFF (5) / SOURCE_BSDIFF (6) | ✅ | BSDIFF40 补丁，bz2 解压 ctrl/diff/extra 三块 |
+| PUFFDIFF | ✅ | BSDIFF40 结构 + raw DEFLATE |
+| BROTLI_BSDIFF / ZUCCHINI / LZ4DIFF_* | ❌ | 需外部解码器，明确报错而非静默产出错误镜像 |
+
+## 2. fstool CLI
+
+```
+fstool detect <image>
+fstool <ext4|f2fs|erofs> info <image>
+fstool <ext4|f2fs|erofs> list <image> [path]
+fstool <ext4|f2fs|erofs> read <image> <path> [-o <file>]
+fstool <ext4|f2fs|erofs> extract <image> [-d <dir>]
+fstool ext4 build <src-dir> <manifest> <out.img> <size>
+fstool <ext4|f2fs> format <out.img> <size>
+fstool sparse info|unpack <file> [-o <file>]
+fstool gpt dump <image>
+fstool super info <super.img>
+fstool boot info|unpack|repack ...
+fstool vboot info|unpack|repack ...
+fstool payload info|list|extract|apply ...
+```
+
+## 3. 构建与验证
+
+```bash
+rustup toolchain install nightly
+rustup target add x86_64-pc-windows-msvc
+cargo test --target x86_64-unknown-linux-gnu
+cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
+cargo check --target x86_64-pc-windows-msvc
+```
+
+也可用辅助脚本：`./scripts/check.sh`（Unix）/ `python scripts/check.py`（跨平台）。
+
+所有解码器均用外部权威工具交叉验证，不依赖自圆其说：Python `zlib` / `bz2` / `lzma` / `zstandard` / `xxhash`、`openssl` + `cryptography`、GNU cpio、`erofs-utils`、按 AOSP proto 生成的 payload 与 Python `zipfile`。见 `tests/*_external.rs` 与 `tests/fixtures/`。
+
+### ext4 × fscrypt：原始字节名与按 inode 寻址
+
+fscrypt 加密目录里文件名是**任意二进制**，无法用 `String` 路径表达。本仓只负责把原始字节原封不动交给调用方，密码学由上层负责。
+
+| API | 说明 |
+|---|---|
+| `Entry::raw_name()` | 目录项 `d_name` 原始字节（`name` 仅供展示） |
+| `FsReader::raw_name(ino)` | 按 inode 反查原始名（带缓存） |
+| `FsReader::xattr_by_inode(ino, name)` | 按 inode 取 xattr |
+| `FsReader::read_by_inode(ino)` | 按 inode 读内容 |
+| `FsReader::fscrypt_context_by_inode(ino)` | 完整 v1(28B) / v2(40B) policy context |
+| `FsReader::fs_uuid()` | `s_uuid`（超块 0x68），per-mode key 派生必需 |
+| `FsReader::read_inode_data_units(ino)` | 按 `ee_block` 返回 `(lblk, bytes, is_zero)`；hole / unwritten 补零 |
+
+fscrypt policy 的扩展属性名是 `c`、name index 是 **9**。
+
+## 4. 已知边界（明确拒绝，非静默错误）
+
+- 需外部解码器的补丁 op（BROTLI_BSDIFF / ZUCCHINI / LZ4DIFF_*）
+- erofs：extent index（EXTENTS）布局
+- bzip2 randomized、xz 非 LZMA2 过滤器、ZIP 多磁盘 / 其他压缩法、sparse minor > 1
+- zstd Huffman literals 解压路径存在已知边界问题；只保证 raw / RLE literals 正确，关键数据请用 `zstd -t` 交叉验证
+
+设计原则：**明确报错优先于静默产出错误数据**。
+
+## 5. 更多资料
+
+- `RESEARCH.md`：格式规范链接与验证方法论。
+- `examples/verify_real_boot.rs` / `verify_real_ota.rs`：真机验证入口。
+- `CONTRIBUTING.md`：贡献指南。
+- `CHANGELOG.md`：版本记录。
