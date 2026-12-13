@@ -9,7 +9,7 @@
 //! - 布局：header（补齐 page_size）→ vendor_ramdisk → dtb →（v4）table →
 //!   （v4）bootconfig，逐段按页对齐。
 //!
-//! vendor_ramdisk 表项（v4，108 字节）：size/offset/type/name[32]/board_id[16]。
+//! vendor_ramdisk 表项（v4，108 字节）：size/offset/type/`name[32]`/`board_id[16]`。
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -201,8 +201,14 @@ pub fn parse_header(buf: &[u8]) -> Result<VendorBootHeader> {
         cur = align_up(table_off + table_size, ps);
         let bootconfig_off = cur;
         (
-            Part { offset: table_off, size: table_size },
-            Part { offset: bootconfig_off, size: bootconfig_size },
+            Part {
+                offset: table_off,
+                size: table_size,
+            },
+            Part {
+                offset: bootconfig_off,
+                size: bootconfig_size,
+            },
             num,
             entry_size,
         )
@@ -220,8 +226,14 @@ pub fn parse_header(buf: &[u8]) -> Result<VendorBootHeader> {
         dtb_addr: rd64(buf, 2104)?,
         name: cstr(&buf[2080..2080 + NAME_SIZE]),
         cmdline: cstr(&buf[28..28 + ARGS_SIZE]),
-        vendor_ramdisk: Part { offset: vendor_ramdisk_off, size: vendor_ramdisk_size },
-        dtb: Part { offset: dtb_off, size: dtb_size },
+        vendor_ramdisk: Part {
+            offset: vendor_ramdisk_off,
+            size: vendor_ramdisk_size,
+        },
+        dtb: Part {
+            offset: dtb_off,
+            size: dtb_size,
+        },
         table,
         bootconfig,
         table_entry_num,
@@ -235,7 +247,12 @@ pub fn open<R: RandomRead + ?Sized>(io: &mut R) -> Result<VendorBootHeader> {
     parse_header(&head)
 }
 
-pub const PART_NAMES: [&str; 4] = ["vendor_ramdisk", "dtb", "vendor_ramdisk_table", "bootconfig"];
+pub const PART_NAMES: [&str; 4] = [
+    "vendor_ramdisk",
+    "dtb",
+    "vendor_ramdisk_table",
+    "bootconfig",
+];
 
 fn part_of(h: &VendorBootHeader, name: &str) -> Result<Part> {
     Ok(match name {
@@ -269,7 +286,11 @@ pub fn ramdisk_table<R: RandomRead + ?Sized>(
         return Ok(Vec::new());
     }
     let raw = io.read_at(h.table.offset, h.table.size)?;
-    let esz = if h.table_entry_size == 0 { TABLE_ENTRY_SIZE } else { h.table_entry_size } as usize;
+    let esz = if h.table_entry_size == 0 {
+        TABLE_ENTRY_SIZE
+    } else {
+        h.table_entry_size
+    } as usize;
     let mut out = Vec::new();
     for i in 0..h.table_entry_num as usize {
         let start = i * esz;
@@ -302,8 +323,15 @@ pub fn unpack<R: RandomRead + ?Sized>(io: &mut R, dir: &Path) -> Result<VendorBo
             if start + len > vr.len() {
                 continue;
             }
-            let label = if e.name.is_empty() { format!("{i}") } else { e.name.clone() };
-            fs::write(dir.join(format!("ramdisk_{label}")), &vr[start..start + len])?;
+            let label = if e.name.is_empty() {
+                format!("{i}")
+            } else {
+                e.name.clone()
+            };
+            fs::write(
+                dir.join(format!("ramdisk_{label}")),
+                &vr[start..start + len],
+            )?;
         }
     }
 
@@ -384,11 +412,22 @@ pub fn repack(dir: &Path, out_path: &Path) -> Result<()> {
     let table_entry_size = mget::<u32>(
         &m,
         "table_entry_size",
-        if table_raw.is_empty() { 0 } else { TABLE_ENTRY_SIZE },
+        if table_raw.is_empty() {
+            0
+        } else {
+            TABLE_ENTRY_SIZE
+        },
     )?;
 
     let ps = page_size as u64;
-    let mut hdr = vec![0u8; if version == 4 { V4_HEADER_SIZE as usize } else { V3_HEADER_SIZE as usize }];
+    let mut hdr = vec![
+        0u8;
+        if version == 4 {
+            V4_HEADER_SIZE as usize
+        } else {
+            V3_HEADER_SIZE as usize
+        }
+    ];
     hdr[0..8].copy_from_slice(VENDOR_BOOT_MAGIC);
     hdr[8..12].copy_from_slice(&version.to_le_bytes());
     hdr[12..16].copy_from_slice(&page_size.to_le_bytes());
@@ -447,7 +486,8 @@ mod tests {
         hdr[28..28 + 20].copy_from_slice(b"console=ttyMSM0\x00\x00\x00\x00\x00");
         hdr[2076..2080].copy_from_slice(&0x100u32.to_le_bytes());
         hdr[2080..2084].copy_from_slice(b"vndr");
-        hdr[2096..2100].copy_from_slice(&if version == 4 { 2128u32 } else { 2112u32 }.to_le_bytes());
+        hdr[2096..2100]
+            .copy_from_slice(&if version == 4 { 2128u32 } else { 2112u32 }.to_le_bytes());
         hdr[2100..2104].copy_from_slice(&(dtb.len() as u32).to_le_bytes());
         hdr[2104..2112].copy_from_slice(&0x1F00000u64.to_le_bytes());
         if version == 4 {

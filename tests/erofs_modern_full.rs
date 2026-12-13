@@ -35,11 +35,23 @@ fn verify_all(img: &[u8], label: &str) {
     // 小 inline 文件（96B，nblocks=1，全走尾部内联）
     assert_eq!(r.read("small.txt").unwrap(), EXP_SMALL, "{label} small.txt");
     // FLAT_INLINE 不可压缩大文件（两段拼接，旧实现只读尾部导致越界）
-    assert_eq!(r.read("rand.bin").unwrap(), EXP_RAND, "{label} rand.bin FLAT_INLINE");
+    assert_eq!(
+        r.read("rand.bin").unwrap(),
+        EXP_RAND,
+        "{label} rand.bin FLAT_INLINE"
+    );
     // 多 cluster 压缩文件（压缩算法相关）
-    assert_eq!(r.read("big.txt").unwrap(), EXP_BIG, "{label} big.txt compressed");
+    assert_eq!(
+        r.read("big.txt").unwrap(),
+        EXP_BIG,
+        "{label} big.txt compressed"
+    );
     // 中等压缩文件（尾部 cluster 不足整块）
-    assert_eq!(r.read("medium.bin").unwrap(), EXP_MEDIUM, "{label} medium.bin compressed");
+    assert_eq!(
+        r.read("medium.bin").unwrap(),
+        EXP_MEDIUM,
+        "{label} medium.bin compressed"
+    );
 }
 
 #[test]

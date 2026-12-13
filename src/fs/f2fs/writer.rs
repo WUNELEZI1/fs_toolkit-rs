@@ -319,9 +319,12 @@ impl Plan {
                 Content::Inline(v) => v.clone(),
                 Content::HostFile(path) => std::fs::read(path)
                     .map_err(|e| Error::msg(format!("f2fs: 读取 {:?} 失败: {e}", path)))?,
-                Content::None if n.entry.kind == EntryKind::Symlink => {
-                    n.entry.symlink_target.clone().unwrap_or_default().into_bytes()
-                }
+                Content::None if n.entry.kind == EntryKind::Symlink => n
+                    .entry
+                    .symlink_target
+                    .clone()
+                    .unwrap_or_default()
+                    .into_bytes(),
                 Content::None => Vec::new(),
             };
             let name = p.rsplit('/').next().unwrap_or(p).to_string();
@@ -452,7 +455,8 @@ impl Plan {
                 });
                 let double_pos = extra_nodes.len() - 1;
                 list[idx].i_nids[4] = double_nid;
-                'double: while consumed < nblocks && extra_nodes[double_pos].values.len() < NODE_ADDRS
+                'double: while consumed < nblocks
+                    && extra_nodes[double_pos].values.len() < NODE_ADDRS
                 {
                     let ind_nid = next_nid;
                     next_nid += 1;
@@ -514,14 +518,22 @@ impl Plan {
         for (idx, p) in list.iter_mut().enumerate() {
             if p.kind == EntryKind::Dir {
                 p.data_blks[0] = next_data;
-                data_summaries.push(DataSummary { blk: next_data, nid: p.nid, ofs: 0 });
+                data_summaries.push(DataSummary {
+                    blk: next_data,
+                    nid: p.nid,
+                    ofs: 0,
+                });
                 next_data += 1;
                 continue;
             }
             for i in 0..p.data_blks.len() {
                 p.data_blks[i] = next_data;
                 if i < INODE_ADDRS {
-                    data_summaries.push(DataSummary { blk: next_data, nid: p.nid, ofs: i as u16 });
+                    data_summaries.push(DataSummary {
+                        blk: next_data,
+                        nid: p.nid,
+                        ofs: i as u16,
+                    });
                 }
                 next_data += 1;
             }
@@ -536,7 +548,11 @@ impl Plan {
             for (ofs, value) in e.values.iter_mut().enumerate() {
                 let blk = list[owner].data_blks[*value as usize];
                 *value = blk;
-                data_summaries.push(DataSummary { blk, nid: e.nid, ofs: ofs as u16 });
+                data_summaries.push(DataSummary {
+                    blk,
+                    nid: e.nid,
+                    ofs: ofs as u16,
+                });
             }
         }
 
@@ -671,8 +687,15 @@ impl Plan {
         let mut node_sum = vec![0u8; BLOCK_SIZE];
         let cur_node_first = self.main_blkaddr + node_curseg * BLOCKS_PER_SEG;
         for i in 0..self.node_count() {
-            if self.node_blk(i) >= cur_node_first && self.node_blk(i) < cur_node_first + BLOCKS_PER_SEG {
-                set_summary(&mut node_sum, (self.node_blk(i) - cur_node_first) as usize, self.node_nid(i), 0);
+            if self.node_blk(i) >= cur_node_first
+                && self.node_blk(i) < cur_node_first + BLOCKS_PER_SEG
+            {
+                set_summary(
+                    &mut node_sum,
+                    (self.node_blk(i) - cur_node_first) as usize,
+                    self.node_nid(i),
+                    0,
+                );
             }
         }
         seal_summary(&mut node_sum, SUM_TYPE_NODE);
@@ -683,15 +706,28 @@ impl Plan {
             .iter()
             .filter(|s| s.blk >= cur_data_first && s.blk < cur_data_first + BLOCKS_PER_SEG)
         {
-            set_summary(&mut data_sum, (sum.blk - cur_data_first) as usize, sum.nid, sum.ofs);
+            set_summary(
+                &mut data_sum,
+                (sum.blk - cur_data_first) as usize,
+                sum.nid,
+                sum.ofs,
+            );
         }
         seal_summary(&mut data_sum, SUM_TYPE_DATA);
 
         for &cp in &[self.cp_blkaddr, self.cp_blkaddr + BLOCKS_PER_SEG] {
             let mut c = vec![0u8; BLOCK_SIZE];
             put_u64(&mut c, CP_VERSION, 1);
-            put_u64(&mut c, CP_USER_BLOCK_COUNT, self.seg_main as u64 * BLOCKS_PER_SEG as u64);
-            put_u64(&mut c, CP_VALID_BLOCK_COUNT, (self.node_used + self.data_used) as u64);
+            put_u64(
+                &mut c,
+                CP_USER_BLOCK_COUNT,
+                self.seg_main as u64 * BLOCKS_PER_SEG as u64,
+            );
+            put_u64(
+                &mut c,
+                CP_VALID_BLOCK_COUNT,
+                (self.node_used + self.data_used) as u64,
+            );
             put_u32(&mut c, CP_RSV_SEGMENT_COUNT, 0);
             put_u32(&mut c, CP_OVERPROV_SEGMENT_COUNT, 0);
             put_u32(&mut c, CP_FREE_SEGMENT_COUNT, 0);
@@ -755,7 +791,12 @@ impl Plan {
             let start = s * BLOCKS_PER_SEG;
             let end = (start + BLOCKS_PER_SEG).min(self.data_used);
             let bits: Vec<usize> = (start..end).map(|b| (b - start) as usize).collect();
-            set_sit(self.node_segments + s, (end - start) as u16, CURSEG_WARM_DATA, &bits);
+            set_sit(
+                self.node_segments + s,
+                (end - start) as u16,
+                CURSEG_WARM_DATA,
+                &bits,
+            );
         }
         for &blk in &[self.sit_blkaddr, self.sit_blkaddr + BLOCKS_PER_SEG] {
             w.write_at(blk as u64 * BLOCK_SIZE as u64, &sit)?;
@@ -803,9 +844,11 @@ impl Plan {
             let start = seg as usize * BLOCK_SIZE;
             let block = &mut ssa[start..start + BLOCK_SIZE];
             let seg_first_blk = self.data_blkaddr + d * BLOCKS_PER_SEG;
-            for sum in self.data_summaries.iter().filter(|s| {
-                s.blk >= seg_first_blk && s.blk < seg_first_blk + BLOCKS_PER_SEG
-            }) {
+            for sum in self
+                .data_summaries
+                .iter()
+                .filter(|s| s.blk >= seg_first_blk && s.blk < seg_first_blk + BLOCKS_PER_SEG)
+            {
                 set_summary(block, (sum.blk - seg_first_blk) as usize, sum.nid, sum.ofs);
             }
             seal_summary(block, SUM_TYPE_DATA);
@@ -824,8 +867,16 @@ impl Plan {
             put_u64(&mut node, INODE_I_SIZE, p.size);
             // f2fs-tools 的 fsck 将 i_blocks 与 blk_cnt 直接比较（单位 4KiB block）：
             // blk_cnt = inode node block(1) + 数据块 + 该 inode 的间接 node block 数。
-            let extra = self.extra_nodes.iter().filter(|e| self.nodes[e.owner].nid == p.nid).count();
-            put_u64(&mut node, INODE_I_BLOCKS, (p.data_blks.len() + 1 + extra) as u64);
+            let extra = self
+                .extra_nodes
+                .iter()
+                .filter(|e| self.nodes[e.owner].nid == p.nid)
+                .count();
+            put_u64(
+                &mut node,
+                INODE_I_BLOCKS,
+                (p.data_blks.len() + 1 + extra) as u64,
+            );
             put_u32(&mut node, INODE_I_GENERATION, 1);
             put_u32(&mut node, INODE_I_PINO, p.parent_nid); // fsck 用 i_pino 校验父子关系
             node[INODE_I_DIR_LEVEL] = 0;
@@ -1043,11 +1094,15 @@ impl<'a> Sink<'a> {
         let zeros = [0u8; 4096];
         while gap > 0 {
             let n = gap.min(zeros.len() as u64) as usize;
-            self.out.write_all(&zeros[..n]).map_err(|e| Error::msg(format!("f2fs 补零失败: {e}")))?;
+            self.out
+                .write_all(&zeros[..n])
+                .map_err(|e| Error::msg(format!("f2fs 补零失败: {e}")))?;
             gap -= n as u64;
         }
         self.pos = off.max(self.pos);
-        self.out.write_all(data).map_err(|e| Error::msg(format!("f2fs 写失败: {e}")))?;
+        self.out
+            .write_all(data)
+            .map_err(|e| Error::msg(format!("f2fs 写失败: {e}")))?;
         self.pos += data.len() as u64;
         Ok(())
     }
@@ -1074,7 +1129,12 @@ mod tests {
         let mut mem = MemImage::new(&img);
         let mut r = F2fsReader::open(&mut mem).unwrap();
         let entries = r.walk().unwrap();
-        assert_eq!(entries.len(), 4, "条目: {:?}", entries.iter().map(|e| &e.path).collect::<Vec<_>>());
+        assert_eq!(
+            entries.len(),
+            4,
+            "条目: {:?}",
+            entries.iter().map(|e| &e.path).collect::<Vec<_>>()
+        );
         assert_eq!(r.read("system/build.prop").unwrap(), b"ro.build=1\n");
         assert_eq!(r.read("big").unwrap(), vec![0x7B; 5000]);
         let init = r.stat("init").unwrap();
@@ -1085,10 +1145,7 @@ mod tests {
     fn f2fs_writer_large_file_direct_node() {
         // 5MiB > 923 直接块(≈3.78MiB)，触发 direct node 映射。
         let big = vec![0x5Au8; 5 * 1024 * 1024 + 123];
-        let nodes = vec![
-            Node::dir("d"),
-            Node::file("d/big.bin", big.clone()),
-        ];
+        let nodes = vec![Node::dir("d"), Node::file("d/big.bin", big.clone())];
         let mut w = F2fsWriter::new();
         let img = w.build_vec(&nodes).unwrap();
         let plan = Plan::build(&nodes).unwrap();
@@ -1098,18 +1155,36 @@ mod tests {
         // 磁盘布局：i_nid[0] 指向 direct node；i_blocks 计入间接块；
         // NAT 主备均覆盖该 indirect nid（fsck unreachable 全 Ok 的关键）。
         let big_nid = plan.nodes.iter().find(|p| p.name == "big.bin").unwrap().nid;
-        let ino_blk = plan.nodes.iter().find(|p| p.nid == big_nid).unwrap().node_blk as usize * BLOCK_SIZE;
-        let nid0 = u32::from_le_bytes(img[ino_blk + INODE_I_NID..ino_blk + INODE_I_NID + 4].try_into().unwrap());
+        let ino_blk = plan
+            .nodes
+            .iter()
+            .find(|p| p.nid == big_nid)
+            .unwrap()
+            .node_blk as usize
+            * BLOCK_SIZE;
+        let nid0 = u32::from_le_bytes(
+            img[ino_blk + INODE_I_NID..ino_blk + INODE_I_NID + 4]
+                .try_into()
+                .unwrap(),
+        );
         assert_ne!(nid0, 0, "i_nid[0] 应指向 direct node");
         let ndata = (big.len().div_ceil(BLOCK_SIZE) + 1 + plan.extra_nodes.len()) as u64;
         assert_eq!(
-            u64::from_le_bytes(img[ino_blk + INODE_I_BLOCKS..ino_blk + INODE_I_BLOCKS + 8].try_into().unwrap()),
+            u64::from_le_bytes(
+                img[ino_blk + INODE_I_BLOCKS..ino_blk + INODE_I_BLOCKS + 8]
+                    .try_into()
+                    .unwrap()
+            ),
             ndata,
             "i_blocks 应计入间接 node"
         );
         let nat = &img[plan.nat_blkaddr as usize * BLOCK_SIZE..];
         assert_ne!(
-            u32::from_le_bytes(nat[nid0 as usize * 9 + 5..nid0 as usize * 9 + 9].try_into().unwrap()),
+            u32::from_le_bytes(
+                nat[nid0 as usize * 9 + 5..nid0 as usize * 9 + 9]
+                    .try_into()
+                    .unwrap()
+            ),
             0,
             "NAT 应覆盖 direct node"
         );
@@ -1127,7 +1202,9 @@ mod tests {
         let img = w.build_vec(&nodes).unwrap();
         let plan = Plan::build(&nodes).unwrap();
         assert!(
-            plan.extra_nodes.iter().any(|e| e.kind == ExtraNodeKind::Indirect),
+            plan.extra_nodes
+                .iter()
+                .any(|e| e.kind == ExtraNodeKind::Indirect),
             "应生成 indirect node"
         );
         let mut mem = MemImage::new(&img);

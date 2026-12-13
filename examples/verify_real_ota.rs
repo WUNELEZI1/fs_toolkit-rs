@@ -4,18 +4,24 @@ use fs_toolkit::crypto::rsa::{extract_spki_from_cert, parse_rsa_public_key_der};
 use std::io::Write;
 
 fn pem_to_der(pem: &str) -> Vec<u8> {
-    let b64: String = pem.lines()
-        .filter(|l| !l.starts_with("-----"))
-        .collect();
+    let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
     let mut out = Vec::new();
     // base64 手写解码（验证用，不引入依赖）
     let tbl = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut acc = 0u32; let mut bits = 0;
+    let mut acc = 0u32;
+    let mut bits = 0;
     for c in b64.bytes() {
-        if c == b'=' { break; }
+        if c == b'=' {
+            break;
+        }
         let v = tbl.iter().position(|&x| x == c).unwrap_or(0) as u32;
-        acc = (acc << 6) | v; bits += 6;
-        if bits >= 8 { bits -= 8; out.push((acc >> bits) as u8); acc &= (1<<bits)-1; }
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
     }
     out
 }
@@ -23,7 +29,9 @@ fn pem_to_der(pem: &str) -> Vec<u8> {
 fn main() -> Result<(), fs_toolkit::Error> {
     let args: Vec<String> = std::env::args().collect();
     let meta = std::fs::read_to_string(&args[1]).unwrap();
-    for line in meta.lines().take(6) { println!("META: {line}"); }
+    for line in meta.lines().take(6) {
+        println!("META: {line}");
+    }
     let pem = std::fs::read_to_string(&args[2]).unwrap();
     let der = pem_to_der(&pem);
     println!("cert DER size = {}", der.len());

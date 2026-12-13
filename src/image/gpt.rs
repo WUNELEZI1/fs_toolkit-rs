@@ -37,7 +37,9 @@ pub struct GptEntry {
 
 impl GptEntry {
     pub fn sectors(&self) -> u64 {
-        self.last_lba.saturating_sub(self.first_lba).saturating_add(1)
+        self.last_lba
+            .saturating_sub(self.first_lba)
+            .saturating_add(1)
     }
 
     pub fn bytes(&self) -> u64 {
@@ -70,7 +72,9 @@ fn detect_sector_size(data: &[u8]) -> Result<u64> {
             return Ok(ss);
         }
     }
-    Err(Error::msg("GPT header magic 不匹配（LBA1 非 512/4096 扇区）"))
+    Err(Error::msg(
+        "GPT header magic 不匹配（LBA1 非 512/4096 扇区）",
+    ))
 }
 
 /// 解析 GPT：从磁盘镜像字节中读取主 GPT（sector size 自动探测）。
@@ -92,7 +96,9 @@ pub fn parse(data: &[u8]) -> Result<GptTable> {
         return Err(Error::msg(format!("GPT entry size 太小: {entry_size}")));
     }
     let table_off = (table_lba * sector_size) as usize;
-    let table_bytes = num_entries.checked_mul(entry_size).ok_or_else(|| Error::msg("GPT 表大小溢出"))?;
+    let table_bytes = num_entries
+        .checked_mul(entry_size)
+        .ok_or_else(|| Error::msg("GPT 表大小溢出"))?;
     if table_off + table_bytes > data.len() {
         return Err(Error::msg("GPT 分区表越界"));
     }
@@ -144,7 +150,12 @@ pub fn parse(data: &[u8]) -> Result<GptTable> {
         });
     }
 
-    Ok(GptTable { sector_size, first_usable_lba: first_usable, last_usable_lba: last_usable, entries })
+    Ok(GptTable {
+        sector_size,
+        first_usable_lba: first_usable,
+        last_usable_lba: last_usable,
+        entries,
+    })
 }
 
 /// 常用 GUID：Linux 文件系统（Android 分区常用）。
@@ -182,7 +193,11 @@ pub fn build(entries: &[GptEntry], disk_sectors: u64, sector_size: u64) -> Resul
     img[0x1BE] = 0x00;
     img[0x1BE + 4] = 0xEE;
     put_u32(&mut img, 0x1BE + 8, 1);
-    put_u32(&mut img, 0x1BE + 12, (disk_sectors - 1).min(u32::MAX as u64) as u32);
+    put_u32(
+        &mut img,
+        0x1BE + 12,
+        (disk_sectors - 1).min(u32::MAX as u64) as u32,
+    );
     img[510] = 0x55;
     img[511] = 0xAA;
 
@@ -215,26 +230,27 @@ pub fn build(entries: &[GptEntry], disk_sectors: u64, sector_size: u64) -> Resul
     img.copy_within(table_off..table_off + table_bytes, backup_off);
 
     // header CRC：先填除 crc 字段外的所有字段，算好后回填。
-    let fill_header = |buf: &mut [u8], is_backup: bool, self_lba: u64, alt_lba: u64, part_lba: u64| {
-        buf[0..8].copy_from_slice(GPT_MAGIC);
-        put_u32(buf, 8, 0x0001_0000); // revision 1.0
-        put_u32(buf, 12, HEADER_SIZE);
-        put_u32(buf, 16, 0); // CRC placeholder
-        put_u32(buf, 20, 0);
-        put_u64(buf, 24, self_lba);
-        put_u64(buf, 32, alt_lba);
-        put_u64(buf, 40, first_usable);
-        put_u64(buf, 48, last_usable);
-        let mut guid = [0u8; 16];
-        guid[0] = if is_backup { 0x02 } else { 0x01 };
-        buf[56..72].copy_from_slice(&guid);
-        put_u64(buf, 72, part_lba);
-        put_u32(buf, 80, entry_count as u32);
-        put_u32(buf, 84, ENTRY_SIZE);
-        let mut crc = Crc32::new();
-        crc.feed(&buf[..HEADER_SIZE as usize]);
-        put_u32(buf, 16, crc.finalize());
-    };
+    let fill_header =
+        |buf: &mut [u8], is_backup: bool, self_lba: u64, alt_lba: u64, part_lba: u64| {
+            buf[0..8].copy_from_slice(GPT_MAGIC);
+            put_u32(buf, 8, 0x0001_0000); // revision 1.0
+            put_u32(buf, 12, HEADER_SIZE);
+            put_u32(buf, 16, 0); // CRC placeholder
+            put_u32(buf, 20, 0);
+            put_u64(buf, 24, self_lba);
+            put_u64(buf, 32, alt_lba);
+            put_u64(buf, 40, first_usable);
+            put_u64(buf, 48, last_usable);
+            let mut guid = [0u8; 16];
+            guid[0] = if is_backup { 0x02 } else { 0x01 };
+            buf[56..72].copy_from_slice(&guid);
+            put_u64(buf, 72, part_lba);
+            put_u32(buf, 80, entry_count as u32);
+            put_u32(buf, 84, ENTRY_SIZE);
+            let mut crc = Crc32::new();
+            crc.feed(&buf[..HEADER_SIZE as usize]);
+            put_u32(buf, 16, crc.finalize());
+        };
 
     // 分区表 CRC 写入 header。
     let mut crc = Crc32::new();
@@ -281,7 +297,10 @@ mod tests {
     fn gpt_build_parse_roundtrip() {
         let disk_sectors = 4096u64;
         let img = build(
-            &[sample_entry("system_a", 100, 1000), sample_entry("vendor_a", 1001, 2000)],
+            &[
+                sample_entry("system_a", 100, 1000),
+                sample_entry("vendor_a", 1001, 2000),
+            ],
             disk_sectors,
             SECTOR_SIZE,
         )

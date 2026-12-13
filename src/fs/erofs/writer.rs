@@ -151,9 +151,12 @@ impl Plan {
                 Content::Inline(v) => v.clone(),
                 Content::HostFile(path) => std::fs::read(path)
                     .map_err(|e| Error::msg(format!("erofs: 读取 {:?} 失败: {e}", path)))?,
-                Content::None if n.entry.kind == EntryKind::Symlink => {
-                    n.entry.symlink_target.clone().unwrap_or_default().into_bytes()
-                }
+                Content::None if n.entry.kind == EntryKind::Symlink => n
+                    .entry
+                    .symlink_target
+                    .clone()
+                    .unwrap_or_default()
+                    .into_bytes(),
                 Content::None => Vec::new(),
             };
             let name = p.rsplit('/').next().unwrap_or(p).to_string();
@@ -278,7 +281,7 @@ impl Plan {
         {
             let mut ph = vec![0u8; 32];
             ph[4..6].copy_from_slice(&0x81A4u16.to_le_bytes()); // S_IFREG|0644（无 dirent 指向，不触发 file_type 检查）
-            ph[6..8].copy_from_slice(&1u16.to_le_bytes());      // nlink=1
+            ph[6..8].copy_from_slice(&1u16.to_le_bytes()); // nlink=1
             w.write_at(nid_offset(0), &ph)?;
         }
         for p in &self.nodes {
@@ -469,10 +472,7 @@ mod tests {
     fn erofs_writer_roundtrip() {
         let nodes = vec![
             Node::dir("system"),
-            Node::file(
-                "system/build.prop",
-                b"ro.build.id=TEST\n".to_vec(),
-            ),
+            Node::file("system/build.prop", b"ro.build.id=TEST\n".to_vec()),
             Node::symlink("init", "/system/bin/init"),
             Node::file("big", vec![0x5A; 9000]),
         ];
@@ -484,7 +484,12 @@ mod tests {
         let mut r = ErofsReader::open(&mut mem).unwrap();
         let entries = r.walk().unwrap();
         // 根下 3 项 + system 下 1 项 = 4
-        assert_eq!(entries.len(), 4, "条目: {:?}", entries.iter().map(|e| &e.path).collect::<Vec<_>>());
+        assert_eq!(
+            entries.len(),
+            4,
+            "条目: {:?}",
+            entries.iter().map(|e| &e.path).collect::<Vec<_>>()
+        );
         assert_eq!(r.read("system/build.prop").unwrap(), b"ro.build.id=TEST\n");
         assert_eq!(r.read("big").unwrap(), vec![0x5A; 9000]);
         let init = r.stat("init").unwrap();
@@ -494,7 +499,10 @@ mod tests {
     #[test]
     fn erofs_writer_xattr_roundtrip() {
         let mut f = Node::file("file", b"data".to_vec());
-        f.entry.xattrs.insert("security.selinux".into(), b"u:object_r:system_file:s0\0".to_vec());
+        f.entry.xattrs.insert(
+            "security.selinux".into(),
+            b"u:object_r:system_file:s0\0".to_vec(),
+        );
         let mut w = ErofsWriter::new();
         let img = w.build_vec(&[f]).unwrap();
         let mut mem = MemImage::new(&img);
@@ -506,14 +514,13 @@ mod tests {
     #[test]
     fn erofs_writer_on_disk_spec() {
         // 字节级校验：确认关键 on-disk 字段符合 Linux erofs_fs.h 规范。
-        let nodes = vec![
-            Node::dir("d"),
-            {
-                let mut f = Node::file("d/f", b"x".to_vec());
-                f.entry.xattrs.insert("security.selinux".into(), b"ctx\0".to_vec());
-                f
-            },
-        ];
+        let nodes = vec![Node::dir("d"), {
+            let mut f = Node::file("d/f", b"x".to_vec());
+            f.entry
+                .xattrs
+                .insert("security.selinux".into(), b"ctx\0".to_vec());
+            f
+        }];
         let mut w = ErofsWriter::new();
         let img = w.build_vec(&nodes).unwrap();
         // superblock: magic / feature_compat(SB_CHKSUM) / root_nid 非零 / 独立重算 CRC32C

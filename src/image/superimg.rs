@@ -3,15 +3,15 @@
 //! super.img 布局：
 //! - LBA 0x8（偏移 0x1000）：geometry（含 geometry magic + 逻辑块大小）
 //! - 偏移 0x3000：header（"0PLA"），含分区表 / 扩展区表的 TableDescriptor
-//! - 分区表项：name[36] + attributes + first_extent_index + num_extents
+//! - 分区表项：`name[36]` + attributes + first_extent_index + num_extents
 //! - 扩展区表项：num_sectors + target_type + target_data(=sector offset) + target_source
 //!
 //! 支持两种 geometry magic（AOSP 标准 `gDla` 与部分 MTK 设备的变体），
 //! 与 mtkclient-rs fs_shell 的 LpTranslator 行为一致。
 
+use super::sha256;
 use crate::error::{Error, Result};
 use crate::io::RandomRead;
-use super::sha256;
 
 pub const LP_GEOMETRY_MAGIC: u32 = 0x674C_4164; // "dLAg" LE = "gDla"
 pub const LP_GEOMETRY_MAGIC_ALT: u32 = 0x616C_4467;
@@ -56,7 +56,13 @@ pub struct LpTranslator {
 impl LpTranslator {
     /// 独立分区的恒等映射（逻辑=物理）。
     pub fn identity(size: u64) -> Self {
-        Self { extents: vec![LpExtent { phys_offset: 0, size }], total_size: size }
+        Self {
+            extents: vec![LpExtent {
+                phys_offset: 0,
+                size,
+            }],
+            total_size: size,
+        }
     }
 
     /// 单个逻辑偏移 → super 物理偏移（不跨 extent，用于小块元数据读）。
@@ -100,7 +106,9 @@ impl LpTranslator {
 }
 
 /// 解析 super 的 LP metadata。返回 (分区列表, 全部 extent, 每个分区的 LpTranslator)。
-pub fn parse<R: RandomRead + ?Sized>(io: &mut R) -> Result<(Vec<LpPartition>, Vec<LpExtent>, Vec<LpTranslator>)> {
+pub fn parse<R: RandomRead + ?Sized>(
+    io: &mut R,
+) -> Result<(Vec<LpPartition>, Vec<LpExtent>, Vec<LpTranslator>)> {
     // 1) geometry @ 0x1000
     let geo = io.read_at(0x1000, 4096)?;
     if geo.len() < 52 {
@@ -165,7 +173,12 @@ pub fn parse<R: RandomRead + ?Sized>(io: &mut R) -> Result<(Vec<LpPartition>, Ve
         let first = u32::from_le_bytes(part_data[o + 40..o + 44].try_into().expect("len>=4"));
         let count = u32::from_le_bytes(part_data[o + 44..o + 48].try_into().expect("len>=4"));
         if !name.is_empty() {
-            partitions.push(LpPartition { name, attributes, first_extent_index: first, num_extents: count });
+            partitions.push(LpPartition {
+                name,
+                attributes,
+                first_extent_index: first,
+                num_extents: count,
+            });
         }
     }
 
@@ -196,7 +209,10 @@ pub fn parse<R: RandomRead + ?Sized>(io: &mut R) -> Result<(Vec<LpPartition>, Ve
         }
         let pext = extents[start..end].to_vec();
         let total = pext.iter().map(|e| e.size).sum();
-        translators.push(LpTranslator { extents: pext, total_size: total });
+        translators.push(LpTranslator {
+            extents: pext,
+            total_size: total,
+        });
     }
 
     Ok((partitions, extents, translators))
@@ -333,7 +349,10 @@ fn build_metadata_copy(spec: &LpMetadataSpec) -> Result<Vec<u8>> {
         put_u64(&mut out, o + 16, bd.size);
         let name = bd.partition_name.as_bytes();
         if name.len() > 36 {
-            return Err(Error::msg(format!("LP blockdev 名过长: {}", bd.partition_name)));
+            return Err(Error::msg(format!(
+                "LP blockdev 名过长: {}",
+                bd.partition_name
+            )));
         }
         out[o + 24..o + 24 + name.len()].copy_from_slice(name);
     }
@@ -384,7 +403,8 @@ pub fn build_super(spec: &LpMetadataSpec, total_size: u64) -> Result<(Vec<u8>, V
     if meta.len() > spec.metadata_max_size as usize {
         return Err(Error::msg(format!(
             "LP metadata {} 字节超过上限 {}",
-            meta.len(), spec.metadata_max_size
+            meta.len(),
+            spec.metadata_max_size
         )));
     }
     let mut img = vec![0u8; total_size as usize];
@@ -537,18 +557,30 @@ mod tests {
                     attributes: 0,
                     group_index: 0,
                     extents: vec![
-                        LpExtent { phys_offset: 2 * 1024 * 1024, size: 4096 },
-                        LpExtent { phys_offset: 4 * 1024 * 1024, size: 4096 },
+                        LpExtent {
+                            phys_offset: 2 * 1024 * 1024,
+                            size: 4096,
+                        },
+                        LpExtent {
+                            phys_offset: 4 * 1024 * 1024,
+                            size: 4096,
+                        },
                     ],
                 },
                 LpPartitionSpec {
                     name: "vendor".into(),
                     attributes: LP_ATTR_READONLY,
                     group_index: 0,
-                    extents: vec![LpExtent { phys_offset: 6 * 1024 * 1024, size: 8192 }],
+                    extents: vec![LpExtent {
+                        phys_offset: 6 * 1024 * 1024,
+                        size: 8192,
+                    }],
                 },
             ],
-            groups: vec![LpGroupSpec { name: "qti_dynamic_partitions".into(), maximum_size: 0 }],
+            groups: vec![LpGroupSpec {
+                name: "qti_dynamic_partitions".into(),
+                maximum_size: 0,
+            }],
             block_devices: vec![LpBlockDeviceSpec {
                 first_logical_sector: 12288,
                 alignment: 1 << 20,
@@ -575,7 +607,10 @@ mod tests {
         .unwrap();
         assert_eq!(placed.len(), 2);
         // 官方 geometry magic 与 SHA256 校验
-        assert_eq!(u32::from_le_bytes(img[0x1000..0x1004].try_into().unwrap()), LP_METADATA_GEOMETRY_MAGIC);
+        assert_eq!(
+            u32::from_le_bytes(img[0x1000..0x1004].try_into().unwrap()),
+            LP_METADATA_GEOMETRY_MAGIC
+        );
         let mut g = img[0x1000..0x1000 + 52].to_vec();
         g[8..40].fill(0);
         let expect_sum = sha256::digest(&g);
@@ -592,7 +627,10 @@ mod tests {
         assert_eq!(translators[0].total_size, 8192); // system 两段各 4096
         assert_eq!(translators[1].total_size, 8192);
         // 数据落到正确物理位置
-        assert_eq!(&img[2 * 1024 * 1024..2 * 1024 * 1024 + 4096], &sys_data[..4096]);
+        assert_eq!(
+            &img[2 * 1024 * 1024..2 * 1024 * 1024 + 4096],
+            &sys_data[..4096]
+        );
         assert_eq!(&img[6 * 1024 * 1024..6 * 1024 * 1024 + 8192], &ven_data);
     }
 

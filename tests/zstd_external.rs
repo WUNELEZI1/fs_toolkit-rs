@@ -1,11 +1,13 @@
 //! ZSTD 解码验证：真实 zstd 向量（Python zstandard 生成）的 RAW / COMPRESSED block 路径。
 //! COMPRESSED block 走完整零依赖 FSE + Huffman + 序列解码。
 
+use fs_toolkit::compress::zstd::{ZstdFrame, decompress};
 use std::path::PathBuf;
-use fs_toolkit::compress::zstd::{decompress, ZstdFrame};
 
 fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/zstd").join(name)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/zstd")
+        .join(name)
 }
 
 #[test]
@@ -48,5 +50,9 @@ fn content_checksum_verified() {
 
     let bad = std::fs::read(fixture("comp_checksum_bad.zst")).unwrap();
     let err = decompress(&bad).unwrap_err();
-    assert!(err.message().contains("Checksum"), "篡改 checksum 必须被拒: {}", err.message());
+    assert!(
+        err.message().contains("Checksum"),
+        "篡改 checksum 必须被拒: {}",
+        err.message()
+    );
 }

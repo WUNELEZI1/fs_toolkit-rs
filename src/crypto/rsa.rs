@@ -4,7 +4,7 @@
 //! RSA-2048/4096 + PKCS#1 v1.5 + SHA-256 对 header+manifest 签名）。
 //!
 //! 全部自研：
-//! - 多精度无符号整数（Vec<u32> little-endian limbs）：比较/减/左移/乘/模约减/模幂。
+//! - 多精度无符号整数（`Vec<u32>` little-endian limbs）：比较/减/左移/乘/模约减/模幂。
 //! - X.509 SubjectPublicKeyInfo DER 解析（rsaEncryption → n, e）。
 //! - PKCS#1 v1.5 编码校验：EM = 00 01 FF..FF 00 || DigestInfo(SHA-256)。
 //!
@@ -197,7 +197,7 @@ fn strip_zero(mut b: &[u8]) -> &[u8] {
 ///
 /// 真机 OTA 的 `otacert` 是完整证书，而 [`parse_rsa_public_key_der`] 只接受 SPKI；
 /// 本函数桥接两者：解析 Certificate → tbsCertificate，顺序跳过
-/// version[0](可选)/serial/signature/issuer/validity/subject 后，剩余第一个
+/// `version[0]`(可选)/serial/signature/issuer/validity/subject 后，剩余第一个
 /// SEQUENCE 即 subjectPublicKeyInfo，返回其完整 DER（含 tag+len+content）。
 pub fn extract_spki_from_cert(cert: &[u8]) -> Result<Vec<u8>> {
     let mut p = 0;
@@ -282,8 +282,8 @@ pub fn parse_rsa_public_key_der(der: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
 
 /// SHA-256 的 PKCS#1 v1.5 DigestInfo DER 前缀（19 字节）。
 const SHA256_DIGEST_INFO_PREFIX: &[u8; 19] = &[
-    0x30, 0x31, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
-    0x05, 0x00, 0x04, 0x20,
+    0x30, 0x31, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
+    0x00, 0x04, 0x20,
 ];
 
 /// 验证 RSASSA-PKCS1-v1_5 SHA-256 签名。
@@ -348,12 +348,13 @@ mod tests {
     #[test]
     fn bigint_ops() {
         // 0x123456789ABCDEF0 * 0x2 = 0x2468ACF13579BDE0
-        let a = from_be(&[
-            0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0,
-        ]);
+        let a = from_be(&[0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0]);
         let b = from_be(&[0x02]);
         let p = mul_big(&a, &b);
-        assert_eq!(to_be(&p, 9), vec![0x00, 0x24, 0x68, 0xAC, 0xF1, 0x35, 0x79, 0xBD, 0xE0]);
+        assert_eq!(
+            to_be(&p, 9),
+            vec![0x00, 0x24, 0x68, 0xAC, 0xF1, 0x35, 0x79, 0xBD, 0xE0]
+        );
     }
 
     #[test]

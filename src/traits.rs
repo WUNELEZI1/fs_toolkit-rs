@@ -190,7 +190,10 @@ impl Node {
         let mut e = Entry::new(name, path, EntryKind::File);
         e.size = content.len() as u64;
         e.mode = 0o100644;
-        Self { entry: e, content: Content::Inline(content) }
+        Self {
+            entry: e,
+            content: Content::Inline(content),
+        }
     }
 
     pub fn dir(path: impl Into<String>) -> Self {
@@ -198,7 +201,10 @@ impl Node {
         let name = path.rsplit('/').next().unwrap_or(&path).to_string();
         let mut e = Entry::new(name, path, EntryKind::Dir);
         e.mode = 0o040755;
-        Self { entry: e, content: Content::None }
+        Self {
+            entry: e,
+            content: Content::None,
+        }
     }
 
     pub fn symlink(path: impl Into<String>, target: impl Into<String>) -> Self {
@@ -207,14 +213,22 @@ impl Node {
         let mut e = Entry::new(name, path, EntryKind::Symlink);
         e.mode = 0o120777;
         e.symlink_target = Some(target.into());
-        Self { entry: e, content: Content::None }
+        Self {
+            entry: e,
+            content: Content::None,
+        }
     }
 }
 
 /// 只写文件系统接口（从节点树构建镜像）。
 pub trait FsWriter {
     /// 把节点树写入 `out`，目标分区总大小 `total_size`。
-    fn build(&mut self, nodes: &[Node], total_size: u64, out: &mut dyn std::io::Write) -> Result<()>;
+    fn build(
+        &mut self,
+        nodes: &[Node],
+        total_size: u64,
+        out: &mut dyn std::io::Write,
+    ) -> Result<()>;
     /// 文件系统类型名。
     fn kind(&self) -> &'static str;
 

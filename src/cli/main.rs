@@ -1,6 +1,7 @@
 //! fstool — FsToolkit-rs 统一 CLI。零依赖，纯 std 参数解析。
 //!
 //! 命令：
+//! ```text
 //!   fstool detect <image>                    自动探测镜像类型
 //!   fstool <ext4|f2fs|erofs> info <image>    FS 信息
 //!   fstool <ext4|f2fs|erofs> list <image> [path]
@@ -12,6 +13,7 @@
 //!   fstool gpt dump <image>
 //!   fstool super info <super.img>
 //!   fstool payload info|list|extract <payload.bin> [-p <part>] [-o <file>]
+//! ```
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -98,7 +100,10 @@ fn detect_kind(path: &Path) -> Result<&'static str> {
     if head.len() >= 4 && &head[0..4] == b"CrAU" {
         return Ok("payload");
     }
-    if head.len() >= 4 && u32::from_le_bytes(head[0..4].try_into().unwrap()) == fs_toolkit::image::sparse::SPARSE_MAGIC {
+    if head.len() >= 4
+        && u32::from_le_bytes(head[0..4].try_into().unwrap())
+            == fs_toolkit::image::sparse::SPARSE_MAGIC
+    {
         return Ok("sparse");
     }
     // 小于 superblock 起始偏移 + 最小头部的文件不可能是 ext4/f2fs/erofs：
@@ -112,24 +117,32 @@ fn detect_kind(path: &Path) -> Result<&'static str> {
     }
     if sb.len() >= 4 {
         let m = u32::from_le_bytes(sb[0..4].try_into().unwrap());
-        if m == 0xF2F5_2010 { return Ok("f2fs"); }
-        if m == 0xE0F5_E1E2 { return Ok("erofs"); }
+        if m == 0xF2F5_2010 {
+            return Ok("f2fs");
+        }
+        if m == 0xE0F5_E1E2 {
+            return Ok("erofs");
+        }
     }
     Err(Error::msg("无法识别镜像类型（非 ext4/f2fs/erofs/sparse）"))
 }
 
 fn cmd_detect(a: &[String]) -> Result<()> {
-    let path = a.first().ok_or_else(|| Error::msg("用法: fstool detect <image>"))?;
+    let path = a
+        .first()
+        .ok_or_else(|| Error::msg("用法: fstool detect <image>"))?;
     println!("{}", detect_kind(Path::new(path))?);
     Ok(())
 }
 
 fn cmd_fs(kind: &str, a: &[String]) -> Result<()> {
-    use fs_toolkit::traits::EntryKind;
     use fs_toolkit::io::RandomRead;
+    use fs_toolkit::traits::EntryKind;
     let sub = a.first().ok_or_else(|| Error::msg("缺少子命令"))?;
     if sub == "format" {
-        let out = a.get(1).ok_or_else(|| Error::msg("用法: fstool <fs> format <out.img> <size>"))?;
+        let out = a
+            .get(1)
+            .ok_or_else(|| Error::msg("用法: fstool <fs> format <out.img> <size>"))?;
         let size = parse_size(a.get(2).ok_or_else(|| Error::msg("缺少 size"))?)?;
         let mut f = File::create(out)?;
         match kind {
@@ -162,19 +175,39 @@ fn cmd_fs(kind: &str, a: &[String]) -> Result<()> {
             let path = a.get(2).map(|s| s.as_str()).unwrap_or("");
             with_reader(kind, &mut io, |r| {
                 for e in r.list(path)? {
-                    let sel = e.selinux().map(|s| String::from_utf8_lossy(s).into_owned()).unwrap_or_default();
-                    let suffix = if sel.is_empty() { String::new() } else { format!("  [{sel}]") };
-                    println!("{:<8} {:>10}  {}{}", format!("{:?}", e.kind), e.size, e.path, suffix);
+                    let sel = e
+                        .selinux()
+                        .map(|s| String::from_utf8_lossy(s).into_owned())
+                        .unwrap_or_default();
+                    let suffix = if sel.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  [{sel}]")
+                    };
+                    println!(
+                        "{:<8} {:>10}  {}{}",
+                        format!("{:?}", e.kind),
+                        e.size,
+                        e.path,
+                        suffix
+                    );
                 }
                 Ok(())
             })?;
         }
         "read" => {
-            let path = a.get(2).ok_or_else(|| Error::msg("用法: ... read <image> <path> [-o file]"))?;
+            let path = a
+                .get(2)
+                .ok_or_else(|| Error::msg("用法: ... read <image> <path> [-o file]"))?;
             let data = with_reader(kind, &mut io, |r| r.read(path))?;
             match parse_opt(a, "-o") {
-                Some(p) => { fs::write(&p, &data)?; println!("OK: wrote {} bytes to {p}", data.len()); }
-                None => { std::io::stdout().write_all(&data)?; }
+                Some(p) => {
+                    fs::write(&p, &data)?;
+                    println!("OK: wrote {} bytes to {p}", data.len());
+                }
+                None => {
+                    std::io::stdout().write_all(&data)?;
+                }
             }
         }
         "nid" => {
@@ -182,7 +215,9 @@ fn cmd_fs(kind: &str, a: &[String]) -> Result<()> {
             if kind != "erofs" {
                 return Err(Error::msg("nid 仅支持 erofs"));
             }
-            let nid_s = a.get(2).ok_or_else(|| Error::msg("用法: ... nid <image> <nid> [-o file]"))?;
+            let nid_s = a
+                .get(2)
+                .ok_or_else(|| Error::msg("用法: ... nid <image> <nid> [-o file]"))?;
             let nid: u64 = nid_s
                 .parse()
                 .map_err(|_| Error::msg(format!("非法 nid: {nid_s}")))?;
@@ -203,11 +238,18 @@ fn cmd_fs(kind: &str, a: &[String]) -> Result<()> {
             let entries = with_reader(kind, &mut io, |r| r.walk())?;
             let (mut files, mut bytes) = (0usize, 0u64);
             for e in entries {
-                if e.kind == EntryKind::Dir { fs::create_dir_all(Path::new(&dir).join(&e.path))?; continue; }
-                if e.kind == EntryKind::Symlink { continue; }
+                if e.kind == EntryKind::Dir {
+                    fs::create_dir_all(Path::new(&dir).join(&e.path))?;
+                    continue;
+                }
+                if e.kind == EntryKind::Symlink {
+                    continue;
+                }
                 let data = with_reader(kind, &mut io, |r| r.read(&e.path))?;
                 let out = Path::new(&dir).join(&e.path);
-                if let Some(parent) = out.parent() { fs::create_dir_all(parent)?; }
+                if let Some(parent) = out.parent() {
+                    fs::create_dir_all(parent)?;
+                }
                 fs::write(&out, &data)?;
                 files += 1;
                 bytes += data.len() as u64;
@@ -219,7 +261,11 @@ fn cmd_fs(kind: &str, a: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn with_reader<R>(kind: &str, io: &mut FileImage, f: impl FnOnce(&mut dyn FsReader) -> Result<R>) -> Result<R> {
+fn with_reader<R>(
+    kind: &str,
+    io: &mut FileImage,
+    f: impl FnOnce(&mut dyn FsReader) -> Result<R>,
+) -> Result<R> {
     match kind {
         "ext4" => f(&mut fs_toolkit::fs::ext4::Ext4Reader::open(io)?),
         "erofs" => f(&mut fs_toolkit::fs::erofs::ErofsReader::open(io)?),
@@ -229,7 +275,9 @@ fn with_reader<R>(kind: &str, io: &mut FileImage, f: impl FnOnce(&mut dyn FsRead
 }
 
 fn cmd_ext4_build(a: &[String]) -> Result<()> {
-    let src = a.first().ok_or_else(|| Error::msg("用法: fstool ext4 build <src-dir> <manifest> <out.img> <size>"))?;
+    let src = a.first().ok_or_else(|| {
+        Error::msg("用法: fstool ext4 build <src-dir> <manifest> <out.img> <size>")
+    })?;
     let manifest = a.get(1).ok_or_else(|| Error::msg("缺少 manifest"))?;
     let out = a.get(2).ok_or_else(|| Error::msg("缺少 out.img"))?;
     let size = parse_size(a.get(3).ok_or_else(|| Error::msg("缺少 size"))?)?;
@@ -238,8 +286,17 @@ fn cmd_ext4_build(a: &[String]) -> Result<()> {
     let mut nodes: Vec<Node> = Vec::new();
     for line in mtext.lines().filter(|l| !l.is_empty()) {
         let p: Vec<&str> = line.split('\t').collect();
-        if p.len() < 8 { return Err(Error::msg(format!("清单行字段不足: {line}"))); }
-        let (rel, ty, uid, gid, mode, target) = (p[0], p[1], p[2].parse::<u32>()?, p[3].parse::<u32>()?, p[4].parse::<u16>()?, p[6]);
+        if p.len() < 8 {
+            return Err(Error::msg(format!("清单行字段不足: {line}")));
+        }
+        let (rel, ty, uid, gid, mode, target) = (
+            p[0],
+            p[1],
+            p[2].parse::<u32>()?,
+            p[3].parse::<u32>()?,
+            p[4].parse::<u16>()?,
+            p[6],
+        );
         let mut n = match ty {
             "d" => Node::dir(rel),
             "l" => Node::symlink(rel, target),
@@ -252,12 +309,17 @@ fn cmd_ext4_build(a: &[String]) -> Result<()> {
     }
     let mut f = File::create(out)?;
     Ext4Writer.build(&nodes, size, &mut f)?;
-    println!("OK: built ext4 image {out} ({} nodes, {size} bytes)", nodes.len());
+    println!(
+        "OK: built ext4 image {out} ({} nodes, {size} bytes)",
+        nodes.len()
+    );
     Ok(())
 }
 
 fn cmd_sparse(a: &[String]) -> Result<()> {
-    let sub = a.first().ok_or_else(|| Error::msg("用法: fstool sparse info|unpack <file>"))?;
+    let sub = a
+        .first()
+        .ok_or_else(|| Error::msg("用法: fstool sparse info|unpack <file>"))?;
     let path = a.get(1).ok_or_else(|| Error::msg("缺少文件路径"))?;
     let data = fs::read(path)?;
     let img = SparseImage::parse(&data).map_err(|e| Error::msg(e.to_string()))?;
@@ -273,8 +335,13 @@ fn cmd_sparse(a: &[String]) -> Result<()> {
             let out = parse_opt(a, "-o").unwrap_or_else(|| format!("{path}.raw"));
             let mut f = File::create(&out)?;
             let mut total = 0u64;
-            let chunks = img.resparse(8 * 1024 * 1024).map_err(|e| Error::msg(e.to_string()))?;
-            for part in chunks { f.write_all(&part)?; total += part.len() as u64; }
+            let chunks = img
+                .resparse(8 * 1024 * 1024)
+                .map_err(|e| Error::msg(e.to_string()))?;
+            for part in chunks {
+                f.write_all(&part)?;
+                total += part.len() as u64;
+            }
             println!("OK: unpacked {total} bytes to {out}");
         }
         other => return Err(Error::msg(format!("未知 sparse 子命令: {other}"))),
@@ -291,7 +358,13 @@ fn cmd_gpt(a: &[String]) -> Result<()> {
     println!("sector_size: {}", table.sector_size);
     println!("partitions:  {}", table.entries.len());
     for e in &table.entries {
-        println!("  {:<16} start={:<12} sectors={:<12} bytes={}", e.name, e.first_lba, e.sectors(), e.bytes());
+        println!(
+            "  {:<16} start={:<12} sectors={:<12} bytes={}",
+            e.name,
+            e.first_lba,
+            e.sectors(),
+            e.bytes()
+        );
     }
     Ok(())
 }
@@ -306,31 +379,51 @@ fn cmd_super(a: &[String]) -> Result<()> {
     println!("partitions: {}", parts.len());
     println!("extents:    {}", extents.len());
     for p in &parts {
-        let size: u64 = extents.iter().skip(p.first_extent_index as usize).take(p.num_extents as usize).map(|e| e.size).sum();
-        println!("  {:<20} size={size:>12} bytes  attrs={:#x}", p.name, p.attributes);
+        let size: u64 = extents
+            .iter()
+            .skip(p.first_extent_index as usize)
+            .take(p.num_extents as usize)
+            .map(|e| e.size)
+            .sum();
+        println!(
+            "  {:<20} size={size:>12} bytes  attrs={:#x}",
+            p.name, p.attributes
+        );
     }
     Ok(())
 }
 
 fn parse_size(s: &str) -> Result<u64> {
     let lower = s.to_ascii_lowercase();
-    let (num, mult) = if let Some(v) = lower.strip_suffix("mib") { (v, 1024 * 1024) }
-        else if let Some(v) = lower.strip_suffix("mb") { (v, 1000 * 1000) }
-        else if let Some(v) = lower.strip_suffix("gib") { (v, 1024 * 1024 * 1024) }
-        else if let Some(v) = lower.strip_suffix("gb") { (v, 1_000_000_000) }
-        else if let Some(v) = lower.strip_suffix("kib") { (v, 1024) }
-        else { (lower.as_str(), 1) };
+    let (num, mult) = if let Some(v) = lower.strip_suffix("mib") {
+        (v, 1024 * 1024)
+    } else if let Some(v) = lower.strip_suffix("mb") {
+        (v, 1000 * 1000)
+    } else if let Some(v) = lower.strip_suffix("gib") {
+        (v, 1024 * 1024 * 1024)
+    } else if let Some(v) = lower.strip_suffix("gb") {
+        (v, 1_000_000_000)
+    } else if let Some(v) = lower.strip_suffix("kib") {
+        (v, 1024)
+    } else {
+        (lower.as_str(), 1)
+    };
     Ok(num.trim().parse::<u64>()? * mult)
 }
 
 fn parse_opt(a: &[String], key: &str) -> Option<String> {
-    a.iter().position(|x| x == key).and_then(|i| a.get(i + 1)).cloned()
+    a.iter()
+        .position(|x| x == key)
+        .and_then(|i| a.get(i + 1))
+        .cloned()
 }
 
 fn cmd_boot(a: &[String]) -> Result<()> {
     let sub = a.first().map(|s| s.as_str()).unwrap_or("");
     if sub == "unpack" {
-        let path = a.get(1).ok_or_else(|| Error::msg("用法: fstool boot unpack <boot.img> [-d <dir>]"))?;
+        let path = a
+            .get(1)
+            .ok_or_else(|| Error::msg("用法: fstool boot unpack <boot.img> [-d <dir>]"))?;
         let dir = parse_opt(a, "-d").unwrap_or_else(|| format!("{path}.unpacked"));
         let mut io = FileImage::open(path)?;
         let h = fs_toolkit::image::bootimg::unpack(&mut io, Path::new(&dir))?;
@@ -338,7 +431,9 @@ fn cmd_boot(a: &[String]) -> Result<()> {
         return Ok(());
     }
     if sub == "repack" {
-        let dir = a.get(1).ok_or_else(|| Error::msg("用法: fstool boot repack <dir> -o <out.img>"))?;
+        let dir = a
+            .get(1)
+            .ok_or_else(|| Error::msg("用法: fstool boot repack <dir> -o <out.img>"))?;
         let out = parse_opt(a, "-o").ok_or_else(|| Error::msg("repack 需要 -o <out.img>"))?;
         fs_toolkit::image::bootimg::repack(Path::new(dir), Path::new(&out))?;
         println!("OK: repacked {dir} -> {out}");
@@ -360,18 +455,44 @@ fn cmd_boot(a: &[String]) -> Result<()> {
         println!("extra_cmdline: {}", h.extra_cmdline);
     }
     println!("os_version:   0x{:08X}", h.os_version);
-    println!("kernel:       off={:<12} size={} addr=0x{:X}", h.kernel.offset, h.kernel.size, h.kernel_addr);
-    println!("ramdisk:      off={:<12} size={} addr=0x{:X}", h.ramdisk.offset, h.ramdisk.size, h.ramdisk_addr);
-    if h.second.size > 0 { println!("second:       off={:<12} size={}", h.second.offset, h.second.size); }
-    if h.dtb.size > 0 { println!("dtb:          off={:<12} size={}", h.dtb.offset, h.dtb.size); }
-    if h.dtbo.size > 0 { println!("dtbo:         off={:<12} size={}", h.dtbo.offset, h.dtbo.size); }
-    if h.signature.size > 0 { println!("signature:    off={:<12} size={}", h.signature.offset, h.signature.size); }
+    println!(
+        "kernel:       off={:<12} size={} addr=0x{:X}",
+        h.kernel.offset, h.kernel.size, h.kernel_addr
+    );
+    println!(
+        "ramdisk:      off={:<12} size={} addr=0x{:X}",
+        h.ramdisk.offset, h.ramdisk.size, h.ramdisk_addr
+    );
+    if h.second.size > 0 {
+        println!(
+            "second:       off={:<12} size={}",
+            h.second.offset, h.second.size
+        );
+    }
+    if h.dtb.size > 0 {
+        println!("dtb:          off={:<12} size={}", h.dtb.offset, h.dtb.size);
+    }
+    if h.dtbo.size > 0 {
+        println!(
+            "dtbo:         off={:<12} size={}",
+            h.dtbo.offset, h.dtbo.size
+        );
+    }
+    if h.signature.size > 0 {
+        println!(
+            "signature:    off={:<12} size={}",
+            h.signature.offset, h.signature.size
+        );
+    }
     let fmt = fs_toolkit::image::bootimg::ramdisk_format(&mut io, &h)?;
     println!("ramdisk_fmt:  {fmt}");
     if h.ramdisk.size > 0 {
         let entries = fs_toolkit::image::bootimg::ramdisk_cpio(&mut io, &h)?;
-        println!("ramdisk:      {} cpio entries, kind={}", entries.len(),
-                 fs_toolkit::image::bootimg::classify(&entries));
+        println!(
+            "ramdisk:      {} cpio entries, kind={}",
+            entries.len(),
+            fs_toolkit::image::bootimg::classify(&entries)
+        );
     }
     Ok(())
 }
@@ -379,7 +500,9 @@ fn cmd_boot(a: &[String]) -> Result<()> {
 fn cmd_vboot(a: &[String]) -> Result<()> {
     let sub = a.first().map(|s| s.as_str()).unwrap_or("");
     if sub == "unpack" {
-        let path = a.get(1).ok_or_else(|| Error::msg("用法: fstool vboot unpack <vendor_boot.img> [-d <dir>]"))?;
+        let path = a
+            .get(1)
+            .ok_or_else(|| Error::msg("用法: fstool vboot unpack <vendor_boot.img> [-d <dir>]"))?;
         let dir = parse_opt(a, "-d").unwrap_or_else(|| format!("{path}.unpacked"));
         let mut io = FileImage::open(path)?;
         let h = fs_toolkit::image::vboot::unpack(&mut io, Path::new(&dir))?;
@@ -387,7 +510,9 @@ fn cmd_vboot(a: &[String]) -> Result<()> {
         return Ok(());
     }
     if sub == "repack" {
-        let dir = a.get(1).ok_or_else(|| Error::msg("用法: fstool vboot repack <dir> -o <out.img>"))?;
+        let dir = a
+            .get(1)
+            .ok_or_else(|| Error::msg("用法: fstool vboot repack <dir> -o <out.img>"))?;
         let out = parse_opt(a, "-o").ok_or_else(|| Error::msg("repack 需要 -o <out.img>"))?;
         fs_toolkit::image::vboot::repack(Path::new(dir), Path::new(&out))?;
         println!("OK: repacked {dir} -> {out}");
@@ -396,7 +521,9 @@ fn cmd_vboot(a: &[String]) -> Result<()> {
     if sub != "info" {
         return Err(Error::msg("用法: fstool vboot <info|unpack|repack> ..."));
     }
-    let path = a.get(1).ok_or_else(|| Error::msg("缺少 vendor_boot.img 路径"))?;
+    let path = a
+        .get(1)
+        .ok_or_else(|| Error::msg("缺少 vendor_boot.img 路径"))?;
     let mut io = FileImage::open(path)?;
     let h = fs_toolkit::image::vboot::open(&mut io)?;
     println!("image:         {path}");
@@ -407,13 +534,31 @@ fn cmd_vboot(a: &[String]) -> Result<()> {
     println!("cmdline:       {}", h.cmdline);
     println!("kernel_addr:   0x{:X}", h.kernel_addr);
     println!("ramdisk_addr:  0x{:X}", h.ramdisk_addr);
-    println!("vendor_ramdisk: off={:<10} size={}", h.vendor_ramdisk.offset, h.vendor_ramdisk.size);
-    println!("dtb:            off={:<10} size={} addr=0x{:X}", h.dtb.offset, h.dtb.size, h.dtb_addr);
+    println!(
+        "vendor_ramdisk: off={:<10} size={}",
+        h.vendor_ramdisk.offset, h.vendor_ramdisk.size
+    );
+    println!(
+        "dtb:            off={:<10} size={} addr=0x{:X}",
+        h.dtb.offset, h.dtb.size, h.dtb_addr
+    );
     if h.version == 4 {
-        println!("ramdisk_table:  off={:<10} size={} entries={}", h.table.offset, h.table.size, h.table_entry_num);
-        println!("bootconfig:     off={:<10} size={}", h.bootconfig.offset, h.bootconfig.size);
+        println!(
+            "ramdisk_table:  off={:<10} size={} entries={}",
+            h.table.offset, h.table.size, h.table_entry_num
+        );
+        println!(
+            "bootconfig:     off={:<10} size={}",
+            h.bootconfig.offset, h.bootconfig.size
+        );
         for e in fs_toolkit::image::vboot::ramdisk_table(&mut io, &h)? {
-            println!("  {:<24} type={:<10} off={:<10} size={}", e.name, e.ty.name(), e.offset, e.size);
+            println!(
+                "  {:<24} type={:<10} off={:<10} size={}",
+                e.name,
+                e.ty.name(),
+                e.offset,
+                e.size
+            );
         }
     }
     Ok(())
@@ -426,18 +571,28 @@ enum PayloadIo {
 }
 impl fs_toolkit::io::RandomRead for PayloadIo {
     fn read_at(&mut self, offset: u64, len: u64) -> Result<Vec<u8>> {
-        match self { Self::File(f) => f.read_at(offset, len), Self::Mem(m) => m.read_at(offset, len) }
+        match self {
+            Self::File(f) => f.read_at(offset, len),
+            Self::Mem(m) => m.read_at(offset, len),
+        }
     }
     fn size(&self) -> u64 {
-        match self { Self::File(f) => f.size(), Self::Mem(m) => m.size() }
+        match self {
+            Self::File(f) => f.size(),
+            Self::Mem(m) => m.size(),
+        }
     }
 }
 
 fn cmd_payload(a: &[String]) -> Result<()> {
-    use fs_toolkit::image::payload::{payload_from_zip, Payload};
+    use fs_toolkit::image::payload::{Payload, payload_from_zip};
     use fs_toolkit::io::RandomRead;
     let sub = a.first().map(|s| s.as_str()).unwrap_or("");
-    let path = a.get(1).ok_or_else(|| Error::msg("用法: fstool payload <info|list|extract> <payload.bin|ota.zip> [-p part] [-o file]"))?;
+    let path = a.get(1).ok_or_else(|| {
+        Error::msg(
+            "用法: fstool payload <info|list|extract> <payload.bin|ota.zip> [-p part] [-o file]",
+        )
+    })?;
     let mut f = FileImage::open(path)?;
     let head = f.read_at(0, 4)?;
     let is_zip = head.len() >= 2 && &head[0..2] == b"PK";
@@ -466,14 +621,23 @@ fn cmd_payload(a: &[String]) -> Result<()> {
         }
         "list" => {
             for pu in &p.manifest.partitions {
-                println!("{:<24} new_size={:<12} ops={}", pu.name, pu.new_size, pu.operations.len());
+                println!(
+                    "{:<24} new_size={:<12} ops={}",
+                    pu.name,
+                    pu.new_size,
+                    pu.operations.len()
+                );
             }
         }
         "extract" => {
-            let part = a.iter().position(|s| s == "-p")
+            let part = a
+                .iter()
+                .position(|s| s == "-p")
                 .and_then(|i| a.get(i + 1))
                 .ok_or_else(|| Error::msg("extract 需要 -p <分区名>"))?;
-            let out = a.iter().position(|s| s == "-o")
+            let out = a
+                .iter()
+                .position(|s| s == "-o")
                 .and_then(|i| a.get(i + 1))
                 .ok_or_else(|| Error::msg("extract 需要 -o <输出文件>"))?;
             let data = p.extract(&mut io, part)?;
@@ -481,10 +645,14 @@ fn cmd_payload(a: &[String]) -> Result<()> {
             println!("extracted {part} -> {out} ({} bytes)", data.len());
         }
         "apply" => {
-            let part = a.iter().position(|s| s == "-p")
+            let part = a
+                .iter()
+                .position(|s| s == "-p")
                 .and_then(|i| a.get(i + 1))
                 .ok_or_else(|| Error::msg("apply 需要 -p <分区名>"))?;
-            let out = a.iter().position(|s| s == "-o")
+            let out = a
+                .iter()
+                .position(|s| s == "-o")
                 .and_then(|i| a.get(i + 1))
                 .ok_or_else(|| Error::msg("apply 需要 -o <输出文件>"))?;
             let old = match parse_opt(a, "--old") {

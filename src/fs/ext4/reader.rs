@@ -49,7 +49,12 @@ impl<'a> Ext4Reader<'a> {
     /// 打开独立 ext4 分区（identity 映射）。
     pub fn open(io: &'a mut dyn RandomRead) -> Result<Self> {
         let sb = Self::read_superblock(io)?;
-        Ok(Self { io, sb, translator: None, name_cache: None })
+        Ok(Self {
+            io,
+            sb,
+            translator: None,
+            name_cache: None,
+        })
     }
 
     /// 打开 super 内的逻辑分区（经 LpTranslator 映射）。
@@ -58,7 +63,12 @@ impl<'a> Ext4Reader<'a> {
         tr: &'a crate::image::superimg::LpTranslator,
     ) -> Result<Self> {
         let sb = Self::read_superblock_with(io, Some(tr))?;
-        Ok(Self { io, sb, translator: Some(tr), name_cache: None })
+        Ok(Self {
+            io,
+            sb,
+            translator: Some(tr),
+            name_cache: None,
+        })
     }
 
     fn phys(&self, logical: u64) -> Result<u64> {
@@ -109,7 +119,8 @@ impl<'a> Ext4Reader<'a> {
         let bgd_size = if has_64bit { 64 } else { 32 };
         let mut fs_uuid = [0u8; 16];
         fs_uuid.copy_from_slice(&d[0x68..0x78]);
-        let group_count = (blocks_count - first_data_block as u64).div_ceil(blocks_per_group as u64);
+        let group_count =
+            (blocks_count - first_data_block as u64).div_ceil(blocks_per_group as u64);
         let _ = INCOMPAT_FILETYPE; // 已解析，供后续扩展
         Ok(Superblock {
             block_size,
@@ -266,7 +277,11 @@ impl<'a> Ext4Reader<'a> {
                 }
                 for (j, b) in read_indirect(self, b1)?.into_iter().enumerate() {
                     if b != 0 {
-                        out.push((12 + per_block as u32 + k as u32 * per_block as u32 + j as u32, b, 1));
+                        out.push((
+                            12 + per_block as u32 + k as u32 * per_block as u32 + j as u32,
+                            b,
+                            1,
+                        ));
                     }
                 }
             }
@@ -374,7 +389,8 @@ impl<'a> Ext4Reader<'a> {
                     "ext4 xattr 值位于外部 inode（e_value_inum={value_inum}），暂不支持"
                 )));
             }
-            let value_size = u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap()) as usize;
+            let value_size =
+                u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap()) as usize;
             // 全 0 表示结束
             if name_len == 0 && value_off == 0 && value_size == 0 {
                 break;
@@ -495,7 +511,9 @@ impl<'a> Ext4Reader<'a> {
         for s in segs {
             match s.as_str() {
                 "" | "." => {}
-                ".." => { out.pop(); }
+                ".." => {
+                    out.pop();
+                }
                 _ => out.push(s.clone()),
             }
         }
@@ -509,7 +527,9 @@ impl<'a> Ext4Reader<'a> {
             let inode = self.read_inode_raw(current)?;
             let data = self.read_inode_data(&inode)?;
             let entries = self.parse_dir_entries(&data)?;
-            let found = entries.iter().find(|(n, _, _)| n.as_slice() == seg.as_bytes())
+            let found = entries
+                .iter()
+                .find(|(n, _, _)| n.as_slice() == seg.as_bytes())
                 .ok_or_else(|| Error::msg(format!("路径未找到: {seg}")))?;
             current = found.1;
         }
@@ -519,7 +539,11 @@ impl<'a> Ext4Reader<'a> {
     /// 解析路径到 inode。follow_final=true 时跟随末段符号链接（read/list 用），
     /// false 时末段 symlink 返回其自身 inode（stat/lstat 用）。
     fn resolve_inode(&mut self, path: &str, follow_final: bool) -> Result<u32> {
-        let mut segs: Vec<String> = path.split('/').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
+        let mut segs: Vec<String> = path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
         let mut hops = 0usize;
         const MAX_HOPS: usize = 40;
         let mut resolved: Vec<String> = Vec::new();
@@ -530,14 +554,21 @@ impl<'a> Ext4Reader<'a> {
             }
             let is_last = segs.len() == 1;
             let seg = segs.remove(0);
-            if seg == ".." { resolved.pop(); continue; }
-            if seg == "." { continue; }
+            if seg == ".." {
+                resolved.pop();
+                continue;
+            }
+            if seg == "." {
+                continue;
+            }
 
             let dir_ino = self.resolve_from_root(&resolved)?;
             let dir_inode = self.read_inode_raw(dir_ino)?;
             let dir_data = self.read_inode_data(&dir_inode)?;
             let entries = self.parse_dir_entries(&dir_data)?;
-            let found = entries.iter().find(|(n, _, _)| n.as_slice() == seg.as_bytes())
+            let found = entries
+                .iter()
+                .find(|(n, _, _)| n.as_slice() == seg.as_bytes())
                 .ok_or_else(|| Error::msg(format!("路径未找到: {path} (段 {seg})")))?;
             let child_ino = found.1;
             let child_inode = self.read_inode_raw(child_ino)?;
@@ -546,7 +577,9 @@ impl<'a> Ext4Reader<'a> {
 
             if is_link && (!is_last || follow_final) {
                 hops += 1;
-                if hops > MAX_HOPS { return Err(Error::msg(format!("符号链接层级过深: {path}"))); }
+                if hops > MAX_HOPS {
+                    return Err(Error::msg(format!("符号链接层级过深: {path}")));
+                }
                 let target = self.read_inode_data(&child_inode)?;
                 let target = String::from_utf8_lossy(&target).into_owned();
                 let mut base = if target.starts_with('/') {
@@ -554,7 +587,12 @@ impl<'a> Ext4Reader<'a> {
                 } else {
                     resolved.clone() // 相对链接：基于链接所在目录
                 };
-                base.extend(target.split('/').filter(|x| !x.is_empty()).map(|x| x.to_string()));
+                base.extend(
+                    target
+                        .split('/')
+                        .filter(|x| !x.is_empty())
+                        .map(|x| x.to_string()),
+                );
                 base.extend(segs);
                 segs = Self::normalize(&base);
                 resolved.clear();
@@ -563,7 +601,9 @@ impl<'a> Ext4Reader<'a> {
             }
 
             resolved.push(seg);
-            if is_last { return Ok(child_ino); }
+            if is_last {
+                return Ok(child_ino);
+            }
         }
     }
 
@@ -663,7 +703,9 @@ impl<'a> Ext4Reader<'a> {
     pub fn fscrypt_context_by_inode(&mut self, ino: u64) -> Result<Option<Vec<u8>>> {
         let inode = self.read_inode_raw(ino as u32)?;
         let attrs = self.read_xattrs(&inode)?;
-        Ok(attrs.get(crate::crypto::fscrypt_policy::FSCRYPT_XATTR_NAME).cloned())
+        Ok(attrs
+            .get(crate::crypto::fscrypt_policy::FSCRYPT_XATTR_NAME)
+            .cloned())
     }
 
     /// 文件系统 UUID（`s_uuid` @0x68）。

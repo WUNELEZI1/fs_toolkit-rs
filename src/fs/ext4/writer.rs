@@ -32,19 +32,26 @@ struct MemSeekWriter {
 }
 impl MemSeekWriter {
     fn new(size: usize) -> Self {
-        Self { buf: vec![0u8; size], pos: 0 }
+        Self {
+            buf: vec![0u8; size],
+            pos: 0,
+        }
     }
 }
 impl Write for MemSeekWriter {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         let start = self.pos as usize;
-        if start >= self.buf.len() { return Ok(0); }
+        if start >= self.buf.len() {
+            return Ok(0);
+        }
         let end = (start + b.len()).min(self.buf.len());
         self.buf[start..end].copy_from_slice(&b[..end - start]);
         self.pos = end as u64;
         Ok(end - start)
     }
-    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 impl Seek for MemSeekWriter {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
@@ -1206,7 +1213,6 @@ fn build_superblock(
     sb
 }
 
-
 // ── 公开入口：FsWriter trait ────────────────────────────────────────────────
 
 /// ext4 镜像写入器：零外部依赖，从 Node 树构建完整 ext4 镜像。
@@ -1243,14 +1249,22 @@ impl FsWriter for Ext4Writer {
             let is_symlink = e.kind == crate::traits::EntryKind::Symlink;
             let links = if is_dir { 2 } else { 1 };
             let target = e.symlink_target.clone().unwrap_or_default();
-            let xattrs = e.xattrs.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let xattrs = e
+                .xattrs
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             entries.push(ManifestEntry {
                 rel: e.path.clone(),
                 is_dir,
                 is_symlink,
                 uid: e.uid,
                 gid: e.gid,
-                mode: if e.mode == 0 { if is_dir { 0o040755 } else { 0o100644 } } else { e.mode },
+                mode: if e.mode == 0 {
+                    if is_dir { 0o040755 } else { 0o100644 }
+                } else {
+                    e.mode
+                },
                 links,
                 target,
                 xattrs,
@@ -1258,18 +1272,20 @@ impl FsWriter for Ext4Writer {
             if !is_dir && !is_symlink {
                 let data = match &n.content {
                     Content::Inline(v) => v.clone(),
-                    Content::HostFile(path) => fs::read(path)
-                        .map_err(|err| Error::msg(format!("读取宿主文件 {:?} 失败: {}", path, err)))?,
+                    Content::HostFile(path) => fs::read(path).map_err(|err| {
+                        Error::msg(format!("读取宿主文件 {:?} 失败: {}", path, err))
+                    })?,
                     Content::None => Vec::new(),
                 };
                 contents.insert(e.path.clone(), data);
             }
         }
-        let img = pack_ext4_inner(&entries, &contents, total_size, "system")
-            .map_err(Error::msg)?;
+        let img = pack_ext4_inner(&entries, &contents, total_size, "system").map_err(Error::msg)?;
         out.write_all(&img)?;
         Ok(())
     }
 
-    fn kind(&self) -> &'static str { "ext4" }
+    fn kind(&self) -> &'static str {
+        "ext4"
+    }
 }

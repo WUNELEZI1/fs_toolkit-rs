@@ -65,10 +65,10 @@ struct Inode {
 /// 单个 lcn 的解码结果（多 lcluster 引擎）。
 #[derive(Debug, Clone, Copy)]
 struct LCluster {
-    typ: u8,            // 0=PLAIN 1=HEAD1 2=NONHEAD 3=HEAD2
-    clusterofs: usize,  // HEAD 内数据起点；NONHEAD 为 1<<lclusterbits
-    pblk: u32,          // HEAD 的物理块号
-    cblkcnt: u32,       // 由 CBLKCNT 解析出的压缩块数（0=未指定）
+    typ: u8,           // 0=PLAIN 1=HEAD1 2=NONHEAD 3=HEAD2
+    clusterofs: usize, // HEAD 内数据起点；NONHEAD 为 1<<lclusterbits
+    pblk: u32,         // HEAD 的物理块号
+    cblkcnt: u32,      // 由 CBLKCNT 解析出的压缩块数（0=未指定）
 }
 
 /// fragment 信息：数据的存放方式。
@@ -93,7 +93,11 @@ pub struct ErofsReader<'a> {
 impl<'a> ErofsReader<'a> {
     pub fn open(io: &'a mut dyn RandomRead) -> Result<Self> {
         let sb = Self::read_super(io)?;
-        Ok(Self { io, sb, packed_cache: None })
+        Ok(Self {
+            io,
+            sb,
+            packed_cache: None,
+        })
     }
 
     /// 按 nid 直接读取 inode 数据（调试用：可导出 packed inode 等无路径节点）。
@@ -202,7 +206,11 @@ impl<'a> ErofsReader<'a> {
         let nlink_1_bit = format & (1 << 4) != 0;
         let nb = u16::from_le_bytes(raw[6..8].try_into().unwrap());
         let nlink = if version == 0 {
-            if nlink_1_bit && mode & 0xF000 != 0x4000 { 1 } else { nb }
+            if nlink_1_bit && mode & 0xF000 != 0x4000 {
+                1
+            } else {
+                nb
+            }
         } else {
             u32::from_le_bytes(raw[52..56].try_into().unwrap()) as u16
         };
@@ -234,7 +242,8 @@ impl<'a> ErofsReader<'a> {
     }
 
     fn read_block(&mut self, blkaddr: u64) -> Result<Vec<u8>> {
-        self.io.read_at(blkaddr * self.sb.block_size, self.sb.block_size)
+        self.io
+            .read_at(blkaddr * self.sb.block_size, self.sb.block_size)
     }
 
     /// 解析 inode 的 `z_erofs_map_header`（紧邻 inode 元数据之后，8 字节）。
@@ -365,7 +374,9 @@ impl<'a> ErofsReader<'a> {
                 let header_len = self.inode_ondisk_size(inode) + self.inline_xattr_bytes(inode);
                 let tail_len = size - main_bytes.min(size);
                 if tail_len > 0 {
-                    let d = self.io.read_at(ino_off + header_len as u64, tail_len as u64)?;
+                    let d = self
+                        .io
+                        .read_at(ino_off + header_len as u64, tail_len as u64)?;
                     out.extend_from_slice(&d);
                 }
                 out.truncate(size);
@@ -373,7 +384,10 @@ impl<'a> ErofsReader<'a> {
             }
             3 => self.read_compressed_modern(inode, size, frag_tail),
             4 => self.read_chunk_based(inode, size),
-            _ => Err(Error::msg(format!("erofs 未知 datalayout {}", inode.datalayout))),
+            _ => Err(Error::msg(format!(
+                "erofs 未知 datalayout {}",
+                inode.datalayout
+            ))),
         }
     }
 
@@ -394,7 +408,9 @@ impl<'a> ErofsReader<'a> {
         let blkszbits = self.sb.block_size.trailing_zeros();
         let chunkbits = blkszbits + (format & CHUNK_FORMAT_BLKBITS_MASK);
         if chunkbits > 30 {
-            return Err(Error::msg(format!("erofs chunk-based: 非法 chunkbits {chunkbits}")));
+            return Err(Error::msg(format!(
+                "erofs chunk-based: 非法 chunkbits {chunkbits}"
+            )));
         }
         let chunk_size = 1usize << chunkbits;
         let nchunks = size.div_ceil(chunk_size);
@@ -407,13 +423,14 @@ impl<'a> ErofsReader<'a> {
         let ino_off = self.sb.meta_blkaddr * self.sb.block_size
             + (inode.nid / per_block) * self.sb.block_size
             + (inode.nid % per_block) * 32;
-        let idx_off = ino_off
-            + self.inode_ondisk_size(inode) as u64
-            + self.inline_xattr_bytes(inode) as u64;
+        let idx_off =
+            ino_off + self.inode_ondisk_size(inode) as u64 + self.inline_xattr_bytes(inode) as u64;
 
         let mut out = Vec::with_capacity(size);
         for i in 0..nchunks {
-            let raw = self.io.read_at(idx_off + (i as u64) * entry_size, entry_size)?;
+            let raw = self
+                .io
+                .read_at(idx_off + (i as u64) * entry_size, entry_size)?;
             if raw.len() != entry_size as usize {
                 return Err(Error::msg("erofs chunk index 短读"));
             }
@@ -476,9 +493,8 @@ impl<'a> ErofsReader<'a> {
         let ino_off = self.sb.meta_blkaddr * self.sb.block_size
             + (inode.nid / per_block) * self.sb.block_size
             + (inode.nid % per_block) * 32;
-        let header_end = ino_off
-            + self.inode_ondisk_size(inode) as u64
-            + self.inline_xattr_bytes(inode) as u64;
+        let header_end =
+            ino_off + self.inode_ondisk_size(inode) as u64 + self.inline_xattr_bytes(inode) as u64;
         let pos = (header_end + 7) & !7; // round_up(..., 8)
         let d = self.io.read_at(pos, 8)?;
         if d.len() < 8 {
@@ -535,15 +551,16 @@ impl<'a> ErofsReader<'a> {
         const D0_CBLKCNT: u32 = 1 << 11;
         let totalidx = (inode.size as usize).div_ceil(1usize << lclusterbits);
         if lcn >= totalidx || lclusterbits > 14 {
-            return Err(Error::msg("erofs compact index: lcn 越界或 lclusterbits 过大"));
+            return Err(Error::msg(
+                "erofs compact index: lcn 越界或 lclusterbits 过大",
+            ));
         }
         let per_block = self.sb.block_size / 32;
         let ino_off = self.sb.meta_blkaddr * self.sb.block_size
             + (inode.nid / per_block) * self.sb.block_size
             + (inode.nid % per_block) * 32;
-        let header_end = ino_off
-            + self.inode_ondisk_size(inode) as u64
-            + self.inline_xattr_bytes(inode) as u64;
+        let header_end =
+            ino_off + self.inode_ondisk_size(inode) as u64 + self.inline_xattr_bytes(inode) as u64;
         let ebase = ((header_end + 7) & !7) + 8;
         let c4init = (((32 - ebase % 32) / 4) & 7) as usize;
         let c2b = if advise & COMPACTED_2B != 0 && c4init < totalidx {
@@ -574,7 +591,9 @@ impl<'a> ErofsReader<'a> {
         } else if unit == 2 && lclusterbits <= 12 {
             16
         } else {
-            return Err(Error::msg("erofs compact index: amortizedshift/lclusterbits 组合不支持"));
+            return Err(Error::msg(
+                "erofs compact index: amortizedshift/lclusterbits 组合不支持",
+            ));
         };
         let packsize = (vcnt << amortizedshift) as usize;
         let lobits = lclusterbits.max(12);
@@ -749,8 +768,7 @@ impl<'a> ErofsReader<'a> {
             if let Some(fo) = frag_tail {
                 if is_tail {
                     let packed = self.packed_bytes()?;
-                    let start =
-                        usize::try_from(fo).map_err(|_| Error::msg("fragment 偏移溢出"))?;
+                    let start = usize::try_from(fo).map_err(|_| Error::msg("fragment 偏移溢出"))?;
                     let end = start
                         .checked_add(covered)
                         .ok_or_else(|| Error::msg("fragment 范围溢出"))?;
@@ -834,9 +852,8 @@ impl<'a> ErofsReader<'a> {
         let ino_off = self.sb.meta_blkaddr * self.sb.block_size
             + (inode.nid / per_block) * self.sb.block_size
             + (inode.nid % per_block) * 32;
-        let header_end = ino_off
-            + self.inode_ondisk_size(inode) as u64
-            + self.inline_xattr_bytes(inode) as u64;
+        let header_end =
+            ino_off + self.inode_ondisk_size(inode) as u64 + self.inline_xattr_bytes(inode) as u64;
         let map_pos = (header_end + 7) & !7;
         let idx_base = map_pos + 8 + 8;
         let totalidx = size.div_ceil(1usize << lclusterbits).max(1);
@@ -903,7 +920,8 @@ impl<'a> ErofsReader<'a> {
         let ino_off = self.sb.meta_blkaddr * self.sb.block_size
             + (inode.nid / per_block) * self.sb.block_size
             + (inode.nid % per_block) * 32;
-        let idx_off = ino_off + self.inode_ondisk_size(inode) as u64 + self.inline_xattr_bytes(inode) as u64;
+        let idx_off =
+            ino_off + self.inode_ondisk_size(inode) as u64 + self.inline_xattr_bytes(inode) as u64;
         let idx_bytes = comp_blocks * 8;
         let idx_data = self.io.read_at(idx_off, idx_bytes as u64)?;
         let mut out = Vec::with_capacity(size);
@@ -969,7 +987,8 @@ impl<'a> ErofsReader<'a> {
         while pos + 4 <= data.len() {
             let name_len = data[pos] as usize;
             let index = data[pos + 1];
-            let value_size = u16::from_le_bytes(data[pos + 2..pos + 4].try_into().unwrap()) as usize;
+            let value_size =
+                u16::from_le_bytes(data[pos + 2..pos + 4].try_into().unwrap()) as usize;
             let name_start = pos + 4;
             let val_start = name_start + name_len;
             let end = val_start + value_size;
@@ -1039,12 +1058,13 @@ impl<'a> ErofsReader<'a> {
         } else {
             0
         };
-        let dirent_bytes = if first_nameoff >= 12 && first_nameoff % 12 == 0 && first_nameoff <= data.len() {
-            first_nameoff
-        } else {
-            // 兼容旧布局（nameoff 不指向名字区起点时退化为整块扫描）
-            data.len().min(4096)
-        };
+        let dirent_bytes =
+            if first_nameoff >= 12 && first_nameoff % 12 == 0 && first_nameoff <= data.len() {
+                first_nameoff
+            } else {
+                // 兼容旧布局（nameoff 不指向名字区起点时退化为整块扫描）
+                data.len().min(4096)
+            };
         let mut out = Vec::new();
         let nentries = dirent_bytes.min(data.len()) / 12;
         // erofs 名字不以 NUL 分隔：每个名字长度 = 下一个 dirent 的 nameoff - 当前 nameoff，
@@ -1058,7 +1078,11 @@ impl<'a> ErofsReader<'a> {
                 break;
             }
             let name_end = if e + 1 < nentries {
-                let next = u16::from_le_bytes(data[(e + 1) * 12 + 8..(e + 1) * 12 + 10].try_into().unwrap()) as usize;
+                let next = u16::from_le_bytes(
+                    data[(e + 1) * 12 + 8..(e + 1) * 12 + 10]
+                        .try_into()
+                        .unwrap(),
+                ) as usize;
                 if next > nameoff && next <= data.len() {
                     next
                 } else {
@@ -1089,7 +1113,9 @@ impl<'a> ErofsReader<'a> {
             let inode = self.read_inode(current)?;
             let data = self.read_dir_data(&inode)?;
             let entries = self.parse_dirents(&data, inode.size as usize)?;
-            let found = entries.iter().find(|(n, _, _, _)| n == seg)
+            let found = entries
+                .iter()
+                .find(|(n, _, _, _)| n == seg)
                 .ok_or_else(|| Error::msg(format!("erofs 路径未找到: {path} ({seg})")))?;
             current = found.2;
         }
@@ -1133,7 +1159,9 @@ impl<'a> ErofsReader<'a> {
 }
 
 impl FsReader for ErofsReader<'_> {
-    fn list(&mut self, path: &str) -> Result<Vec<Entry>> { self.list_inner(path) }
+    fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
+        self.list_inner(path)
+    }
     fn walk(&mut self) -> Result<Vec<Entry>> {
         let mut out = Vec::new();
         self.walk_inner("", &mut out)?;
@@ -1158,14 +1186,15 @@ impl FsReader for ErofsReader<'_> {
         let inode = self.read_inode(nid)?;
         Ok(self.read_xattrs(&inode)?.get(name).cloned())
     }
-    fn kind(&self) -> &'static str { "erofs" }
+    fn kind(&self) -> &'static str {
+        "erofs"
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::io::MemImage;
-
 
     fn sample_erofs() -> Vec<u8> {
         let bs = 4096usize;

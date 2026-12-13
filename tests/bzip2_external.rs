@@ -2,11 +2,13 @@
 //! 含空流、短文本、长 run、真实 erofs 镜像、GNU cpio 归档。
 //! 另通过 node compressjs 交叉验证全部向量可正确解出。
 
-use std::path::PathBuf;
 use fs_toolkit::compress::bzip2::decompress;
+use std::path::PathBuf;
 
 fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bzip2").join(name)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/bzip2")
+        .join(name)
 }
 
 fn check(name: &str, expected: &[u8]) {
@@ -21,9 +23,18 @@ fn check(name: &str, expected: &[u8]) {
 fn real_bzip2_vectors() {
     check("empty", b"");
     check("hello", b"hello world hello world");
-    check("repeat", &std::fs::read(fixture("repeat_expected.bin")).unwrap());
-    check("erofs", &std::fs::read(fixture("erofs_expected.bin")).unwrap());
-    check("cpio", &std::fs::read(fixture("cpio_expected.bin")).unwrap());
+    check(
+        "repeat",
+        &std::fs::read(fixture("repeat_expected.bin")).unwrap(),
+    );
+    check(
+        "erofs",
+        &std::fs::read(fixture("erofs_expected.bin")).unwrap(),
+    );
+    check(
+        "cpio",
+        &std::fs::read(fixture("cpio_expected.bin")).unwrap(),
+    );
 }
 
 #[test]

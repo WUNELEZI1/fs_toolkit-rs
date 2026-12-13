@@ -124,7 +124,7 @@ pub struct BootHeader {
     pub recovery_dtbo_offset: u64,
     /// v0~v2 的 8 个 u32 image id；v3/v4 为空。
     pub id: [u32; 8],
-    /// v3/v4 的 reserved[4]。
+    /// v3/v4 的 `reserved[4]`。
     pub reserved: [u32; 4],
 }
 
@@ -214,8 +214,14 @@ fn parse_legacy(buf: &[u8], version: Version) -> Result<BootHeader> {
         };
         let dtb_off = if dtb_size > 0 { align_up(cur, ps) } else { 0 };
         (
-            Part { offset: dtbo_off, size: dtbo_size },
-            Part { offset: dtb_off, size: dtb_size },
+            Part {
+                offset: dtbo_off,
+                size: dtbo_size,
+            },
+            Part {
+                offset: dtb_off,
+                size: dtb_size,
+            },
         )
     };
 
@@ -228,9 +234,18 @@ fn parse_legacy(buf: &[u8], version: Version) -> Result<BootHeader> {
         version,
         page_size,
         header_size,
-        kernel: Part { offset: kernel_off, size: kernel_size },
-        ramdisk: Part { offset: ramdisk_off, size: ramdisk_size },
-        second: Part { offset: second_off, size: second_size },
+        kernel: Part {
+            offset: kernel_off,
+            size: kernel_size,
+        },
+        ramdisk: Part {
+            offset: ramdisk_off,
+            size: ramdisk_size,
+        },
+        second: Part {
+            offset: second_off,
+            size: second_size,
+        },
         dtb,
         dtbo,
         signature: Part::default(),
@@ -242,8 +257,16 @@ fn parse_legacy(buf: &[u8], version: Version) -> Result<BootHeader> {
         ramdisk_addr: rd32(buf, 20)?,
         second_addr: rd32(buf, 28)?,
         tags_addr: rd32(buf, 32)?,
-        dtb_addr: if version == Version::V2 { rd64(buf, 1652)? } else { 0 },
-        recovery_dtbo_offset: if version == Version::V0 { 0 } else { rd64(buf, 1636)? },
+        dtb_addr: if version == Version::V2 {
+            rd64(buf, 1652)?
+        } else {
+            0
+        },
+        recovery_dtbo_offset: if version == Version::V0 {
+            0
+        } else {
+            rd64(buf, 1636)?
+        },
         id,
         reserved: [0; 4],
     })
@@ -269,7 +292,10 @@ fn parse_modern(buf: &[u8], version: Version) -> Result<BootHeader> {
     let signature = if signature_size > 0 {
         let off = align_up(cur, ps);
         cur = off + align_up(signature_size as u64, ps);
-        Part { offset: off, size: signature_size as u64 }
+        Part {
+            offset: off,
+            size: signature_size as u64,
+        }
     } else {
         Part::default()
     };
@@ -284,8 +310,14 @@ fn parse_modern(buf: &[u8], version: Version) -> Result<BootHeader> {
         version,
         page_size,
         header_size,
-        kernel: Part { offset: kernel_off, size: kernel_size },
-        ramdisk: Part { offset: ramdisk_off, size: ramdisk_size },
+        kernel: Part {
+            offset: kernel_off,
+            size: kernel_size,
+        },
+        ramdisk: Part {
+            offset: ramdisk_off,
+            size: ramdisk_size,
+        },
         second: Part::default(),
         dtb: Part::default(),
         dtbo: Part::default(),
@@ -428,14 +460,24 @@ pub fn unpack<R: RandomRead + ?Sized>(io: &mut R, dir: &Path) -> Result<BootHead
     m.insert("second_addr".to_string(), h.second_addr.to_string());
     m.insert("tags_addr".to_string(), h.tags_addr.to_string());
     m.insert("dtb_addr".to_string(), h.dtb_addr.to_string());
-    m.insert("recovery_dtbo_offset".to_string(), h.recovery_dtbo_offset.to_string());
+    m.insert(
+        "recovery_dtbo_offset".to_string(),
+        h.recovery_dtbo_offset.to_string(),
+    );
     m.insert(
         "id".to_string(),
-        h.id.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(","),
+        h.id.iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
     );
     m.insert(
         "reserved".to_string(),
-        h.reserved.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(","),
+        h.reserved
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
     );
 
     if h.ramdisk.size > 0 {
@@ -512,7 +554,11 @@ fn compress_ramdisk(cpio: &[u8], fmt: &str) -> Result<Vec<u8>> {
 pub fn repack(dir: &Path, out_path: &Path) -> Result<()> {
     let m = read_manifest(&dir.join(MANIFEST))?;
     let version = Version::from_u32(mget::<u32>(&m, "version", 0)?)?;
-    let page_size = mget::<u32>(&m, "page_size", if version.is_legacy() { 2048 } else { 4096 })?;
+    let page_size = mget::<u32>(
+        &m,
+        "page_size",
+        if version.is_legacy() { 2048 } else { 4096 },
+    )?;
     if page_size == 0 || !page_size.is_power_of_two() {
         return Err(Error::msg(format!("非法 page_size: {page_size}")));
     }
@@ -538,7 +584,10 @@ pub fn repack(dir: &Path, out_path: &Path) -> Result<()> {
             true
         };
         if use_cpio {
-            let fmt = m.get("ramdisk_format").map(String::as_str).unwrap_or("gzip");
+            let fmt = m
+                .get("ramdisk_format")
+                .map(String::as_str)
+                .unwrap_or("gzip");
             compress_ramdisk(&fs::read(&cpio_path)?, fmt)?
         } else {
             fs::read(&ramdisk_path)?
@@ -581,9 +630,7 @@ pub fn repack(dir: &Path, out_path: &Path) -> Result<()> {
         }
     }
 
-    let img = build_image(
-        &hdr, &kernel, &ramdisk, &second, &dtbo, &dtb, &signature,
-    )?;
+    let img = build_image(&hdr, &kernel, &ramdisk, &second, &dtbo, &dtb, &signature)?;
     fs::write(out_path, &img)?;
     Ok(())
 }
@@ -848,8 +895,8 @@ mod tests {
 
     #[test]
     fn unpack_repack_roundtrip_v0() {
-        let cpio = crate::archive::cpio::build(&[CpioEntry::file("init", b"hello".to_vec())])
-            .unwrap();
+        let cpio =
+            crate::archive::cpio::build(&[CpioEntry::file("init", b"hello".to_vec())]).unwrap();
         let gz = crate::compress::gzip_compress(&cpio);
         let img = make_boot(&gz);
         let mut io = MemImage::new(&img);

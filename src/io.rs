@@ -26,7 +26,9 @@ pub trait RandomRead {
 
     fn read_u64(&mut self, off: u64) -> Result<u64> {
         let b = self.read_at(off, 8)?;
-        Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
     }
 }
 
@@ -53,7 +55,8 @@ impl FileImage {
 impl RandomRead for FileImage {
     fn read_at(&mut self, offset: u64, len: u64) -> Result<Vec<u8>> {
         self.file.seek(SeekFrom::Start(offset))?;
-        let mut buf = vec![0u8; usize::try_from(len).map_err(|_| Error::msg("读取长度超过 usize"))?];
+        let mut buf =
+            vec![0u8; usize::try_from(len).map_err(|_| Error::msg("读取长度超过 usize"))?];
         self.file.read_exact(&mut buf)?;
         Ok(buf)
     }
@@ -79,7 +82,9 @@ impl<T: AsRef<[u8]>> RandomRead for MemImage<T> {
         let data = self.data.as_ref();
         let start = usize::try_from(offset).map_err(|_| Error::msg("偏移超过 usize"))?;
         let n = usize::try_from(len).map_err(|_| Error::msg("长度超过 usize"))?;
-        let end = start.checked_add(n).ok_or_else(|| Error::msg("读取范围溢出"))?;
+        let end = start
+            .checked_add(n)
+            .ok_or_else(|| Error::msg("读取范围溢出"))?;
         if end > data.len() {
             return Err(Error::msg(format!(
                 "读取越界: offset={offset} len={len} size={}",

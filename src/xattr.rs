@@ -33,7 +33,10 @@ mod tests {
     #[test]
     fn selinux_roundtrip() {
         let mut m = BTreeMap::new();
-        m.insert(SELINUX.to_string(), make_selinux("u:object_r:system_file:s0"));
+        m.insert(
+            SELINUX.to_string(),
+            make_selinux("u:object_r:system_file:s0"),
+        );
         assert_eq!(selinux_str(&m), Some("u:object_r:system_file:s0"));
     }
 }
