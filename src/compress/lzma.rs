@@ -23,7 +23,12 @@ impl<'a> RangeDecoder<'a> {
         }
         // 第 0 字节通常为 0；code 取随后 4 字节大端。
         let code = u32::from_be_bytes(data[1..5].try_into().expect("len>=5"));
-        Ok(Self { data, pos: 5, range: 0xFFFF_FFFF, code })
+        Ok(Self {
+            data,
+            pos: 5,
+            range: 0xFFFF_FFFF,
+            code,
+        })
     }
 
     #[inline]
@@ -144,9 +149,9 @@ pub(crate) struct LzmaState {
     lc: u32,
     lp: u32,
     pb: u32,
-    literal_probs: Vec<u16>, // (1 << (lc+lp)) 组，每组 0x300
+    literal_probs: Vec<u16>,  // (1 << (lc+lp)) 组，每组 0x300
     pos_slot: [[u16; 64]; 4], // 4 棵 6 位树
-    align: [u16; 16], // 4 位反向树
+    align: [u16; 16],         // 4 位反向树
     pos_decoders: [u16; 115],
     is_match: [u16; 192],
     is_rep: [u16; 12],
@@ -168,7 +173,9 @@ impl LzmaState {
             )));
         }
         let mut s = Self {
-            lc, lp, pb,
+            lc,
+            lp,
+            pb,
             literal_probs: vec![0x400; (1usize << (lc + lp)) * 0x300],
             pos_slot: [[0x400; 64]; 4],
             align: [0x400; 16],
@@ -306,21 +313,27 @@ impl LzmaState {
 
     fn decode_literal(&mut self, rd: &mut RangeDecoder<'_>, out: &[u8]) -> Result<u8> {
         let prev = out.last().copied().unwrap_or(0) as usize;
-        let lit_state = ((out.len() & ((1usize << self.lp) - 1)) << self.lc)
-            + (prev >> (8 - self.lc));
+        let lit_state =
+            ((out.len() & ((1usize << self.lp) - 1)) << self.lc) + (prev >> (8 - self.lc));
         let base = lit_state * 0x300;
         let mut result = 1usize;
 
         if self.state >= 7 {
             // matched literal：用 rep[0] 指向的历史字节做上下文
-            let mpos = out.len().checked_sub(self.rep[0] + 1)
+            let mpos = out
+                .len()
+                .checked_sub(self.rep[0] + 1)
                 .ok_or_else(|| Error::msg("LZMA matched literal 历史越界"))?;
-            let mut match_byte = *out.get(mpos)
-                .ok_or_else(|| Error::msg("LZMA matched literal 历史越界"))? as usize;
+            let mut match_byte = *out
+                .get(mpos)
+                .ok_or_else(|| Error::msg("LZMA matched literal 历史越界"))?
+                as usize;
             while result < 0x100 {
                 let match_bit = (match_byte >> 7) & 1;
                 match_byte <<= 1;
-                let bit = rd.decode_bit(&mut self.literal_probs[base + ((1 + match_bit) << 8) + result]) as usize;
+                let bit = rd
+                    .decode_bit(&mut self.literal_probs[base + ((1 + match_bit) << 8) + result])
+                    as usize;
                 result = (result << 1) | bit;
                 if match_bit != bit {
                     break;
@@ -369,7 +382,13 @@ struct RangeEncoder {
 
 impl RangeEncoder {
     fn new() -> Self {
-        Self { low: 0, range: 0xFFFF_FFFF, cache: 0, cache_size: 1, out: Vec::new() }
+        Self {
+            low: 0,
+            range: 0xFFFF_FFFF,
+            cache: 0,
+            cache_size: 1,
+            out: Vec::new(),
+        }
     }
 
     #[inline]
@@ -560,9 +579,13 @@ impl LzmaEncoder {
     ) -> Result<()> {
         // chunk 内 out 为空时，literal context 必须用上一 chunk 的末字节，
         // 否则与解码器的全局历史视图不一致（LZMA2 多 chunk 语义）。
-        let prev = if out.is_empty() { prev_byte } else { out[out.len() - 1] } as usize;
-        let lit_state = ((out.len() & ((1usize << self.lp) - 1)) << self.lc)
-            + (prev >> (8 - self.lc));
+        let prev = if out.is_empty() {
+            prev_byte
+        } else {
+            out[out.len() - 1]
+        } as usize;
+        let lit_state =
+            ((out.len() & ((1usize << self.lp) - 1)) << self.lc) + (prev >> (8 - self.lc));
         let base = lit_state * 0x300;
         let byte = b as usize;
         let mut node = 1usize;
@@ -578,7 +601,8 @@ impl LzmaEncoder {
                 .ok_or_else(|| Error::msg("LZMA 编码 matched literal 历史越界"))?;
             let mut match_byte = *out
                 .get(mpos)
-                .ok_or_else(|| Error::msg("LZMA 编码 matched literal 历史越界"))? as usize;
+                .ok_or_else(|| Error::msg("LZMA 编码 matched literal 历史越界"))?
+                as usize;
             while node < 0x100 {
                 let match_bit = (match_byte >> 7) & 1;
                 match_byte <<= 1;
@@ -625,7 +649,13 @@ impl LzmaEncoder {
     }
 
     /// 编码一个「新距离」匹配（dist0 为 0-based 距离）。
-    fn sym_match(&mut self, rc: &mut RangeEncoder, out: &[u8], len: usize, dist0: usize) -> Result<()> {
+    fn sym_match(
+        &mut self,
+        rc: &mut RangeEncoder,
+        out: &[u8],
+        len: usize,
+        dist0: usize,
+    ) -> Result<()> {
         let pos_state = out.len() & ((1usize << self.pb) - 1);
         rc.encode_bit(&mut self.is_match[(self.state << 4) + pos_state], true);
         rc.encode_bit(&mut self.is_rep[self.state], false);
@@ -652,12 +682,7 @@ impl LzmaEncoder {
         let base = (2 | (slot & 1)) << num_direct;
         let rem = dist0 - base;
         if slot < 14 {
-            rc.reverse_bit_tree(
-                &mut self.pos_decoders,
-                base - slot,
-                num_direct,
-                rem as u32,
-            );
+            rc.reverse_bit_tree(&mut self.pos_decoders, base - slot, num_direct, rem as u32);
         } else {
             rc.encode_direct((rem >> 4) as u32, num_direct - 4);
             rc.reverse_bit_tree(&mut self.align, 0, 4, (rem & 0xF) as u32);
@@ -678,9 +703,7 @@ impl LzmaEncoder {
         let mut prev = vec![u32::MAX; data.len().max(1)];
 
         let hash_at = |p: usize| -> usize {
-            let v = (data[p] as u32)
-                | ((data[p + 1] as u32) << 8)
-                | ((data[p + 2] as u32) << 16);
+            let v = (data[p] as u32) | ((data[p + 1] as u32) << 8) | ((data[p + 2] as u32) << 16);
             (v.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
         };
 
@@ -757,7 +780,8 @@ fn pos_slot_of(dist0: usize) -> (usize, usize) {
 }
 
 /// 滚动拷贝 LZ 匹配：dist 为 1-based 距离（1=上一字节），支持重叠。
-fn append_lz(out: &mut Vec<u8>, len: usize, dist: usize) -> Result<()> {    if dist == 0 || dist > out.len() {
+fn append_lz(out: &mut Vec<u8>, len: usize, dist: usize) -> Result<()> {
+    if dist == 0 || dist > out.len() {
         return Err(Error::msg(format!(
             "LZMA 距离越界: dist={dist}, 历史={}",
             out.len()

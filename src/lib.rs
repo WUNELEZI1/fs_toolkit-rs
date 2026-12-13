@@ -14,18 +14,19 @@
 //! - [`archive`]：归档层（cpio newc，boot ramdisk 解析/改写；zip 读取）。
 
 pub mod api;
+pub mod collection;
 pub mod error;
 pub mod io;
 pub mod traits;
 pub mod xattr;
 
-pub mod image;
-pub mod fs;
-pub mod compress;
 pub mod archive;
+pub mod compress;
 pub mod crypto;
+pub mod fs;
+pub mod image;
 
+pub use api::{AttrPatch, FsImage, FsKind, Overlay};
 pub use error::{Error, Result};
 pub use io::{FileImage, MemImage, RandomRead};
 pub use traits::{Content, Entry, EntryKind, FsEraser, FsReader, FsWriter, Node};
-pub use api::{AttrPatch, FsImage, FsKind, Overlay};

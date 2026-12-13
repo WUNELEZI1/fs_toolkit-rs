@@ -20,7 +20,9 @@ pub fn decompress(src: &[u8], expected_size: usize) -> Result<Vec<u8>> {
         let mut lit = (token >> 4) as usize;
         if lit == 15 {
             loop {
-                let b = *src.get(ip).ok_or_else(|| Error::msg("LZ4: literal 长度扩展越界"))?;
+                let b = *src
+                    .get(ip)
+                    .ok_or_else(|| Error::msg("LZ4: literal 长度扩展越界"))?;
                 ip += 1;
                 lit += b as usize;
                 if b != 0xFF {
@@ -28,7 +30,9 @@ pub fn decompress(src: &[u8], expected_size: usize) -> Result<Vec<u8>> {
                 }
             }
         }
-        let lit_end = ip.checked_add(lit).ok_or_else(|| Error::msg("LZ4: literal 长度溢出"))?;
+        let lit_end = ip
+            .checked_add(lit)
+            .ok_or_else(|| Error::msg("LZ4: literal 长度溢出"))?;
         if lit_end > src.len() {
             return Err(Error::msg("LZ4: literals 越界"));
         }
@@ -53,7 +57,9 @@ pub fn decompress(src: &[u8], expected_size: usize) -> Result<Vec<u8>> {
         let mut mlen = (token & 0x0F) as usize + 4;
         if token & 0x0F == 15 {
             loop {
-                let b = *src.get(ip).ok_or_else(|| Error::msg("LZ4: match 长度扩展越界"))?;
+                let b = *src
+                    .get(ip)
+                    .ok_or_else(|| Error::msg("LZ4: match 长度扩展越界"))?;
                 ip += 1;
                 mlen += b as usize;
                 if b != 0xFF {
@@ -79,14 +85,16 @@ pub fn decompress(src: &[u8], expected_size: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// LZ4 legacy 容器（magic 0x184C2102）：连续 [u32 压缩块长][block] 段，csize=0 结束。
+/// LZ4 legacy 容器（magic 0x184C2102）：连续 `[u32 压缩块长][block]` 段，csize=0 结束。
 pub fn decompress_legacy(src: &[u8]) -> Result<Vec<u8>> {
     if src.len() < 4 {
         return Err(Error::msg("LZ4 legacy: 数据过短"));
     }
     let magic = u32::from_le_bytes(src[0..4].try_into().unwrap());
     if magic != 0x184C_2102 {
-        return Err(Error::msg(format!("LZ4 legacy: magic 不匹配 0x{magic:08X}")));
+        return Err(Error::msg(format!(
+            "LZ4 legacy: magic 不匹配 0x{magic:08X}"
+        )));
     }
     let mut pos = 4usize;
     let mut out = Vec::new();
@@ -122,10 +130,14 @@ pub fn decompress_frame(src: &[u8]) -> Result<Vec<u8>> {
     let dict_id = flg & 0x01 != 0;
     let block_chksum = flg & 0x10 != 0;
     if content_size {
-        pos = pos.checked_add(8).ok_or_else(|| Error::msg("LZ4 frame: 溢出"))?;
+        pos = pos
+            .checked_add(8)
+            .ok_or_else(|| Error::msg("LZ4 frame: 溢出"))?;
     }
     if dict_id {
-        pos = pos.checked_add(4).ok_or_else(|| Error::msg("LZ4 frame: 溢出"))?;
+        pos = pos
+            .checked_add(4)
+            .ok_or_else(|| Error::msg("LZ4 frame: 溢出"))?;
     }
     pos += 1; // HC
     if pos > src.len() {
@@ -150,7 +162,9 @@ pub fn decompress_frame(src: &[u8]) -> Result<Vec<u8>> {
         let block = &src[pos..pos + size];
         pos += size;
         if block_chksum {
-            pos = pos.checked_add(4).ok_or_else(|| Error::msg("LZ4 frame: 校验和越界"))?;
+            pos = pos
+                .checked_add(4)
+                .ok_or_else(|| Error::msg("LZ4 frame: 校验和越界"))?;
         }
         if uncompressed {
             out.extend_from_slice(block);
@@ -270,7 +284,7 @@ pub fn compress_block(src: &[u8]) -> Vec<u8> {
     out
 }
 
-/// LZ4 legacy 容器压缩（magic 0x184C2102）：连续 [u32 压缩块长][block] 段，csize=0 结束。
+/// LZ4 legacy 容器压缩（magic 0x184C2102）：连续 `[u32 压缩块长][block]` 段，csize=0 结束。
 /// 块上限 4 MiB（legacy 规范），收益不足时直接写未压缩 LZ4 block（全 literals）。
 pub fn compress_legacy(src: &[u8]) -> Vec<u8> {
     const BLOCK_SIZE: usize = 4 << 20;
@@ -282,7 +296,11 @@ pub fn compress_legacy(src: &[u8]) -> Vec<u8> {
         let chunk = &src[pos..pos + take];
         pos += take;
         let comp = compress_block(chunk);
-        let block = if comp.len() < chunk.len() { &comp[..] } else { chunk };
+        let block = if comp.len() < chunk.len() {
+            &comp[..]
+        } else {
+            chunk
+        };
         out.extend_from_slice(&(block.len() as u32).to_le_bytes());
         out.extend_from_slice(block);
     }
@@ -438,10 +456,15 @@ mod tests {
         // >64 KiB 触发多块 + EndMark。
         let mut src = Vec::new();
         for i in 0..5000 {
-            src.extend_from_slice(format!("line {i} of the boot ramdisk test payload\n").as_bytes());
+            src.extend_from_slice(
+                format!("line {i} of the boot ramdisk test payload\n").as_bytes(),
+            );
         }
         let frame = compress_frame(&src);
-        assert_eq!(u32::from_le_bytes(frame[0..4].try_into().unwrap()), 0x184D_2204);
+        assert_eq!(
+            u32::from_le_bytes(frame[0..4].try_into().unwrap()),
+            0x184D_2204
+        );
         let out = decompress_frame(&frame).unwrap();
         assert_eq!(out, src);
     }
@@ -454,7 +477,10 @@ mod tests {
             .collect();
         let frame = compress_frame(&src);
         let raw_flag = 0x8000_0000u32 | src.len() as u32;
-        assert!(frame[7..11] == raw_flag.to_le_bytes(), "不可压块应为未压缩存储");
+        assert!(
+            frame[7..11] == raw_flag.to_le_bytes(),
+            "不可压块应为未压缩存储"
+        );
         assert_eq!(decompress_frame(&frame).unwrap(), src);
     }
 
@@ -467,7 +493,10 @@ mod tests {
             src.extend_from_slice(format!("lib{i}.so\0").as_bytes());
         }
         let legacy = compress_legacy(&src);
-        assert_eq!(u32::from_le_bytes(legacy[0..4].try_into().unwrap()), 0x184C_2102);
+        assert_eq!(
+            u32::from_le_bytes(legacy[0..4].try_into().unwrap()),
+            0x184C_2102
+        );
         let out = decompress_legacy(&legacy).unwrap();
         assert_eq!(out, src);
     }

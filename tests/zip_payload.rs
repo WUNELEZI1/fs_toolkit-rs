@@ -1,13 +1,15 @@
 //! OTA zip → payload.bin → 分区提取 全链路回归。
 //! fixture 由 Python zipfile 独立生成（stored + deflate 两种压缩方式）。
 
-use std::path::PathBuf;
 use fs_toolkit::archive::zip::ZipArchive;
-use fs_toolkit::image::payload::{payload_from_zip, Payload};
+use fs_toolkit::image::payload::{Payload, payload_from_zip};
 use fs_toolkit::io::{FileImage, MemImage};
+use std::path::PathBuf;
 
 fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
 }
 
 #[test]
@@ -18,7 +20,9 @@ fn zip_central_directory_stored() {
     assert!(names.contains(&"payload.bin"));
     assert!(names.contains(&"META-INF/com/android/metadata"));
     // stored 条目 CRC 校验读取。
-    let meta = z.read(&mut io, "META-INF/com/android/metadata", true).unwrap();
+    let meta = z
+        .read(&mut io, "META-INF/com/android/metadata", true)
+        .unwrap();
     assert_eq!(meta, b"ota-type=AB\n");
 }
 

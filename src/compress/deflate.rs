@@ -23,7 +23,11 @@ struct BitReader<'a> {
 
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0, bit: 0 }
+        Self {
+            data,
+            pos: 0,
+            bit: 0,
+        }
     }
 
     fn get_bit(&mut self) -> Result<u32> {
@@ -140,18 +144,23 @@ impl Huffman {
 // ---------------------------------------------------------------------------
 
 const LEN_BASE: [u16; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
 ];
 const LEN_EXTRA: [u8; 29] = [
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
 ];
 const DIST_BASE: [u16; 30] = [
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
 ];
 const DIST_EXTRA: [u8; 30] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
 ];
-const CL_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+const CL_ORDER: [usize; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
 
 // ---------------------------------------------------------------------------
 // inflate 核心
@@ -192,7 +201,9 @@ fn dynamic_tables(br: &mut BitReader<'_>) -> Result<(Huffman, Huffman)> {
         match sym {
             0..=15 => lengths.push(sym as u8),
             16 => {
-                let prev = *lengths.last().ok_or_else(|| Error::msg("DEFLATE: repeat 无前值"))?;
+                let prev = *lengths
+                    .last()
+                    .ok_or_else(|| Error::msg("DEFLATE: repeat 无前值"))?;
                 let n = br.get_bits(2)? as usize + 3;
                 if lengths.len() + n > hlit + hdist {
                     return Err(Error::msg("DEFLATE: repeat(16) 越界"));
@@ -254,14 +265,13 @@ fn inflate_stream(br: &mut BitReader<'_>) -> Result<Vec<u8>> {
                         break;
                     } else if sym <= 285 {
                         let li = sym - 257;
-                        let len = LEN_BASE[li] as usize
-                            + br.get_bits(LEN_EXTRA[li])? as usize;
+                        let len = LEN_BASE[li] as usize + br.get_bits(LEN_EXTRA[li])? as usize;
                         let ds = dist.decode(br)? as usize;
                         if ds >= 30 {
                             return Err(Error::msg("DEFLATE: 非法距离码"));
                         }
-                        let distance = DIST_BASE[ds] as usize
-                            + br.get_bits(DIST_EXTRA[ds])? as usize;
+                        let distance =
+                            DIST_BASE[ds] as usize + br.get_bits(DIST_EXTRA[ds])? as usize;
                         if distance == 0 || distance > out.len() {
                             return Err(Error::msg(format!(
                                 "DEFLATE: 距离 {distance} 超出已解压窗口 {}",
@@ -376,7 +386,11 @@ struct BitWriter {
 
 impl BitWriter {
     fn new() -> Self {
-        Self { out: Vec::new(), acc: 0, nbits: 0 }
+        Self {
+            out: Vec::new(),
+            acc: 0,
+            nbits: 0,
+        }
     }
 
     fn write_bits(&mut self, v: u32, n: u8) {
@@ -551,7 +565,8 @@ mod tests {
     fn deflate_fixed_huffman() {
         // zlib.compressobj(wbits=-15) 输出（fixed Huffman），"hello hello hello world"
         let raw_def: &[u8] = &[
-            0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0x40, 0x22, 0xcb, 0xf3, 0x8b, 0x72, 0x52, 0x00,
+            0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0x40, 0x22, 0xcb, 0xf3, 0x8b, 0x72, 0x52,
+            0x00,
         ];
         let got = inflate(raw_def).unwrap();
         assert_eq!(&got, b"hello hello hello world");
@@ -561,15 +576,14 @@ mod tests {
     fn deflate_dynamic_huffman() {
         // zlib level=6 输出（dynamic Huffman），8 次重复句子
         let raw_def: &[u8] = &[
-            0x0b, 0xc9, 0x48, 0x55, 0x28, 0x2c, 0xcd, 0x4c, 0xce, 0x56, 0x48, 0x2a, 0xca, 0x2f, 0xcf, 0x53,
-            0x48, 0xcb, 0xaf, 0x50, 0xc8, 0x2a, 0xcd, 0x2d, 0x28, 0x56, 0xc8, 0x2f, 0x4b, 0x2d, 0x52, 0x28,
-            0x01, 0x4a, 0xe7, 0x24, 0x56, 0x55, 0x2a, 0xa4, 0xe4, 0xa7, 0xeb, 0x29, 0x84, 0x8c, 0x2a, 0x26,
-            0x57, 0x31, 0x00,
+            0x0b, 0xc9, 0x48, 0x55, 0x28, 0x2c, 0xcd, 0x4c, 0xce, 0x56, 0x48, 0x2a, 0xca, 0x2f,
+            0xcf, 0x53, 0x48, 0xcb, 0xaf, 0x50, 0xc8, 0x2a, 0xcd, 0x2d, 0x28, 0x56, 0xc8, 0x2f,
+            0x4b, 0x2d, 0x52, 0x28, 0x01, 0x4a, 0xe7, 0x24, 0x56, 0x55, 0x2a, 0xa4, 0xe4, 0xa7,
+            0xeb, 0x29, 0x84, 0x8c, 0x2a, 0x26, 0x57, 0x31, 0x00,
         ];
         let expect = b"The quick brown fox jumps over the lazy dog. ".repeat(8);
         assert_eq!(inflate(raw_def).unwrap(), expect);
     }
-
 
     #[test]
     fn gzip_roundtrip() {

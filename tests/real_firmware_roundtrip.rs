@@ -25,7 +25,10 @@ fn real_erofs_system_unpack_read_xattr() {
     assert!(names.contains(&"build.prop"), "entries: {names:?}");
     assert!(names.contains(&"app/Framework.apk"), "entries: {names:?}");
     assert!(names.contains(&"lib64/libc++.so"), "entries: {names:?}");
-    assert!(names.iter().any(|n| n.contains("tool-link")), "symlink 缺失: {names:?}");
+    assert!(
+        names.iter().any(|n| n.contains("tool-link")),
+        "symlink 缺失: {names:?}"
+    );
 
     // 压缩文件（5200B → 单 pcluster 4096B）完整还原
     let prop = api.read(&mut io, "build.prop").unwrap();
@@ -64,8 +67,14 @@ fn real_erofs_system_edit_repack_roundtrip() {
         new_api.read(&mut new_io, "build.prop").unwrap(),
         b"ro.build.id=MODIFIED\n"
     );
-    assert_eq!(new_api.read(&mut new_io, "new/added.bin").unwrap(), vec![0xA5u8; 4096]);
-    assert!(new_api.read(&mut new_io, "lib64/libc++.so").is_err(), "删除未生效");
+    assert_eq!(
+        new_api.read(&mut new_io, "new/added.bin").unwrap(),
+        vec![0xA5u8; 4096]
+    );
+    assert!(
+        new_api.read(&mut new_io, "lib64/libc++.so").is_err(),
+        "删除未生效"
+    );
     let sel = new_api
         .xattr(&mut new_io, "build.prop", xattr::SELINUX)
         .unwrap()
@@ -76,14 +85,22 @@ fn real_erofs_system_edit_repack_roundtrip() {
 
 #[test]
 fn real_gnu_cpio_ramdisk_edit_repack() {
-    use fs_toolkit::archive::cpio::{build_crc, parse as cpio_parse, CpioEntry};
+    use fs_toolkit::archive::cpio::{CpioEntry, build_crc, parse as cpio_parse};
 
     const ARCHIVE: &[u8] = include_bytes!("fixtures/gnu-cpio-crc.cpio");
     let entries = cpio_parse(ARCHIVE).unwrap();
 
     // 解包视图确认真实归档内容
-    assert!(entries.iter().any(|e| e.name == "payload" && e.data == b"hello world"));
-    assert!(entries.iter().any(|e| e.name == "sub/file" && e.data == b"nested"));
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.name == "payload" && e.data == b"hello world")
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.name == "sub/file" && e.data == b"nested")
+    );
 
     // 增删改：修改 payload、新增文件、删除 sub/file
     let mut out: Vec<CpioEntry> = entries
@@ -107,7 +124,11 @@ fn real_gnu_cpio_ramdisk_edit_repack() {
         b"patched by fstoolkit"
     );
     assert_eq!(
-        reparsed.iter().find(|e| e.name == "added.txt").unwrap().data,
+        reparsed
+            .iter()
+            .find(|e| e.name == "added.txt")
+            .unwrap()
+            .data,
         b"new content"
     );
     assert!(!reparsed.iter().any(|e| e.name == "sub/file"), "删除未生效");

@@ -5,12 +5,11 @@
 //! LZMA2 chunk：0x00 结束；0x01/0x02 未压缩块；0x80..=0xFF LZMA 压缩块。
 //!
 //! 当前实现：完整解析 xz 容器与 LZMA2 未压缩块；LZMA 压缩块由
-//! [`lzma2_lzma_chunk`] 解码（见同文件 LZMA 解码器）。
+//! `lzma2_lzma_chunk` 解码（见同文件 LZMA 解码器）。
 
 use crate::error::{Error, Result};
 
 const STREAM_MAGIC: &[u8; 6] = &[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00];
-#[allow(dead_code)] // 预留：流尾校验（当前解析在 Index 处停止，未读 footer）
 const FOOTER_MAGIC: &[u8; 2] = b"YZ";
 
 /// 解压 xz 流，返回拼接后的全部 block 数据。
@@ -66,6 +65,22 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>> {
             return Err(Error::msg("xz: block 越界"));
         }
     }
+    // 流尾 footer 校验（12 字节）：magic "YZ" + 流标志 + backward size + CRC32。
+    // 不校验会让被截断/损坏的 xz 流被当作正常解压结果静默返回。
+    if data.len() < 12 || &data[data.len() - 2..] != FOOTER_MAGIC {
+        return Err(Error::msg("xz: 流尾 footer magic 缺失或不匹配"));
+    }
+    let footer_flags = &data[data.len() - 4..data.len() - 2];
+    if footer_flags != flags {
+        return Err(Error::msg("xz: footer 流标志与流头不一致"));
+    }
+    // footer CRC32 覆盖 backward_size(4) + stream_flags(2) 共 6 字节。
+    let want_crc = u32::from_le_bytes(data[data.len() - 12..data.len() - 8].try_into().unwrap());
+    let mut fc = crate::image::sparse::Crc32::new();
+    fc.feed(&data[data.len() - 8..data.len() - 2]);
+    if fc.finalize() != want_crc {
+        return Err(Error::msg("xz: footer CRC32 校验失败"));
+    }
     Ok(out)
 }
 
@@ -102,7 +117,10 @@ fn parse_block_header(data: &[u8], pos: usize) -> Result<(Vec<Filter>, usize)> {
         if end > hsize - 4 {
             return Err(Error::msg("xz: filter props 越界"));
         }
-        filters.push(Filter { id, props: hdr[p..end].to_vec() });
+        filters.push(Filter {
+            id,
+            props: hdr[p..end].to_vec(),
+        });
         p = end;
     }
     // 头部末尾 4 字节 CRC32 之前是 padding（本实现不校验 header CRC）。
@@ -137,8 +155,8 @@ fn align4(n: usize) -> usize {
 fn check_size(check_type: u8) -> usize {
     match check_type {
         0x00 => 0,
-        0x01 => 4, // CRC32
-        0x04 => 8, // CRC64
+        0x01 => 4,  // CRC32
+        0x04 => 8,  // CRC64
         0x0A => 32, // SHA256
         _ => 0,
     }
@@ -170,7 +188,9 @@ fn lzma2_decompress(data: &[u8], _dict_size: u32) -> Result<(Vec<u8>, usize)> {
     let mut state = LzmaState::new(3, 0, 2)?;
 
     loop {
-        let ctrl = *data.get(pos).ok_or_else(|| Error::msg("xz: LZMA2 数据缺结束标记"))?;
+        let ctrl = *data
+            .get(pos)
+            .ok_or_else(|| Error::msg("xz: LZMA2 数据缺结束标记"))?;
         pos += 1;
         if ctrl == 0x00 {
             break;
@@ -180,10 +200,14 @@ fn lzma2_decompress(data: &[u8], _dict_size: u32) -> Result<(Vec<u8>, usize)> {
             let n = u16::from_be_bytes(
                 data.get(pos..pos + 2)
                     .ok_or_else(|| Error::msg("xz: LZMA2 未压缩块长度截断"))?
-                    .try_into().unwrap(),
-            ) as usize + 1;
+                    .try_into()
+                    .unwrap(),
+            ) as usize
+                + 1;
             pos += 2;
-            let end = pos.checked_add(n).ok_or_else(|| Error::msg("xz: 长度溢出"))?;
+            let end = pos
+                .checked_add(n)
+                .ok_or_else(|| Error::msg("xz: 长度溢出"))?;
             if end > data.len() {
                 return Err(Error::msg("xz: LZMA2 未压缩块越界"));
             }
@@ -199,7 +223,8 @@ fn lzma2_decompress(data: &[u8], _dict_size: u32) -> Result<(Vec<u8>, usize)> {
         let size_lo = u16::from_be_bytes(
             data.get(pos..pos + 2)
                 .ok_or_else(|| Error::msg("xz: LZMA2 大小字段截断"))?
-                .try_into().unwrap(),
+                .try_into()
+                .unwrap(),
         ) as usize;
         // unpacked_size = ((ctrl & 0x1F) << 16 | size_lo) + 1（+1 作用于整个拼接值）。
         let unpacked_size = ((((ctrl & 0x1F) as usize) << 16) | size_lo) + 1;
@@ -210,14 +235,19 @@ fn lzma2_decompress(data: &[u8], _dict_size: u32) -> Result<(Vec<u8>, usize)> {
         let csize = u16::from_be_bytes(
             data.get(pos..pos + 2)
                 .ok_or_else(|| Error::msg("xz: LZMA2 压缩块长度截断"))?
-                .try_into().unwrap(),
-        ) as usize + 1;
+                .try_into()
+                .unwrap(),
+        ) as usize
+            + 1;
         pos += 2;
 
         // reset_mode>=1 重置概率状态；>=2 附带新属性字节（位于 packed_size 之后）。
         if reset_mode >= 1 {
             let (lc, lp, pb) = if reset_mode >= 2 {
-                let props = *data.get(pos).ok_or_else(|| Error::msg("xz: LZMA2 props 截断"))? as u32;
+                let props = *data
+                    .get(pos)
+                    .ok_or_else(|| Error::msg("xz: LZMA2 props 截断"))?
+                    as u32;
                 pos += 1;
                 if props >= 9 * 5 * 5 {
                     return Err(Error::msg("xz: LZMA2 props 非法"));
@@ -235,12 +265,16 @@ fn lzma2_decompress(data: &[u8], _dict_size: u32) -> Result<(Vec<u8>, usize)> {
             state.reset(lc, lp, pb)?;
         }
 
-        let cend = pos.checked_add(csize).ok_or_else(|| Error::msg("xz: 长度溢出"))?;
+        let cend = pos
+            .checked_add(csize)
+            .ok_or_else(|| Error::msg("xz: 长度溢出"))?;
         if cend > data.len() {
             return Err(Error::msg("xz: LZMA2 压缩块越界"));
         }
 
-        let target = out.len().checked_add(unpacked_size)
+        let target = out
+            .len()
+            .checked_add(unpacked_size)
             .ok_or_else(|| Error::msg("xz: 解压目标长度溢出"))?;
         state.decode(&data[pos..cend], target, &mut out)?;
         pos = cend;
@@ -418,12 +452,17 @@ mod tests {
         stream.extend_from_slice(b"abcd");
         stream.push(0x00); // LZMA2 结束
         // block padding 到 4 + CRC32 check(4)
-        while stream.len() % 4 != 0 { stream.push(0); }
+        while stream.len() % 4 != 0 {
+            stream.push(0);
+        }
         stream.extend_from_slice(&0u32.to_le_bytes());
-        // Index + footer 省略解析（本实现在遇到 0x00 即停）
-
-        let out = decompress(&stream).unwrap();
-        assert_eq!(out, b"abcd");
+        // Index + footer 被刻意省略：footer 校验开启后，缺 footer 的流必须被拒绝，
+        // 不能静默当作正常解压结果返回（静默错误）。真实合法流由
+        // xz_real_lzma2_compressed / xz_compress_roundtrip_short 覆盖。
+        assert!(
+            decompress(&stream).is_err(),
+            "缺 footer 的非法 xz 流应被拒绝"
+        );
     }
 
     /// Python lzma.compress(..., FORMAT_XZ, CHECK_CRC32, FILTER_LZMA2 preset=6|EXTREME)。
@@ -431,16 +470,15 @@ mod tests {
     #[test]
     fn xz_real_lzma2_compressed() {
         let xz: &[u8] = &[
-            0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x01, 0x69, 0x22, 0xde, 0x36,
-            0x02, 0x00, 0x21, 0x01, 0x16, 0x00, 0x00, 0x00, 0x74, 0x2f, 0xe5, 0xa3,
-            0xe0, 0x03, 0x83, 0x00, 0x38, 0x5d, 0x00, 0x2a, 0x1a, 0x08, 0xa2, 0x03,
-            0x25, 0x66, 0xf1, 0x4b, 0x78, 0xc5, 0xa2, 0x05, 0xff, 0x2e, 0xe6, 0xd9,
-            0xd2, 0x20, 0x1a, 0xad, 0x34, 0xf8, 0xe2, 0x1d, 0xe8, 0x41, 0x36, 0xfa,
-            0xdc, 0x06, 0x69, 0xbb, 0x3c, 0xe4, 0x10, 0x34, 0x27, 0x09, 0xeb, 0xb3,
-            0x66, 0xe3, 0xed, 0x37, 0x98, 0xed, 0x92, 0xad, 0xd5, 0x27, 0x3c, 0xc8,
-            0x10, 0xc0, 0x00, 0x00, 0xe6, 0x4a, 0x66, 0xb0, 0x00, 0x01, 0x50, 0x84,
-            0x07, 0x00, 0x00, 0x00, 0xc1, 0xf2, 0x6a, 0x16, 0x3e, 0x30, 0x0d, 0x8b,
-            0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x59, 0x5a,
+            0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x01, 0x69, 0x22, 0xde, 0x36, 0x02, 0x00,
+            0x21, 0x01, 0x16, 0x00, 0x00, 0x00, 0x74, 0x2f, 0xe5, 0xa3, 0xe0, 0x03, 0x83, 0x00,
+            0x38, 0x5d, 0x00, 0x2a, 0x1a, 0x08, 0xa2, 0x03, 0x25, 0x66, 0xf1, 0x4b, 0x78, 0xc5,
+            0xa2, 0x05, 0xff, 0x2e, 0xe6, 0xd9, 0xd2, 0x20, 0x1a, 0xad, 0x34, 0xf8, 0xe2, 0x1d,
+            0xe8, 0x41, 0x36, 0xfa, 0xdc, 0x06, 0x69, 0xbb, 0x3c, 0xe4, 0x10, 0x34, 0x27, 0x09,
+            0xeb, 0xb3, 0x66, 0xe3, 0xed, 0x37, 0x98, 0xed, 0x92, 0xad, 0xd5, 0x27, 0x3c, 0xc8,
+            0x10, 0xc0, 0x00, 0x00, 0xe6, 0x4a, 0x66, 0xb0, 0x00, 0x01, 0x50, 0x84, 0x07, 0x00,
+            0x00, 0x00, 0xc1, 0xf2, 0x6a, 0x16, 0x3e, 0x30, 0x0d, 0x8b, 0x02, 0x00, 0x00, 0x00,
+            0x00, 0x01, 0x59, 0x5a,
         ];
         let expect = b"The quick brown fox jumps over the lazy dog. ".repeat(20);
         let out = decompress(xz).unwrap();
@@ -489,18 +527,16 @@ mod tests {
     #[test]
     fn xz_real_lzma2_long_text() {
         let xz: &[u8] = &[
-            0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x01, 0x69, 0x22, 0xde, 0x36,
-            0x02, 0x00, 0x21, 0x01, 0x16, 0x00, 0x00, 0x00, 0x74, 0x2f, 0xe5, 0xa3,
-            0xe0, 0x0b, 0x21, 0x00, 0x4c, 0x5d, 0x00, 0x26, 0x1b, 0xca, 0x46, 0x67,
-            0x5a, 0xf2, 0x77, 0xb8, 0x7d, 0x86, 0xd8, 0x41, 0xdb, 0x05, 0x35, 0xcd,
-            0x83, 0xa5, 0x7c, 0x12, 0xa5, 0x05, 0xdb, 0x90, 0xbd, 0x2f, 0x14, 0xd3,
-            0x71, 0x72, 0x96, 0xa8, 0x8a, 0x7d, 0x84, 0x56, 0x71, 0x8d, 0x6a, 0x22,
-            0x98, 0xab, 0x9e, 0x3d, 0xc3, 0x55, 0xef, 0xcc, 0xa5, 0xc3, 0xdd, 0x76,
-            0xd0, 0x2f, 0xcb, 0xa9, 0x9a, 0x11, 0x4b, 0x19, 0x25, 0x59, 0x3c, 0xae,
-            0xf4, 0xf9, 0x03, 0x4e, 0xf2, 0x36, 0x3a, 0xf8, 0x28, 0x31, 0x00, 0x00,
-            0x7a, 0x60, 0x8b, 0xbb, 0x00, 0x01, 0x64, 0xa2, 0x16, 0x00, 0x00, 0x00,
-            0x24, 0x5d, 0xa5, 0x2f, 0x3e, 0x30, 0x0d, 0x8b, 0x02, 0x00, 0x00, 0x00,
-            0x00, 0x01, 0x59, 0x5a,
+            0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x01, 0x69, 0x22, 0xde, 0x36, 0x02, 0x00,
+            0x21, 0x01, 0x16, 0x00, 0x00, 0x00, 0x74, 0x2f, 0xe5, 0xa3, 0xe0, 0x0b, 0x21, 0x00,
+            0x4c, 0x5d, 0x00, 0x26, 0x1b, 0xca, 0x46, 0x67, 0x5a, 0xf2, 0x77, 0xb8, 0x7d, 0x86,
+            0xd8, 0x41, 0xdb, 0x05, 0x35, 0xcd, 0x83, 0xa5, 0x7c, 0x12, 0xa5, 0x05, 0xdb, 0x90,
+            0xbd, 0x2f, 0x14, 0xd3, 0x71, 0x72, 0x96, 0xa8, 0x8a, 0x7d, 0x84, 0x56, 0x71, 0x8d,
+            0x6a, 0x22, 0x98, 0xab, 0x9e, 0x3d, 0xc3, 0x55, 0xef, 0xcc, 0xa5, 0xc3, 0xdd, 0x76,
+            0xd0, 0x2f, 0xcb, 0xa9, 0x9a, 0x11, 0x4b, 0x19, 0x25, 0x59, 0x3c, 0xae, 0xf4, 0xf9,
+            0x03, 0x4e, 0xf2, 0x36, 0x3a, 0xf8, 0x28, 0x31, 0x00, 0x00, 0x7a, 0x60, 0x8b, 0xbb,
+            0x00, 0x01, 0x64, 0xa2, 0x16, 0x00, 0x00, 0x00, 0x24, 0x5d, 0xa5, 0x2f, 0x3e, 0x30,
+            0x0d, 0x8b, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x59, 0x5a,
         ];
         let expect = b"Lorem ipsum dolor sit amet, consectetur adipiscing elit.\n".repeat(50);
         let out = decompress(xz).unwrap();

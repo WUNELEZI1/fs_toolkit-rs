@@ -36,6 +36,8 @@ pub enum FsKind {
     Erofs,
     /// Android sparse 容器（需先展开为线性镜像再解析其内 FS）。
     Sparse,
+    /// 无法识别的类型：`detect` 严格返回 Err，但上层 facade 可用本变体兜底分层提示。
+    Unknown,
 }
 
 impl FsKind {
@@ -45,6 +47,18 @@ impl FsKind {
             FsKind::F2fs => "f2fs",
             FsKind::Erofs => "erofs",
             FsKind::Sparse => "sparse",
+            FsKind::Unknown => "unknown",
+        }
+    }
+
+    /// 解析类型 token（大小写不敏感），未知返回 `Unknown` 兜底。
+    pub fn from_token(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "ext4" => FsKind::Ext4,
+            "f2fs" => FsKind::F2fs,
+            "erofs" => FsKind::Erofs,
+            "sparse" => FsKind::Sparse,
+            _ => FsKind::Unknown,
         }
     }
 
@@ -116,7 +130,12 @@ impl FsImage {
     }
 
     /// 读取指定扩展属性。
-    pub fn xattr(&self, io: &mut dyn RandomRead, path: &str, name: &str) -> Result<Option<Vec<u8>>> {
+    pub fn xattr(
+        &self,
+        io: &mut dyn RandomRead,
+        path: &str,
+        name: &str,
+    ) -> Result<Option<Vec<u8>>> {
         with_reader(self.kind, io, |r| r.xattr(path, name))
     }
 
@@ -172,6 +191,7 @@ impl FsImage {
                 writer.build(&nodes, total_size, out)
             }
             FsKind::Sparse => Err(Error::msg("sparse 是容器，先展开为线性镜像再 commit")),
+            FsKind::Unknown => Err(Error::msg("未知文件系统类型，无法 commit")),
         }
     }
 }
@@ -229,7 +249,12 @@ impl Overlay {
 
     /// 读取当前修改集合（调试/审计用）。
     pub fn summary(&self) -> (usize, usize, usize, usize) {
-        (self.puts.len(), self.deletes.len(), self.mkdirs.len(), self.attrs.len())
+        (
+            self.puts.len(),
+            self.deletes.len(),
+            self.mkdirs.len(),
+            self.attrs.len(),
+        )
     }
 
     /// 应用到节点树。
@@ -239,7 +264,10 @@ impl Overlay {
         // 1) 删除：精确路径 + 子树
         nodes.retain(|n| {
             let p = n.entry.path.as_str();
-            !self.deletes.iter().any(|d| p == d || p.starts_with(&format!("{d}/")))
+            !self
+                .deletes
+                .iter()
+                .any(|d| p == d || p.starts_with(&format!("{d}/")))
         });
 
         // 2) 确保 put/mkdir 涉及的父目录存在（自动生成，mode 默认 0755）
@@ -288,7 +316,9 @@ impl Overlay {
                 n.entry.gid = g;
             }
             if let Some(sel) = &patch.selinux {
-                n.entry.xattrs.insert("security.selinux".into(), sel.clone());
+                n.entry
+                    .xattrs
+                    .insert("security.selinux".into(), sel.clone());
             }
         }
 
@@ -340,6 +370,7 @@ fn with_reader<T>(
         FsKind::Erofs => f(&mut crate::fs::erofs::ErofsReader::open(io)?),
         FsKind::F2fs => f(&mut crate::fs::f2fs::F2fsReader::open(io)?),
         FsKind::Sparse => Err(Error::msg("sparse 是容器，先展开为线性镜像再操作 FS")),
+        FsKind::Unknown => Err(Error::msg("未知文件系统类型，无法读取")),
     }
 }
 
@@ -349,7 +380,10 @@ mod tests {
 
     #[test]
     fn normalize_paths() {
-        assert_eq!(normalize("/system//build.prop/".into()), "system/build.prop");
+        assert_eq!(
+            normalize("/system//build.prop/".into()),
+            "system/build.prop"
+        );
         assert_eq!(normalize("/".into()), "");
     }
 
@@ -363,11 +397,21 @@ mod tests {
         ov.put("system/build.prop", b"new".to_vec());
         ov.delete("system/keep");
         ov.mkdir("system/newdir");
-        ov.attr("system/build.prop", AttrPatch { uid: Some(1000), selinux: Some(b"u:object_r:system_file:s0\0".to_vec()), ..Default::default() });
+        ov.attr(
+            "system/build.prop",
+            AttrPatch {
+                uid: Some(1000),
+                selinux: Some(b"u:object_r:system_file:s0\0".to_vec()),
+                ..Default::default()
+            },
+        );
 
         ov.apply(&mut nodes, 0).unwrap();
 
-        let prop = nodes.iter().find(|n| n.entry.path == "system/build.prop").unwrap();
+        let prop = nodes
+            .iter()
+            .find(|n| n.entry.path == "system/build.prop")
+            .unwrap();
         assert_eq!(prop.content, Content::Inline(b"new".to_vec()));
         assert_eq!(prop.entry.uid, 1000);
         assert!(prop.entry.xattrs.contains_key("security.selinux"));

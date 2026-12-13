@@ -16,14 +16,14 @@
 
 use crate::error::{Error, Result};
 
-const BLOCK_MAGIC: u64 = 0x3141_5926_5359;
-const EOS_MAGIC: u64 = 0x1772_4538_5090;
+pub(crate) const BLOCK_MAGIC: u64 = 0x3141_5926_5359;
+pub(crate) const EOS_MAGIC: u64 = 0x1772_4538_5090;
 const RUNA: usize = 0;
 const RUNB: usize = 1;
 
 /// bzip2 专用 CRC-32：非反射（MSB-first），多项式 0x04C11DB7，
 /// 初值 0xFFFFFFFF，终值取反。与 ZIP/zlib 的反射版 CRC32 不同。
-mod bz_crc {
+pub(crate) mod bz_crc {
     const POLY: u32 = 0x04C1_1DB7;
     const fn table() -> [u32; 256] {
         let mut t = [0u32; 256];
@@ -64,7 +64,11 @@ struct BitReader<'a> {
 
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0, bit: 0 }
+        Self {
+            data,
+            pos: 0,
+            bit: 0,
+        }
     }
     fn read_bit(&mut self) -> Result<u32> {
         if self.pos >= self.data.len() {
@@ -119,7 +123,9 @@ impl Huffman {
         for i in min_len..=max_len {
             for (t, &l) in lengths.iter().enumerate() {
                 if l as usize == i {
-                    if pp >= n { return Err(Error::msg("bzip2 permute 溢出")); }
+                    if pp >= n {
+                        return Err(Error::msg("bzip2 permute 溢出"));
+                    }
                     permute[pp] = t;
                     pp += 1;
                 }
@@ -141,7 +147,13 @@ impl Huffman {
         limit[max_len + 1] = u32::MAX;
         limit[max_len] = pp + temp[max_len] - 1;
         base[min_len] = 0;
-        Ok(Self { min_len, max_len, limit, base, permute })
+        Ok(Self {
+            min_len,
+            max_len,
+            limit,
+            base,
+            permute,
+        })
     }
 
     fn decode(&self, br: &mut BitReader<'_>) -> Result<usize> {
@@ -159,7 +171,10 @@ impl Huffman {
         }
         let idx = j.wrapping_sub(self.base[i]) as usize;
         if idx >= self.permute.len() {
-            return Err(Error::msg(format!("bzip2 Huffman permute 索引越界: {idx} >= {}", self.permute.len())));
+            return Err(Error::msg(format!(
+                "bzip2 Huffman permute 索引越界: {idx} >= {}",
+                self.permute.len()
+            )));
         }
         Ok(self.permute[idx])
     }
@@ -236,9 +251,13 @@ fn decode_block(br: &mut BitReader<'_>, block_crc: u32) -> Result<Vec<u8>> {
                     break;
                 }
                 if br.read_bit()? == 0 {
-                    curr = curr.checked_add(1).ok_or_else(|| Error::msg("bzip2 Huffman 长度溢出"))?;
+                    curr = curr
+                        .checked_add(1)
+                        .ok_or_else(|| Error::msg("bzip2 Huffman 长度溢出"))?;
                 } else {
-                    curr = curr.checked_sub(1).ok_or_else(|| Error::msg("bzip2 Huffman 长度下溢"))?;
+                    curr = curr
+                        .checked_sub(1)
+                        .ok_or_else(|| Error::msg("bzip2 Huffman 长度下溢"))?;
                 }
                 if !(1..=20).contains(&curr) {
                     return Err(Error::msg("bzip2 Huffman 长度越界"));
@@ -248,7 +267,10 @@ fn decode_block(br: &mut BitReader<'_>, block_crc: u32) -> Result<Vec<u8>> {
         }
         sequences.push(lens);
     }
-    let tables: Vec<Huffman> = sequences.iter().map(|l| Huffman::build(l)).collect::<Result<Vec<_>>>()?;
+    let tables: Vec<Huffman> = sequences
+        .iter()
+        .map(|l| Huffman::build(l))
+        .collect::<Result<Vec<_>>>()?;
 
     // MTF 符号表：字面量 Huffman 符号 s>=2 对应 MTF 索引 s-1。
     let symbols: Vec<u8> = (0..=255).filter(|&s| in_use[s as usize]).collect();
@@ -271,21 +293,27 @@ fn decode_block(br: &mut BitReader<'_>, block_crc: u32) -> Result<Vec<u8>> {
         let group_no = selector_groups[selector_pos];
         let sym = tables[group_no].decode(br)?;
         sym_index += 1;
-            if sym == RUNA {
+        if sym == RUNA {
             run += run_mult;
             run_mult <<= 1;
-            if run > 50_000_000 { return Err(Error::msg("bzip2 run 过大")); }
+            if run > 50_000_000 {
+                return Err(Error::msg("bzip2 run 过大"));
+            }
             continue;
         }
         if sym == RUNB {
             run += 2 * run_mult;
             run_mult <<= 1;
-            if run > 50_000_000 { return Err(Error::msg("bzip2 run 过大")); }
+            if run > 50_000_000 {
+                return Err(Error::msg("bzip2 run 过大"));
+            }
             continue;
         }
         // 非 run 符号：先回填延迟的 run（重复 mtf[0]）。
         if run > 0 {
-            if mtf.is_empty() { return Err(Error::msg("bzip2 run 但符号表为空")); }
+            if mtf.is_empty() {
+                return Err(Error::msg("bzip2 run 但符号表为空"));
+            }
             let last = mtf[0];
             l_column.extend(std::iter::repeat_n(last, run));
             run = 0;
@@ -319,7 +347,9 @@ fn decode_block(br: &mut BitReader<'_>, block_crc: u32) -> Result<Vec<u8>> {
     let mut tt = cftab;
     for i in 0..n {
         let ch = l_column[i] as usize;
-        tt[ch] = tt[ch].checked_add(1).ok_or_else(|| Error::msg("bzip2 BWT 计数溢出"))?;
+        tt[ch] = tt[ch]
+            .checked_add(1)
+            .ok_or_else(|| Error::msg("bzip2 BWT 计数溢出"))?;
     }
     // tt[c] 现在是 c 的末位置+1；构造 LF：tt[cftab 起点 + rank] = i。
     let mut next = vec![0usize; n];
@@ -341,7 +371,11 @@ fn decode_block(br: &mut BitReader<'_>, block_crc: u32) -> Result<Vec<u8>> {
     let mut i = 0usize;
     while i < bwt_out.len() {
         let b = bwt_out[i];
-        if i + 4 < bwt_out.len() && bwt_out[i + 1] == b && bwt_out[i + 2] == b && bwt_out[i + 3] == b {
+        if i + 4 < bwt_out.len()
+            && bwt_out[i + 1] == b
+            && bwt_out[i + 2] == b
+            && bwt_out[i + 3] == b
+        {
             if i + 4 >= bwt_out.len() {
                 return Err(Error::msg("bzip2 RLE1 长度字节缺失"));
             }
@@ -370,7 +404,10 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>> {
     }
     let level = data[3];
     if !(b'1'..=b'9').contains(&level) {
-        return Err(Error::msg(format!("bzip2 block size 非法: {}", level as char)));
+        return Err(Error::msg(format!(
+            "bzip2 block size 非法: {}",
+            level as char
+        )));
     }
     let mut br = BitReader::new(&data[4..]);
     let mut out = Vec::new();
@@ -417,7 +454,8 @@ mod tests {
     #[test]
     fn bzip2_empty_stream() {
         // Python bz2.compress(b"") = BZh9 + 1Ay&SY EOS（内联向量由外部测试覆盖）。
-        let out = decompress(b"BZh9\x1A\x59\x26\x53\x59\x17\x72\x45\x38\x50\x90\x00\x00\x00\x00").unwrap_or_default();
+        let out = decompress(b"BZh9\x1A\x59\x26\x53\x59\x17\x72\x45\x38\x50\x90\x00\x00\x00\x00")
+            .unwrap_or_default();
         // 空流的精确向量以外部 fixture 为准，这里只确保不 panic。
         let _ = out;
     }

@@ -77,7 +77,8 @@ impl ZipArchive {
         }
 
         // ZIP64：字段为哨兵值时，从 locator 指向的 ZIP64 EOCD 读真实值。
-        let need_zip64 = entries_total == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF;
+        let need_zip64 =
+            entries_total == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF;
         if need_zip64 {
             if eocd_off < 20 {
                 return Err(Error::msg("ZIP64 EOCD locator 缺失"));
@@ -193,12 +194,19 @@ impl ZipArchive {
 
     /// 读取条目内容（解压后），可选 CRC32 校验。
     pub fn read(&self, io: &mut dyn RandomRead, name: &str, verify_crc: bool) -> Result<Vec<u8>> {
-        let e = self.find(name).ok_or_else(|| Error::msg(format!("ZIP 无条目 {name}")))?;
+        let e = self
+            .find(name)
+            .ok_or_else(|| Error::msg(format!("ZIP 无条目 {name}")))?;
         self.read_entry(io, e, verify_crc)
     }
 
     /// 读取指定条目。
-    pub fn read_entry(&self, io: &mut dyn RandomRead, e: &ZipEntry, verify_crc: bool) -> Result<Vec<u8>> {
+    pub fn read_entry(
+        &self,
+        io: &mut dyn RandomRead,
+        e: &ZipEntry,
+        verify_crc: bool,
+    ) -> Result<Vec<u8>> {
         if e.is_dir {
             return Ok(Vec::new());
         }
@@ -213,7 +221,12 @@ impl ZipArchive {
             0 => raw,
             8 => crate::compress::deflate::inflate(&raw)
                 .map_err(|err| Error::msg(format!("ZIP 条目 {} deflate 失败: {err}", e.name)))?,
-            m => return Err(Error::msg(format!("ZIP 条目 {} 压缩方法 {m} 不支持", e.name))),
+            m => {
+                return Err(Error::msg(format!(
+                    "ZIP 条目 {} 压缩方法 {m} 不支持",
+                    e.name
+                )));
+            }
         };
         if out.len() as u64 != e.uncompressed_size {
             return Err(Error::msg(format!(
@@ -264,7 +277,10 @@ fn find_eocd(io: &mut dyn RandomRead) -> Result<u64> {
 fn local_data_offset(io: &mut dyn RandomRead, e: &ZipEntry) -> Result<u64> {
     let h = io.read_at(e.local_offset, LFH_MIN as u64)?;
     if u32::from_le_bytes(h[0..4].try_into().unwrap()) != LFH_SIG {
-        return Err(Error::msg(format!("ZIP 条目 {}: Local Header magic 错误", e.name)));
+        return Err(Error::msg(format!(
+            "ZIP 条目 {}: Local Header magic 错误",
+            e.name
+        )));
     }
     let name_len = u16::from_le_bytes([h[26], h[27]]) as u64;
     let extra_len = u16::from_le_bytes([h[28], h[29]]) as u64;
@@ -289,8 +305,12 @@ mod tests {
     fn make_zip() -> Vec<u8> {
         // 用 std 的 deflate? 无。我们手写一个 stored + 一个"假 deflate"（实际用 stored raw）。
         // 这里只验证结构解析与 stored 读取；deflate 读取在外部真机 zip fixture 验证。
-        fn le16(v: u16) -> [u8; 2] { v.to_le_bytes() }
-        fn le32(v: u32) -> [u8; 4] { v.to_le_bytes() }
+        fn le16(v: u16) -> [u8; 2] {
+            v.to_le_bytes()
+        }
+        fn le32(v: u32) -> [u8; 4] {
+            v.to_le_bytes()
+        }
         let name1 = b"payload.bin";
         let data1 = b"HELLO-PAYLOAD";
         let name2 = b"other.txt";
@@ -300,55 +320,90 @@ mod tests {
         let off1 = 0u32;
         // local header 1
         out.extend(le32(LFH_SIG));
-        out.extend(le16(20)); out.extend(le16(0)); out.extend(le16(0)); // ver, flags, method=stored
-        out.extend(le16(0)); out.extend(le16(0)); // time, date
-        let mut c = Crc32::new(); c.feed(data1);
+        out.extend(le16(20));
+        out.extend(le16(0));
+        out.extend(le16(0)); // ver, flags, method=stored
+        out.extend(le16(0));
+        out.extend(le16(0)); // time, date
+        let mut c = Crc32::new();
+        c.feed(data1);
         out.extend(le32(c.finalize()));
-        out.extend(le32(data1.len() as u32)); out.extend(le32(data1.len() as u32));
-        out.extend(le16(name1.len() as u16)); out.extend(le16(0));
-        out.extend(name1); out.extend(data1);
+        out.extend(le32(data1.len() as u32));
+        out.extend(le32(data1.len() as u32));
+        out.extend(le16(name1.len() as u16));
+        out.extend(le16(0));
+        out.extend(name1);
+        out.extend(data1);
         let off2 = out.len() as u32;
         // local header 2
         out.extend(le32(LFH_SIG));
-        out.extend(le16(20)); out.extend(le16(0)); out.extend(le16(0));
-        out.extend(le16(0)); out.extend(le16(0));
-        let mut c = Crc32::new(); c.feed(data2);
+        out.extend(le16(20));
+        out.extend(le16(0));
+        out.extend(le16(0));
+        out.extend(le16(0));
+        out.extend(le16(0));
+        let mut c = Crc32::new();
+        c.feed(data2);
         out.extend(le32(c.finalize()));
-        out.extend(le32(data2.len() as u32)); out.extend(le32(data2.len() as u32));
-        out.extend(le16(name2.len() as u16)); out.extend(le16(0));
-        out.extend(name2); out.extend(data2);
+        out.extend(le32(data2.len() as u32));
+        out.extend(le32(data2.len() as u32));
+        out.extend(le16(name2.len() as u16));
+        out.extend(le16(0));
+        out.extend(name2);
+        out.extend(data2);
 
         let cd_off = out.len() as u32;
         // central 1
         out.extend(le32(CD_SIG));
-        out.extend(le16(20)); out.extend(le16(20)); // made, needed
-        out.extend(le16(0)); out.extend(le16(0)); // flags, method
-        out.extend(le16(0)); out.extend(le16(0)); // time, date
-        let mut c = Crc32::new(); c.feed(data1);
+        out.extend(le16(20));
+        out.extend(le16(20)); // made, needed
+        out.extend(le16(0));
+        out.extend(le16(0)); // flags, method
+        out.extend(le16(0));
+        out.extend(le16(0)); // time, date
+        let mut c = Crc32::new();
+        c.feed(data1);
         out.extend(le32(c.finalize()));
-        out.extend(le32(data1.len() as u32)); out.extend(le32(data1.len() as u32));
-        out.extend(le16(name1.len() as u16)); out.extend(le16(0)); out.extend(le16(0));
-        out.extend(le16(0)); out.extend(le16(0)); out.extend(le32(0));
+        out.extend(le32(data1.len() as u32));
+        out.extend(le32(data1.len() as u32));
+        out.extend(le16(name1.len() as u16));
+        out.extend(le16(0));
+        out.extend(le16(0));
+        out.extend(le16(0));
+        out.extend(le16(0));
+        out.extend(le32(0));
         out.extend(le32(off1));
         out.extend(name1);
         // central 2
         out.extend(le32(CD_SIG));
-        out.extend(le16(20)); out.extend(le16(20));
-        out.extend(le16(0)); out.extend(le16(0));
-        out.extend(le16(0)); out.extend(le16(0));
-        let mut c = Crc32::new(); c.feed(data2);
+        out.extend(le16(20));
+        out.extend(le16(20));
+        out.extend(le16(0));
+        out.extend(le16(0));
+        out.extend(le16(0));
+        out.extend(le16(0));
+        let mut c = Crc32::new();
+        c.feed(data2);
         out.extend(le32(c.finalize()));
-        out.extend(le32(data2.len() as u32)); out.extend(le32(data2.len() as u32));
-        out.extend(le16(name2.len() as u16)); out.extend(le16(0)); out.extend(le16(0));
-        out.extend(le16(0)); out.extend(le16(0)); out.extend(le32(0));
+        out.extend(le32(data2.len() as u32));
+        out.extend(le32(data2.len() as u32));
+        out.extend(le16(name2.len() as u16));
+        out.extend(le16(0));
+        out.extend(le16(0));
+        out.extend(le16(0));
+        out.extend(le16(0));
+        out.extend(le32(0));
         out.extend(le32(off2));
         out.extend(name2);
         let cd_size = out.len() as u32 - cd_off;
         // EOCD
         out.extend(le32(EOCD_SIG));
-        out.extend(le16(0)); out.extend(le16(0));
-        out.extend(le16(2)); out.extend(le16(2));
-        out.extend(le32(cd_size)); out.extend(le32(cd_off));
+        out.extend(le16(0));
+        out.extend(le16(0));
+        out.extend(le16(2));
+        out.extend(le16(2));
+        out.extend(le32(cd_size));
+        out.extend(le32(cd_off));
         out.extend(le16(0));
         out
     }

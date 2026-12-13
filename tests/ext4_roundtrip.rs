@@ -11,7 +11,10 @@ fn make_nodes() -> Vec<Node> {
     nodes.push(Node::dir("app"));
     nodes.push(Node::dir("app/lib"));
 
-    let mut build_prop = Node::file("build.prop", b"ro.build.version.release=14\nro.product.brand=Test\n".to_vec());
+    let mut build_prop = Node::file(
+        "build.prop",
+        b"ro.build.version.release=14\nro.product.brand=Test\n".to_vec(),
+    );
     build_prop.entry.xattrs.insert(
         xattr::SELINUX.to_string(),
         xattr::make_selinux("u:object_r:system_file:s0"),
@@ -23,7 +26,10 @@ fn make_nodes() -> Vec<Node> {
     nodes.push(Node::symlink("app/link", "../build.prop"));
 
     // 一个 >12 extent 的大文件，触发 depth-1 extent tree（>4 extents → 至少 5 块 = 20KB）
-    nodes.push(Node::file("large.bin", (0..25u8).cycle().take(64 * 1024).collect()));
+    nodes.push(Node::file(
+        "large.bin",
+        (0..25u8).cycle().take(64 * 1024).collect(),
+    ));
     nodes
 }
 
@@ -35,8 +41,14 @@ fn ext4_write_then_read_roundtrip() {
     // 打包到内存
     let mut img = Vec::new();
     let mut writer = Ext4Writer;
-    writer.build(&nodes, total_size, &mut img).expect("build ext4");
-    assert_eq!(img.len() as u64, total_size, "镜像大小应精确等于 total_size");
+    writer
+        .build(&nodes, total_size, &mut img)
+        .expect("build ext4");
+    assert_eq!(
+        img.len() as u64,
+        total_size,
+        "镜像大小应精确等于 total_size"
+    );
 
     // 读回
     let mut mem = MemImage::new(&img);
@@ -85,7 +97,10 @@ fn ext4_write_then_read_roundtrip() {
     // 6) walk 递归
     let all = reader.walk().expect("walk");
     let paths: Vec<&str> = all.iter().map(|e| e.path.as_str()).collect();
-    assert!(paths.contains(&"app/lib/foo.so"), "walk 应递归到深层文件，实际: {paths:?}");
+    assert!(
+        paths.contains(&"app/lib/foo.so"),
+        "walk 应递归到深层文件，实际: {paths:?}"
+    );
 
     // 7) stat 元数据
     let st = reader.stat("app/base.apk").expect("stat");
@@ -99,11 +114,12 @@ fn ext4_empty_fs_build() {
     let nodes = vec![Node::dir("system"), Node::dir("vendor")];
     let total = 16u64 * 1024 * 1024;
     let mut img = Vec::new();
-    Ext4Writer.build(&nodes, total, &mut img).expect("build minimal");
+    Ext4Writer
+        .build(&nodes, total, &mut img)
+        .expect("build minimal");
     let mut mem = MemImage::new(&img);
     let mut reader = Ext4Reader::open(&mut mem).expect("open minimal");
     let all = reader.walk().expect("walk minimal");
     assert_eq!(all.len(), 2, "应有 system 与 vendor 两个目录");
     assert!(all.iter().all(|e| e.kind == EntryKind::Dir));
 }
-

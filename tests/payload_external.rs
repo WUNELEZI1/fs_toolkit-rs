@@ -11,7 +11,9 @@ use fs_toolkit::image::payload::Payload;
 use fs_toolkit::io::FileImage;
 
 fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
 }
 
 #[test]
@@ -46,7 +48,10 @@ fn extracted_partition_is_valid_erofs() {
     let img = fs_toolkit::FsImage::detect(&mut mem).unwrap();
     assert_eq!(img.kind, fs_toolkit::FsKind::Erofs);
     let entries = img.walk(&mut mem).unwrap();
-    assert!(entries.iter().any(|e| e.path == "build.prop"), "提取镜像缺 build.prop");
+    assert!(
+        entries.iter().any(|e| e.path == "build.prop"),
+        "提取镜像缺 build.prop"
+    );
 }
 
 #[test]

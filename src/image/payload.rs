@@ -75,7 +75,8 @@ fn pb_parse(buf: &[u8]) -> Result<Vec<PbField>> {
             2 => {
                 let (len, n2) = read_varint(buf, i)?;
                 i = n2;
-                let len = usize::try_from(len).map_err(|_| Error::msg("protobuf 长度溢出 usize"))?;
+                let len =
+                    usize::try_from(len).map_err(|_| Error::msg("protobuf 长度溢出 usize"))?;
                 if i + len > buf.len() {
                     return Err(Error::msg("protobuf length-delimited 截断"));
                 }
@@ -307,7 +308,11 @@ impl PartitionUpdate {
                 operations.push(InstallOp::parse(b)?);
             }
         }
-        Ok(Self { name, new_size, operations })
+        Ok(Self {
+            name,
+            new_size,
+            operations,
+        })
     }
 }
 
@@ -340,7 +345,13 @@ impl Manifest {
                 partitions.push(PartitionUpdate::parse(b)?);
             }
         }
-        Ok(Self { block_size, minor_version, partitions, security_patch_level, partial_update })
+        Ok(Self {
+            block_size,
+            minor_version,
+            partitions,
+            security_patch_level,
+            partial_update,
+        })
     }
 }
 
@@ -400,7 +411,12 @@ impl Payload {
         }
         let manifest = Manifest::parse(&mbuf)?;
         let blobs_start = cur + manifest_size + metadata_signature_size as u64;
-        Ok(Self { version, manifest, metadata_signature_size, blobs_start })
+        Ok(Self {
+            version,
+            manifest,
+            metadata_signature_size,
+            blobs_start,
+        })
     }
 
     /// 按分区名提取镜像字节。仅支持全量 payload 的 REPLACE 系列 + ZERO。
@@ -413,7 +429,8 @@ impl Payload {
             .find(|p| p.name == name)
             .ok_or_else(|| Error::msg(format!("payload 无分区 {name}")))?;
         let bs = self.manifest.block_size;
-        let mut out = vec![0u8; usize::try_from(pu.new_size).map_err(|_| Error::msg("分区大小溢出"))?];
+        let mut out =
+            vec![0u8; usize::try_from(pu.new_size).map_err(|_| Error::msg("分区大小溢出"))?];
         for op in &pu.operations {
             let dst_len = usize::try_from(op.dst_bytes(bs))
                 .map_err(|_| Error::msg("op 目标长度溢出 usize"))?;
@@ -480,8 +497,8 @@ impl Payload {
 
     /// 应用增量 payload：从旧分区镜像 `old` 出发，按 op 顺序执行，返回新分区镜像。
     ///
-    /// 支持 REPLACE 系列 / ZERO / DISCARD / MOVE / SOURCE_COPY / BSDIFF / SOURCE_BSDIFF。
-    /// BROTLI_BSDIFF、PUFFDIFF、ZUCCHINI、LZ4DIFF_* 需要其他补丁算法，明确报错。
+    /// 支持 REPLACE 系列 / ZERO / DISCARD / MOVE / SOURCE_COPY / BSDIFF / SOURCE_BSDIFF / PUFFDIFF。
+    /// BROTLI_BSDIFF、ZUCCHINI、LZ4DIFF_* 需要其他补丁算法，明确报错。
     pub fn extract_incremental(
         &self,
         io: &mut dyn RandomRead,
@@ -533,8 +550,11 @@ impl Payload {
                     write_extents(&mut target, &op.dst_extents, &chunk, bs)?;
                 }
                 OpType::Zero | OpType::Discard => {
-                    let zeros = vec![0u8; usize::try_from(op.dst_bytes(bs))
-                        .map_err(|_| Error::msg("op 目标长度溢出 usize"))?];
+                    let zeros = vec![
+                        0u8;
+                        usize::try_from(op.dst_bytes(bs))
+                            .map_err(|_| Error::msg("op 目标长度溢出 usize"))?
+                    ];
                     write_extents(&mut target, &op.dst_extents, &zeros, bs)?;
                 }
                 OpType::Move => {
@@ -562,12 +582,12 @@ impl Payload {
                     }
                     write_extents(&mut target, &op.dst_extents, &src, bs)?;
                 }
-                OpType::Bsdiff | OpType::SourceBsdiff => {
+                OpType::Bsdiff | OpType::SourceBsdiff | OpType::Puffdiff => {
                     let dl = usize::try_from(op.data_length)
                         .map_err(|_| Error::msg("op data_length 溢出 usize"))?;
                     let blob = io.read_at(self.blobs_start + op.data_offset, dl as u64)?;
                     if blob.len() != dl {
-                        return Err(Error::msg(format!("分区 {name} 的 bsdiff blob 读取不足")));
+                        return Err(Error::msg(format!("分区 {name} 的补丁 blob 读取不足")));
                     }
                     if !op.data_sha256.is_empty()
                         && sha256(&blob).as_slice() != op.data_sha256.as_slice()
@@ -579,16 +599,17 @@ impl Payload {
                     }
                     // BSDIFF：源来自当前 target 的 src_extents（分区内增量）。
                     // SOURCE_BSDIFF：源来自旧分区镜像的 src_extents（跨分区增量）。
-                    let src = if op.ty == OpType::Bsdiff {
-                        read_extents(&target, &op.src_extents, bs)?
-                    } else {
-                        let old = old.ok_or_else(|| {
-                            Error::msg(format!(
-                                "分区 {name} 含 SOURCE_BSDIFF，需要旧分区镜像（--old）"
-                            ))
+                    let src = matches!(op.ty, OpType::Bsdiff | OpType::Puffdiff)
+                        .then(|| read_extents(&target, &op.src_extents, bs))
+                        .unwrap_or_else(|| {
+                            let old = old.ok_or_else(|| {
+                                Error::msg(format!(
+                                    "分区 {name} 含 {}，需要旧分区镜像（--old）",
+                                    op.ty.name()
+                                ))
+                            })?;
+                            read_extents(old, &op.src_extents, bs)
                         })?;
-                        read_extents(old, &op.src_extents, bs)?
-                    };
                     if !op.src_sha256.is_empty()
                         && sha256(&src).as_slice() != op.src_sha256.as_slice()
                     {
@@ -597,7 +618,11 @@ impl Payload {
                             op.ty.name()
                         )));
                     }
-                    let patched = bsdiff_apply(&src, &blob)?;
+                    let patched = if op.ty == OpType::Puffdiff {
+                        puffdiff_apply(&src, &blob)?
+                    } else {
+                        bsdiff_apply(&src, &blob)?
+                    };
                     write_extents(&mut target, &op.dst_extents, &patched, bs)?;
                 }
                 other => {
@@ -613,7 +638,11 @@ impl Payload {
 
     /// 列出分区名。
     pub fn partition_names(&self) -> Vec<&str> {
-        self.manifest.partitions.iter().map(|p| p.name.as_str()).collect()
+        self.manifest
+            .partitions
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect()
     }
 }
 
@@ -621,8 +650,8 @@ impl Payload {
 fn read_extents(data: &[u8], extents: &[Extent], bs: u64) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     for e in extents {
-        let span = usize::try_from(e.byte_len(bs))
-            .map_err(|_| Error::msg("extent 长度溢出 usize"))?;
+        let span =
+            usize::try_from(e.byte_len(bs)).map_err(|_| Error::msg("extent 长度溢出 usize"))?;
         if e.is_sparse() {
             out.resize(out.len() + span, 0);
             continue;
@@ -685,8 +714,15 @@ fn bsdiff_offtin(buf: &[u8], pos: &mut usize) -> Result<i64> {
     Ok(if negative { -value } else { value })
 }
 
-/// 应用 BSDIFF40 补丁：bz2 解压 ctrl/diff/extra 三块后按控制字重建 new 数据。
-fn bsdiff_apply(old: &[u8], patch: &[u8]) -> Result<Vec<u8>> {
+/// 应用 BSDIFF40 结构补丁：按 `decomp` 解压 ctrl/diff/extra 三块后按控制字重建 new 数据。
+///
+/// BSDIFF 与 PUFFDIFF 共用同一 32 字节头与 off_tin 控制字，仅三块的压缩算法不同：
+/// BSDIFF 用 bzip2，PUFFDIFF 用 raw DEFLATE。此函数把解压器参数化以复用重建逻辑。
+fn bsdiff_format_apply(
+    old: &[u8],
+    patch: &[u8],
+    decomp: fn(&[u8]) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
     if patch.len() < 32 || &patch[..8] != b"BSDIFF40" {
         return Err(Error::msg("BSDIFF: 非法 magic/头长度"));
     }
@@ -712,11 +748,11 @@ fn bsdiff_apply(old: &[u8], patch: &[u8]) -> Result<Vec<u8>> {
     if end > patch.len() {
         return Err(Error::msg("BSDIFF: 块长度越界"));
     }
-    let ctrl = crate::compress::bzip2::decompress(&patch[p..p + ctrl_size])?;
+    let ctrl = decomp(&patch[p..p + ctrl_size])?;
     p += ctrl_size;
-    let diff = crate::compress::bzip2::decompress(&patch[p..p + diff_size])?;
+    let diff = decomp(&patch[p..p + diff_size])?;
     p += diff_size;
-    let extra = crate::compress::bzip2::decompress(&patch[p..])?;
+    let extra = decomp(&patch[p..])?;
 
     let mut out = Vec::with_capacity(new_size.min(1 << 26));
     let mut cp = 0usize;
@@ -760,6 +796,17 @@ fn bsdiff_apply(old: &[u8], patch: &[u8]) -> Result<Vec<u8>> {
         )));
     }
     Ok(out)
+}
+
+/// 应用 BSDIFF40 补丁（ctrl/diff/extra 用 bzip2 压缩）。
+fn bsdiff_apply(old: &[u8], patch: &[u8]) -> Result<Vec<u8>> {
+    bsdiff_format_apply(old, patch, crate::compress::bzip2::decompress)
+}
+
+/// 应用 PUFFDIFF 补丁：BSDIFF40 结构，但 ctrl/diff/extra 用 raw DEFLATE 压缩
+/// （update_engine 的 puffdiff 格式）。
+fn puffdiff_apply(old: &[u8], patch: &[u8]) -> Result<Vec<u8>> {
+    bsdiff_format_apply(old, patch, crate::compress::deflate::inflate)
 }
 
 // ---- 单测 -----------------------------------------------------------------
@@ -1030,6 +1077,96 @@ mod tests {
         out
     }
 
+    /// 构造 PUFFDIFF 补丁：BSDIFF40 结构，ctrl/diff/extra 用 raw DEFLATE 压缩。
+    /// old="AAAABBBB" → new="ZZZZXXXX"（与 bsdiff_patch 同一逻辑）。
+    fn puffdiff_patch() -> Vec<u8> {
+        // off_tin：固定 8 字节小端 i64（diff_len=4, extra_len=4, seek=0）
+        let mut ctrl_raw = Vec::new();
+        ctrl_raw.extend_from_slice(&4i64.to_le_bytes());
+        ctrl_raw.extend_from_slice(&4i64.to_le_bytes());
+        ctrl_raw.extend_from_slice(&0i64.to_le_bytes());
+        let diff_raw = [0x19u8; 4];
+        let extra_raw = *b"XXXX";
+        let ctrl = crate::compress::deflate::deflate_compress(&ctrl_raw);
+        let diff = crate::compress::deflate::deflate_compress(&diff_raw);
+        let extra = crate::compress::deflate::deflate_compress(&extra_raw);
+        let mut out = Vec::new();
+        out.extend_from_slice(b"BSDIFF40");
+        out.extend_from_slice(&(ctrl.len() as i64).to_be_bytes());
+        out.extend_from_slice(&(diff.len() as i64).to_be_bytes());
+        out.extend_from_slice(&(8i64).to_be_bytes()); // new_size
+        out.extend_from_slice(&ctrl);
+        out.extend_from_slice(&diff);
+        out.extend_from_slice(&extra);
+        out
+    }
+
+    #[test]
+    fn puffdiff_apply_standard_patch() {
+        let patch = puffdiff_patch();
+        let out = puffdiff_apply(b"AAAABBBB", &patch).unwrap();
+        assert_eq!(&out, b"ZZZZXXXX");
+        // 损坏 magic 应报错
+        let mut bad = patch.clone();
+        bad[0] = 0;
+        assert!(puffdiff_apply(b"AAAABBBB", &bad).is_err());
+    }
+
+    /// 交叉验证：由 Python zlib（raw deflate, wbits=-15）独立生成的 PUFFDIFF 补丁。
+    /// old="AAAABBBB" → new="ZZZZXXXX"，证明我们的 inflate 与 AOSP 格式互通。
+    #[test]
+    fn puffdiff_apply_python_generated_vector() {
+        let patch: &[u8] = &[
+            0x42, 0x53, 0x44, 0x49, 0x46, 0x46, 0x34, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x08, 0x63, 0x61, 0x80, 0x00, 0x16, 0x06, 0x54, 0x00, 0x00, 0x93,
+            0x94, 0x94, 0x94, 0x04, 0x00, 0x8b, 0x88, 0x88, 0x88, 0x00, 0x00,
+        ];
+        let out = puffdiff_apply(b"AAAABBBB", patch).unwrap();
+        assert_eq!(&out, b"ZZZZXXXX");
+    }
+
+    #[test]
+    fn incremental_puffdiff() {
+        let patch = puffdiff_patch();
+        let seed = b"AAAABBBB";
+        let mut ext = Vec::new();
+        ext.extend(vi(1, 0));
+        ext.extend(vi(2, 2)); // 2 blocks × 4B = 8B
+        // op1: REPLACE seed 到 [0..8]
+        let mut op1 = Vec::new();
+        op1.extend(vi(1, 0)); // REPLACE
+        op1.extend(vi(2, 0)); // data_offset = 0（blob 起始为 seed）
+        op1.extend(vi(3, 8)); // data_length
+        op1.extend(ld(6, &ext));
+        // op2: PUFFDIFF，源取 target [0..8]，写到 [0..8]
+        let mut op2 = Vec::new();
+        op2.extend(vi(1, 9)); // PUFFDIFF
+        op2.extend(vi(2, 8)); // data_offset = 8（patch 尾随 seed）
+        op2.extend(vi(3, patch.len() as u64));
+        op2.extend(ld(4, &ext)); // src_extents
+        op2.extend(ld(6, &ext)); // dst_extents
+        let pinfo = vi(2, 8);
+        let mut pu = ld(1, b"system");
+        pu.extend(ld(7, &pinfo));
+        pu.extend(ld(8, &op1));
+        pu.extend(ld(8, &op2));
+        let mut m = vi(3, 4); // block_size = 4
+        m.extend(ld(13, &pu));
+        let mut img = Vec::new();
+        img.extend_from_slice(PAYLOAD_MAGIC);
+        img.extend_from_slice(&2u64.to_be_bytes());
+        img.extend_from_slice(&(m.len() as u64).to_be_bytes());
+        img.extend_from_slice(&0u32.to_be_bytes()); // signature_size
+        img.extend_from_slice(&m);
+        img.extend_from_slice(seed);
+        img.extend_from_slice(&patch);
+        let mut io = crate::io::MemImage::new(img);
+        let p = Payload::parse(&mut io).unwrap();
+        let got = p.extract_incremental(&mut io, "system", None).unwrap();
+        assert_eq!(&got, b"ZZZZXXXX");
+    }
+
     #[test]
     fn incremental_bsdiff_and_source_bsdiff() {
         let old = b"AAAABBBB".to_vec();
@@ -1039,7 +1176,9 @@ mod tests {
         let img = make_bsdiff_payload(5); // SOURCE_BSDIFF
         let mut io = crate::io::MemImage::new(img);
         let p = Payload::parse(&mut io).unwrap();
-        let got = p.extract_incremental(&mut io, "system", Some(&old)).unwrap();
+        let got = p
+            .extract_incremental(&mut io, "system", Some(&old))
+            .unwrap();
         assert_eq!(&got, b"ZZZZXXXX");
         // 缺旧分区 → 明确报错
         let img = make_bsdiff_payload(5);
@@ -1056,14 +1195,18 @@ mod tests {
         let img = make_incremental_payload(2, 0, 2);
         let mut io = crate::io::MemImage::new(img);
         let p = Payload::parse(&mut io).unwrap();
-        let got = p.extract_incremental(&mut io, "system", Some(&old)).unwrap();
+        let got = p
+            .extract_incremental(&mut io, "system", Some(&old))
+            .unwrap();
         assert_eq!(&got, b"AAAABBBBAAAADDDD");
 
         // SOURCE_COPY：旧分区 block3 → 新分区 block0
         let img = make_incremental_payload(4, 3, 0);
         let mut io = crate::io::MemImage::new(img);
         let p = Payload::parse(&mut io).unwrap();
-        let got = p.extract_incremental(&mut io, "system", Some(&old)).unwrap();
+        let got = p
+            .extract_incremental(&mut io, "system", Some(&old))
+            .unwrap();
         assert_eq!(&got, b"DDDDBBBBCCCCDDDD");
 
         // 缺旧分区时 SOURCE_COPY 必须明确报错

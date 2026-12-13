@@ -171,9 +171,7 @@ pub fn decompress_frame(data: &[u8]) -> Result<Vec<u8>> {
         if p + BLOCK_HEADER_SIZE > data.len() {
             return Err(Error::msg("zstd Block_Header 截断"));
         }
-        let bh = data[p] as u64
-            | (data[p + 1] as u64) << 8
-            | (data[p + 2] as u64) << 16;
+        let bh = data[p] as u64 | (data[p + 1] as u64) << 8 | (data[p + 2] as u64) << 16;
         p += BLOCK_HEADER_SIZE;
         last = bh & 1 != 0;
         let btype = BlockType::from_bits((bh >> 1) & 0x3);
@@ -202,7 +200,10 @@ pub fn decompress_frame(data: &[u8]) -> Result<Vec<u8>> {
                 }
                 let (new_huff, new_tables, new_offsets) =
                     super::zstd_block::decompress_compressed_block(
-                        &data[p..p + bsize], &huff, tables.as_ref(), offsets.clone(),
+                        &data[p..p + bsize],
+                        &huff,
+                        tables.as_ref(),
+                        offsets.clone(),
                         &mut out,
                     )?;
                 huff = new_huff;
@@ -246,7 +247,7 @@ pub fn decompress_frame(data: &[u8]) -> Result<Vec<u8>> {
 ///
 /// 用途：boot zstd ramdisk 重打包——原实现遇到 zstd ramdisk 直接报错，
 /// 现在至少能产出任何 zstd 实现都可解的标准流（体积不降，重复数据用 RLE）。
-/// 真正的 Huffman/FSE 压缩块解码由 [`crate::compress::zstd_block`] 负责。
+/// 真正的 Huffman/FSE 压缩块解码由 `zstd_block` 模块负责。
 pub fn compress(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len() + data.len() / 1024 + 32);
     out.extend_from_slice(&ZSTD_MAGIC.to_le_bytes());
@@ -312,9 +313,7 @@ mod tests {
     fn magic_and_header_parse() {
         // short_L1: 28 b5 2f fd 20 15 a9 00 ...
         // FHD=0x20 -> single_segment=1, FCS flag=0 -> 1 字节 FCS=21。
-        let data: Vec<u8> = vec![
-            0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x15, 0xA9, 0x00, 0x00,
-        ];
+        let data: Vec<u8> = vec![0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x15, 0xA9, 0x00, 0x00];
         let f = ZstdFrame::parse(&data).unwrap();
         assert_eq!(f.frame_content_size, Some(21));
         assert!(f.single_segment);
@@ -326,7 +325,9 @@ mod tests {
     fn compress_roundtrip_sizes() {
         // 覆盖 FCS 字段的三种编码（1B / 2B / 4B）与空帧。
         for len in [0usize, 1, 10, 255, 256, 1000, 65_535, 65_536, 300_000] {
-            let data: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37) & 0xFF) as u8).collect();
+            let data: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(37) & 0xFF) as u8)
+                .collect();
             let z = compress(&data).unwrap();
             assert_eq!(z[0..4], [0x28, 0xB5, 0x2F, 0xFD], "magic len={len}");
             let back = decompress(&z).unwrap_or_else(|e| panic!("len={len} 解压失败: {e}"));
@@ -391,6 +392,23 @@ mod tests {
         d.push(b'X');
         let out = decompress(&d).unwrap();
         assert_eq!(out, b"XXXXXXXXXX");
+    }
+
+    #[test]
+    fn huffman_fse_weights_skewed_distribution() {
+        // 回归测试（静默错误止血）：Python zstandard 生成的偏斜分布样本。
+        // 走 Huffman 压缩 literals + FSE 压缩权重路径，权重数组含大量中间 0，
+        // 且隐含权重写在 oSize。旧实现两个 bug：FSE 循环用 remaining()==0 提前退出
+        // 漏解尾部 0-bit 符号；隐含权重写到 last+1 而非 oSize。修复前此向量必失败。
+        let comp = include_bytes!("../../tests/fixtures/zstd/huff_fse_o60.zst");
+        let expected = include_bytes!("../../tests/fixtures/zstd/huff_fse_o60.plain");
+        let got = decompress(comp).unwrap_or_else(|e| panic!("解压失败: {e}"));
+        assert_eq!(got.len(), expected.len(), "长度不一致");
+        assert_eq!(
+            &got[..],
+            &expected[..],
+            "内容错位（Huffman FSE 权重 bug 回归）"
+        );
     }
 
     #[test]

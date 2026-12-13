@@ -171,8 +171,7 @@ pub fn parse(buf: &[u8]) -> Result<Vec<CpioEntry>> {
         let hx = |off: usize| -> Result<u32> {
             let s = &buf[pos + off..pos + off + 8];
             let text = std::str::from_utf8(s).map_err(|_| Error::msg("cpio: 头字段非 ASCII"))?;
-            u32::from_str_radix(text, 16)
-                .map_err(|_| Error::msg("cpio: 头字段非法十六进制"))
+            u32::from_str_radix(text, 16).map_err(|_| Error::msg("cpio: 头字段非法十六进制"))
         };
 
         let ino = hx(6)?;
@@ -190,7 +189,10 @@ pub fn parse(buf: &[u8]) -> Result<Vec<CpioEntry>> {
         let check = hx(102)?;
 
         if namesize == 0 || namesize > 4096 {
-            return Err(Error::msg(format!("cpio: namesize 异常 {namesize} @{}", pos)));
+            return Err(Error::msg(format!(
+                "cpio: namesize 异常 {namesize} @{}",
+                pos
+            )));
         }
         let name_start = pos + 110;
         let name_end = name_start

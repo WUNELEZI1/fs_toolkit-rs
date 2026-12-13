@@ -21,7 +21,9 @@ fn verify(img: &[u8], label: &str) {
     assert_eq!(EXP_HUGE.len(), 262144, "{label} 源文件大小");
     let mut mem = MemImage::new(img);
     let mut r = ErofsReader::open(&mut mem).unwrap_or_else(|e| panic!("{label} open: {e}"));
-    let data = r.read("huge.txt").unwrap_or_else(|e| panic!("{label} read: {e}"));
+    let data = r
+        .read("huge.txt")
+        .unwrap_or_else(|e| panic!("{label} read: {e}"));
     assert_eq!(data.len(), EXP_HUGE.len(), "{label} 解压长度");
     assert_eq!(data, EXP_HUGE, "{label} 内容字节不一致");
 }

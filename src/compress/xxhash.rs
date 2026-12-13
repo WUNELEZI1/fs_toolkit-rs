@@ -9,7 +9,9 @@ const P5: u64 = 0x27D4_EB2F_1656_67C5;
 
 #[inline]
 fn round(acc: u64, input: u64) -> u64 {
-    acc.wrapping_add(input.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1)
+    acc.wrapping_add(input.wrapping_mul(P2))
+        .rotate_left(31)
+        .wrapping_mul(P1)
 }
 
 /// XXH64 64bit 摘要。
@@ -24,12 +26,22 @@ pub fn xxh64(data: &[u8]) -> u64 {
         let mut v4 = 0u64.wrapping_sub(P1);
         while p + 32 <= data.len() {
             v1 = round(v1, u64::from_le_bytes(data[p..p + 8].try_into().unwrap()));
-            v2 = round(v2, u64::from_le_bytes(data[p + 8..p + 16].try_into().unwrap()));
-            v3 = round(v3, u64::from_le_bytes(data[p + 16..p + 24].try_into().unwrap()));
-            v4 = round(v4, u64::from_le_bytes(data[p + 24..p + 32].try_into().unwrap()));
+            v2 = round(
+                v2,
+                u64::from_le_bytes(data[p + 8..p + 16].try_into().unwrap()),
+            );
+            v3 = round(
+                v3,
+                u64::from_le_bytes(data[p + 16..p + 24].try_into().unwrap()),
+            );
+            v4 = round(
+                v4,
+                u64::from_le_bytes(data[p + 24..p + 32].try_into().unwrap()),
+            );
             p += 32;
         }
-        h = v1.rotate_left(1)
+        h = v1
+            .rotate_left(1)
             .wrapping_add(v2.rotate_left(7))
             .wrapping_add(v3.rotate_left(12))
             .wrapping_add(v4.rotate_left(18));
@@ -101,9 +113,18 @@ pub fn xxh32(data: &[u8]) -> u32 {
         let mut v4 = 0u32.wrapping_sub(P1_32);
         while p + 16 <= len {
             v1 = round32(v1, u32::from_le_bytes(data[p..p + 4].try_into().unwrap()));
-            v2 = round32(v2, u32::from_le_bytes(data[p + 4..p + 8].try_into().unwrap()));
-            v3 = round32(v3, u32::from_le_bytes(data[p + 8..p + 12].try_into().unwrap()));
-            v4 = round32(v4, u32::from_le_bytes(data[p + 12..p + 16].try_into().unwrap()));
+            v2 = round32(
+                v2,
+                u32::from_le_bytes(data[p + 4..p + 8].try_into().unwrap()),
+            );
+            v3 = round32(
+                v3,
+                u32::from_le_bytes(data[p + 8..p + 12].try_into().unwrap()),
+            );
+            v4 = round32(
+                v4,
+                u32::from_le_bytes(data[p + 12..p + 16].try_into().unwrap()),
+            );
             p += 16;
         }
         h = v1
@@ -144,6 +165,9 @@ mod tests {
         assert_eq!(xxh64(b""), 0xEF46_DB37_51D8_E999);
         assert_eq!(xxh64(b"hello"), 0x26C7_827D_889F_6DA3);
         assert_eq!(xxh64(b"a"), 0xD24E_C4F1_A98C_6E5B);
-        assert_eq!(xxh64(b"0123456789abcdef0123456789abcdef"), 0x642A_9495_8E71_E6C5);
+        assert_eq!(
+            xxh64(b"0123456789abcdef0123456789abcdef"),
+            0x642A_9495_8E71_E6C5
+        );
     }
 }

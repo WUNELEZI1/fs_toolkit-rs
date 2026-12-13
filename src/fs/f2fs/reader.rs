@@ -93,10 +93,17 @@ impl<'a> F2fsReader<'a> {
             return Err(Error::msg(format!("f2fs magic 不匹配: 0x{magic:08X}")));
         }
         let cp = u32::from_le_bytes(d[SB_CP_BLKADDR..SB_CP_BLKADDR + 4].try_into().unwrap()) as u64;
-        let nat = u32::from_le_bytes(d[SB_NAT_BLKADDR..SB_NAT_BLKADDR + 4].try_into().unwrap()) as u64;
-        let main = u32::from_le_bytes(d[SB_MAIN_BLKADDR..SB_MAIN_BLKADDR + 4].try_into().unwrap()) as u64;
+        let nat =
+            u32::from_le_bytes(d[SB_NAT_BLKADDR..SB_NAT_BLKADDR + 4].try_into().unwrap()) as u64;
+        let main =
+            u32::from_le_bytes(d[SB_MAIN_BLKADDR..SB_MAIN_BLKADDR + 4].try_into().unwrap()) as u64;
         let root = u32::from_le_bytes(d[SB_ROOT_INO..SB_ROOT_INO + 4].try_into().unwrap());
-        Ok(Superblock { cp_blkaddr: cp, nat_blkaddr: nat, main_blkaddr: main, root_ino: root })
+        Ok(Superblock {
+            cp_blkaddr: cp,
+            nat_blkaddr: nat,
+            main_blkaddr: main,
+            root_ino: root,
+        })
     }
 
     fn read_block(&mut self, blk: u64) -> Result<Vec<u8>> {
@@ -108,8 +115,16 @@ impl<'a> F2fsReader<'a> {
     fn active_checkpoint(&mut self) -> Result<Vec<u8>> {
         let a = self.read_block(self.sb.cp_blkaddr)?;
         let b = self.read_block(self.sb.cp_blkaddr + BLOCKS_PER_SEG as u64)?;
-        let va = if a.len() >= 8 { u64::from_le_bytes(a[CP_VERSION..CP_VERSION + 8].try_into().unwrap()) } else { 0 };
-        let vb = if b.len() >= 8 { u64::from_le_bytes(b[CP_VERSION..CP_VERSION + 8].try_into().unwrap()) } else { 0 };
+        let va = if a.len() >= 8 {
+            u64::from_le_bytes(a[CP_VERSION..CP_VERSION + 8].try_into().unwrap())
+        } else {
+            0
+        };
+        let vb = if b.len() >= 8 {
+            u64::from_le_bytes(b[CP_VERSION..CP_VERSION + 8].try_into().unwrap())
+        } else {
+            0
+        };
         Ok(if vb > va { b } else { a })
     }
 
@@ -162,7 +177,16 @@ impl<'a> F2fsReader<'a> {
             let off = INODE_I_NID + i * 4;
             *v = u32::from_le_bytes(d[off..off + 4].try_into().unwrap());
         }
-        Ok(Inode { nid, mode, uid, gid, size, addrs, i_nids, block: blk })
+        Ok(Inode {
+            nid,
+            mode,
+            uid,
+            gid,
+            size,
+            addrs,
+            i_nids,
+            block: blk,
+        })
     }
 
     /// 读一个间接 node block 的 addr/nid 数组（块首开始，footer 在 0xFE8）。
@@ -281,7 +305,11 @@ impl<'a> F2fsReader<'a> {
     }
 
     fn read_dir_data(&mut self, inode: &Inode) -> Result<Vec<u8>> {
-        let blk = inode.addrs.first().copied().ok_or_else(|| Error::msg("目录无数据块"))?;
+        let blk = inode
+            .addrs
+            .first()
+            .copied()
+            .ok_or_else(|| Error::msg("目录无数据块"))?;
         self.read_block(blk as u64)
     }
 
@@ -299,7 +327,8 @@ impl<'a> F2fsReader<'a> {
             }
             let eoff = DENTRY_ENTRIES + slot * DENTRY_ENTRY_SIZE;
             let ino = u32::from_le_bytes(data[eoff + 4..eoff + 8].try_into().unwrap());
-            let name_len = u16::from_le_bytes(data[eoff + 8..eoff + 10].try_into().unwrap()) as usize;
+            let name_len =
+                u16::from_le_bytes(data[eoff + 8..eoff + 10].try_into().unwrap()) as usize;
             let ftype = data[eoff + 10];
             if name_len == 0 || name_len > 255 {
                 slot += 1;
@@ -351,7 +380,9 @@ impl<'a> F2fsReader<'a> {
             let inode = self.read_inode(current)?;
             let data = self.read_dir_data(&inode)?;
             let entries = self.parse_dentry(&data, &inode)?;
-            let found = entries.iter().find(|(n, _, _)| n.as_slice() == seg.as_bytes())
+            let found = entries
+                .iter()
+                .find(|(n, _, _)| n.as_slice() == seg.as_bytes())
                 .ok_or_else(|| Error::msg(format!("f2fs 路径未找到: {path} ({seg})")))?;
             current = found.1;
         }
@@ -400,7 +431,9 @@ impl<'a> F2fsReader<'a> {
 }
 
 impl FsReader for F2fsReader<'_> {
-    fn list(&mut self, path: &str) -> Result<Vec<Entry>> { self.list_inner(path) }
+    fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
+        self.list_inner(path)
+    }
     fn walk(&mut self) -> Result<Vec<Entry>> {
         let mut out = Vec::new();
         self.walk_inner("", &mut out)?;
@@ -424,7 +457,9 @@ impl FsReader for F2fsReader<'_> {
         // f2fs xattr 存于独立 xattr node（i_xattr_nid），本 reader 暂不解析，返回 None
         Ok(None)
     }
-    fn kind(&self) -> &'static str { "f2fs" }
+    fn kind(&self) -> &'static str {
+        "f2fs"
+    }
 }
 
 #[cfg(test)]
