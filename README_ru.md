@@ -108,7 +108,7 @@ cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
 cargo check --target x86_64-pc-windows-msvc
 ```
 
-Можно использовать скрипты: `./scripts/check.sh` (Unix) / `python scripts/check.py` (кроссплатформенно).
+Скрипты проверки: `./scripts/check.sh` (Unix), `python scripts/check.py` (кроссплатформенно: `--only` / `--skip` / `--report` / `--cli-smoke`), `.\scripts\check.ps1` (Windows PowerShell). Артефакты релиза проверяются через `.\scripts\verify-release.ps1 -Path .\artifacts -CheckContents`.
 
 Декодеры проверяются внешними авторитетными инструментами, а не на самосогласованных фикстурах: Python `zlib` / `bz2` / `lzma` / `zstandard` / `xxhash`, `openssl` + `cryptography`, GNU cpio, `erofs-utils`, payload по AOSP proto и Python `zipfile`. См. `tests/*_external.rs` и `tests/fixtures/`.
 

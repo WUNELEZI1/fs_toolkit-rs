@@ -114,7 +114,7 @@ cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
 cargo check --target x86_64-pc-windows-msvc
 ```
 
-Or use the helper: `./scripts/check.sh` (Unix) / `python scripts/check.py` (cross-platform).
+Verification helpers: `./scripts/check.sh` (Unix), `python scripts/check.py` (cross-platform: `--only` / `--skip` / `--report` / `--cli-smoke`), `.\scripts\check.ps1` (Windows PowerShell). Release artifacts can be checked with `.\scripts\verify-release.ps1 -Path .\artifacts -CheckContents`.
 
 Decoders are cross-verified against authoritative external tools rather than self-consistent fixtures: Python `zlib` / `bz2` / `lzma` / `zstandard` / `xxhash`, `openssl` + `cryptography`, GNU cpio, `erofs-utils`, AOSP-proto-generated payloads and Python `zipfile`. See `tests/*_external.rs` and `tests/fixtures/`.
 

@@ -13,8 +13,9 @@ Thanks for your interest in fs-toolkit-rs.
 Run the full verification suite:
 
 ```bash
-./scripts/check.sh          # Unix
-python scripts/check.py     # Windows / cross-platform
+./scripts/check.sh              # Unix
+python scripts/check.py         # cross-platform (--only/--skip/--report/--cli-smoke)
+.\scripts\check.ps1            # Windows PowerShell
 ```
 
 This checks formatting, tests, clippy (`-D warnings`), rustdoc (`-D warnings`) and the Windows target build.

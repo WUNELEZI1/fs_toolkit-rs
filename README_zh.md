@@ -108,7 +108,7 @@ cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
 cargo check --target x86_64-pc-windows-msvc
 ```
 
-也可用辅助脚本：`./scripts/check.sh`（Unix）/ `python scripts/check.py`（跨平台）。
+验证脚本：`./scripts/check.sh`（Unix）、`python scripts/check.py`（跨平台，支持 `--only` / `--skip` / `--report` / `--cli-smoke`）、`.\scripts\check.ps1`（Windows PowerShell）。Release 附件可用 `.\scripts\verify-release.ps1 -Path .\artifacts -CheckContents` 校验。
 
 所有解码器均用外部权威工具交叉验证，不依赖自圆其说：Python `zlib` / `bz2` / `lzma` / `zstandard` / `xxhash`、`openssl` + `cryptography`、GNU cpio、`erofs-utils`、按 AOSP proto 生成的 payload 与 Python `zipfile`。见 `tests/*_external.rs` 与 `tests/fixtures/`。
 
