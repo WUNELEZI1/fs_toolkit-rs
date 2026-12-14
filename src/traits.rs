@@ -1,11 +1,11 @@
-//! 统一文件系统抽象：读 / 写 / 擦 / 扩展属性。
-//! 三套 FS（ext4/f2fs/erofs）实现同一组 trait，注入流程不绑定具体格式。
+//! Unified filesystem abstraction: read / write / erase / extended attributes.
+//! All three filesystems (ext4/f2fs/erofs) implement the same set of traits, so injection workflows are not tied to a specific format.
 
 use std::collections::BTreeMap;
 
 use crate::error::{Error, Result};
 
-/// 目录项类型。
+/// Directory entry type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
     File,
@@ -19,7 +19,7 @@ pub enum EntryKind {
 }
 
 impl EntryKind {
-    /// 由 POSIX mode 推导类型。
+    /// Derive the type from the POSIX mode.
     pub fn from_mode(mode: u16) -> Self {
         match mode & 0xF000 {
             0x8000 => Self::File,
@@ -34,29 +34,29 @@ impl EntryKind {
     }
 }
 
-/// 一个文件系统条目（读侧产出 / 写侧消费）。
+/// A filesystem entry (produced by the read side / consumed by the write side).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
-    /// 名称（不含路径）。**仅供展示**：fscrypt 加密目录里文件名是任意二进制，
-    /// 此处为 `from_utf8_lossy` 的结果，不可用于定位。
+    /// Name (without path). **For display only**: in an fscrypt-encrypted directory, filenames are arbitrary binary data,
+    /// and this is the result of `from_utf8_lossy`; it cannot be used for locating.
     pub name: String,
-    /// 名称的**原始字节**（目录项 `d_name` / dentry name 原样）。
-    /// fscrypt 场景下这是 CTS 密文的输入，定位文件必须用它而非 `name`。
+    /// The **raw bytes** of the name (directory entry `d_name` / dentry name verbatim).
+    /// In the fscrypt case this is the input to the CTS ciphertext; it, rather than `name`, must be used to locate a file.
     pub name_raw: Vec<u8>,
-    /// 根相对路径，例如 `system/build.prop`。根为 `""`。
+    /// Root-relative path, e.g., `system/build.prop`. The root is `""`.
     pub path: String,
     pub kind: EntryKind,
     pub size: u64,
-    /// 完整 st_mode（含类型位 + 权限位）。
+    /// The full st_mode (including type bits + permission bits).
     pub mode: u16,
     pub uid: u32,
     pub gid: u32,
     pub mtime: i64,
-    /// inode 号（若格式有）。
+    /// Inode number (if the format has one).
     pub inode: u64,
-    /// 符号链接目标（仅 Symlink）。
+    /// Symlink target (only for Symlink).
     pub symlink_target: Option<String>,
-    /// 扩展属性（security.selinux 等）。
+    /// Extended attributes (security.selinux, etc.).
     pub xattrs: BTreeMap<String, Vec<u8>>,
 }
 
@@ -79,12 +79,12 @@ impl Entry {
         }
     }
 
-    /// 取名称的原始字节（fscrypt CTS 密文输入）。
+    /// Get the raw bytes of the name (input to fscrypt CTS ciphertext).
     pub fn raw_name(&self) -> &[u8] {
         &self.name_raw
     }
 
-    /// 取 security.selinux（去掉末尾 NUL）。
+    /// Get security.selinux (with the trailing NUL removed).
     pub fn selinux(&self) -> Option<&[u8]> {
         self.xattrs
             .get("security.selinux")
@@ -92,91 +92,103 @@ impl Entry {
     }
 }
 
-/// 一个文件数据单元：`(逻辑块号, 字节内容, 是否为零填充)`。
+/// A file data unit: `(logical block number, byte content, whether it is zero-filled)`.
 ///
-/// 零填充单元 = 稀疏文件的洞（hole）或 ext4 未初始化 extent（unwritten）；
-/// 调用方应直接跳过解密。
+/// A zero-filled unit = a sparse file hole or an ext4 unwritten extent;
+/// the caller should skip decryption for it directly.
 pub type DataUnit = (u64, Vec<u8>, bool);
 
-/// 只读文件系统接口。
+/// Read-only filesystem interface.
 pub trait FsReader {
-    /// 列出目录直接子项。
+    /// List direct children of a directory.
     fn list(&mut self, path: &str) -> Result<Vec<Entry>>;
-    /// 递归列出全部条目（不含根）。
+    /// Recursively list all entries (excluding the root).
     fn walk(&mut self) -> Result<Vec<Entry>>;
-    /// 读文件原始字节。
+    /// Read the raw bytes of a file.
     fn read(&mut self, path: &str) -> Result<Vec<u8>>;
-    /// 查询单个条目元数据。
+    /// Query the metadata of a single entry.
     fn stat(&mut self, path: &str) -> Result<Entry>;
-    /// 读取指定扩展属性。
+    /// Read a specified extended attribute.
     fn xattr(&mut self, path: &str, name: &str) -> Result<Option<Vec<u8>>>;
-    /// 文件系统类型名。
+    /// Filesystem type name.
     fn kind(&self) -> &'static str;
 
-    // ── 按 inode 寻址的扩展 API ────────────────────────────────────────────
+    // ── extended API for inode-based addressing ────────────────────────────
     //
-    // 用途：fscrypt（FBE）加密目录里文件名是**任意二进制**，无法用 `String`
-    // 路径表达；这些 API 绕开路径解析，把磁盘原始字节交给调用方，
-    // 由调用方（mtkclient-rs）负责 CTS/XTS/HKDF 等密码学。
+    // Purpose: in an fscrypt (FBE) encrypted directory, filenames are **arbitrary binary data** and cannot be expressed with a `String`
+    // path; these APIs bypass path resolution and hand the raw on-disk bytes to the caller,
+    // who is responsible for CTS/XTS/HKDF and other cryptography (mtkclient-rs).
     //
-    // 默认实现返回「不支持」，各文件系统按需覆盖。
+    // The default implementation returns "unsupported"; each filesystem overrides it as needed.
 
-    /// 按 inode 取目录项的原始名字节（fscrypt CTS 密文的输入）。
+    /// Get the raw name bytes of a directory entry by inode (input to fscrypt CTS ciphertext).
     fn raw_name(&mut self, _ino: u64) -> Result<Vec<u8>> {
-        Err(Error::msg("该文件系统不支持按 inode 取原始文件名"))
+        Err(Error::msg(
+            "this filesystem does not support getting raw filenames by inode",
+        ))
     }
 
-    /// 按 inode 取扩展属性（绕开密文路径）。
+    /// Get extended attributes by inode (bypassing encrypted paths).
     fn xattr_by_inode(&mut self, _ino: u64, _name: &str) -> Result<Option<Vec<u8>>> {
-        Err(Error::msg("该文件系统不支持按 inode 取 xattr"))
+        Err(Error::msg(
+            "this filesystem does not support getting xattrs by inode",
+        ))
     }
 
-    /// 按 inode 读文件原始内容（fscrypt 内容 XTS 的密文输入）。
+    /// Read the raw file content by inode (input to fscrypt content XTS ciphertext).
     fn read_by_inode(&mut self, _ino: u64) -> Result<Vec<u8>> {
-        Err(Error::msg("该文件系统不支持按 inode 读内容"))
+        Err(Error::msg(
+            "this filesystem does not support reading content by inode",
+        ))
     }
 
-    /// 按 inode 取**完整**的 fscrypt policy context 原始字节。
+    /// Get the **complete** raw bytes of the fscrypt policy context by inode.
     ///
-    /// 返回 v1（28 字节）或 v2（40 字节）policy context，调用方据此解析
+    /// Returns a v1 (28-byte) or v2 (40-byte) policy context, from which the caller parses it;
     /// contents_mode / filenames_mode / flags / master_key_identifier / nonce。
-    /// 只给 nonce 无法选 key、无法判断 `IV_INO_LBLK_64/32`。
+    /// only having the nonce cannot select a key or determine `IV_INO_LBLK_64/32`.
     fn fscrypt_context_by_inode(&mut self, _ino: u64) -> Result<Option<Vec<u8>>> {
-        Err(Error::msg("该文件系统不支持按 inode 取 fscrypt context"))
+        Err(Error::msg(
+            "this filesystem does not support getting the fscrypt context by inode",
+        ))
     }
 
-    /// 文件系统 UUID（ext4 超块 `s_uuid`）。
+    /// Filesystem UUID (ext4 superblock `s_uuid`).
     ///
-    /// `IV_INO_LBLK_64` / `IV_INO_LBLK_32` 的 per-mode key 派生需要它：
+    /// It is required for per-mode key derivation of `IV_INO_LBLK_64` / `IV_INO_LBLK_32`:
     /// HKDF info = `mode_num(1) || fs_uuid(16)`。
     fn fs_uuid(&mut self) -> Result<[u8; 16]> {
-        Err(Error::msg("该文件系统不支持取 fs_uuid"))
+        Err(Error::msg(
+            "this filesystem does not support getting fs_uuid",
+        ))
     }
 
-    /// 按 inode 读文件数据，并按**逻辑块号**返回数据单元。
+    /// Read file data by inode and return data units keyed by **logical block number**.
     ///
-    /// 返回 `(lblk, bytes, is_zero)` 序列，按 `lblk` 升序：
-    /// - `lblk` 是逻辑块号（ext4 `ee_block`），供 fscrypt 的
-    ///   `IV_INO_LBLK_32/64` 派生 IV；
-    /// - `is_zero=true` 表示该单元是空洞（hole）或未初始化（unwritten），
-    ///   `bytes` 为等长零填充，调用方应对其直接跳过解密。
+    /// Returns a sequence of `(lblk, bytes, is_zero)` in ascending `lblk` order:
+    /// - `lblk` is the logical block number (ext4 `ee_block`), used by fscrypt to
+    ///   derive the IV for `IV_INO_LBLK_32/64`;
+    /// - `is_zero=true` means the unit is a hole or an unwritten extent,
+    ///   and `bytes` is an equal-length zero fill, for which the caller should skip decryption directly.
     fn read_inode_data_units(&mut self, _ino: u64) -> Result<Vec<DataUnit>> {
-        Err(Error::msg("该文件系统不支持按 inode 取数据单元"))
+        Err(Error::msg(
+            "this filesystem does not support getting data units by inode",
+        ))
     }
 }
 
-/// 写侧输入节点：路径 + 内容来源。
+/// Write-side input node: path + content source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
-    /// 字节内容。
+    /// Byte content.
     Inline(Vec<u8>),
-    /// 从宿主文件读取（避免整树驻留内存）。
+    /// Read from a host file (avoiding keeping the whole tree resident in memory).
     HostFile(std::path::PathBuf),
-    /// 空（目录 / 符号链接）。
+    /// Empty (directory / symlink).
     None,
 }
 
-/// 写侧节点。
+/// Write-side node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
     pub entry: Entry,
@@ -220,74 +232,86 @@ impl Node {
     }
 }
 
-/// 只写文件系统接口（从节点树构建镜像）。
+/// Write-only filesystem interface (build an image from a node tree).
 pub trait FsWriter {
-    /// 把节点树写入 `out`，目标分区总大小 `total_size`。
+    /// Write the node tree into `out`, with a target partition total size of `total_size`.
     fn build(
         &mut self,
         nodes: &[Node],
         total_size: u64,
         out: &mut dyn std::io::Write,
     ) -> Result<()>;
-    /// 文件系统类型名。
+    /// Filesystem type name.
     fn kind(&self) -> &'static str;
 
-    // ── 按 inode 寻址的扩展 API ────────────────────────────────────────────
+    // ── extended API for inode-based addressing ────────────────────────────
     //
-    // 用途：fscrypt（FBE）加密目录里文件名是**任意二进制**，无法用 `String`
-    // 路径表达；这些 API 绕开路径解析，把磁盘原始字节交给调用方，
-    // 由调用方（mtkclient-rs）负责 CTS/XTS/HKDF 等密码学。
+    // Purpose: in an fscrypt (FBE) encrypted directory, filenames are **arbitrary binary data** and cannot be expressed with a `String`
+    // path; these APIs bypass path resolution and hand the raw on-disk bytes to the caller,
+    // who is responsible for CTS/XTS/HKDF and other cryptography (mtkclient-rs).
     //
-    // 默认实现返回「不支持」，各文件系统按需覆盖。
+    // The default implementation returns "unsupported"; each filesystem overrides it as needed.
 
-    /// 按 inode 取目录项的原始名字节（fscrypt CTS 密文的输入）。
+    /// Get the raw name bytes of a directory entry by inode (input to fscrypt CTS ciphertext).
     fn raw_name(&mut self, _ino: u64) -> Result<Vec<u8>> {
-        Err(Error::msg("该文件系统不支持按 inode 取原始文件名"))
+        Err(Error::msg(
+            "this filesystem does not support getting raw filenames by inode",
+        ))
     }
 
-    /// 按 inode 取扩展属性（绕开密文路径）。
+    /// Get extended attributes by inode (bypassing encrypted paths).
     fn xattr_by_inode(&mut self, _ino: u64, _name: &str) -> Result<Option<Vec<u8>>> {
-        Err(Error::msg("该文件系统不支持按 inode 取 xattr"))
+        Err(Error::msg(
+            "this filesystem does not support getting xattrs by inode",
+        ))
     }
 
-    /// 按 inode 读文件原始内容（fscrypt 内容 XTS 的密文输入）。
+    /// Read the raw file content by inode (input to fscrypt content XTS ciphertext).
     fn read_by_inode(&mut self, _ino: u64) -> Result<Vec<u8>> {
-        Err(Error::msg("该文件系统不支持按 inode 读内容"))
+        Err(Error::msg(
+            "this filesystem does not support reading content by inode",
+        ))
     }
 
-    /// 按 inode 取**完整**的 fscrypt policy context 原始字节。
+    /// Get the **complete** raw bytes of the fscrypt policy context by inode.
     ///
-    /// 返回 v1（28 字节）或 v2（40 字节）policy context，调用方据此解析
+    /// Returns a v1 (28-byte) or v2 (40-byte) policy context, from which the caller parses it;
     /// contents_mode / filenames_mode / flags / master_key_identifier / nonce。
-    /// 只给 nonce 无法选 key、无法判断 `IV_INO_LBLK_64/32`。
+    /// only having the nonce cannot select a key or determine `IV_INO_LBLK_64/32`.
     fn fscrypt_context_by_inode(&mut self, _ino: u64) -> Result<Option<Vec<u8>>> {
-        Err(Error::msg("该文件系统不支持按 inode 取 fscrypt context"))
+        Err(Error::msg(
+            "this filesystem does not support getting the fscrypt context by inode",
+        ))
     }
 
-    /// 文件系统 UUID（ext4 超块 `s_uuid`）。
+    /// Filesystem UUID (ext4 superblock `s_uuid`).
     ///
-    /// `IV_INO_LBLK_64` / `IV_INO_LBLK_32` 的 per-mode key 派生需要它：
+    /// It is required for per-mode key derivation of `IV_INO_LBLK_64` / `IV_INO_LBLK_32`:
     /// HKDF info = `mode_num(1) || fs_uuid(16)`。
     fn fs_uuid(&mut self) -> Result<[u8; 16]> {
-        Err(Error::msg("该文件系统不支持取 fs_uuid"))
+        Err(Error::msg(
+            "this filesystem does not support getting fs_uuid",
+        ))
     }
 
-    /// 按 inode 读文件数据，并按**逻辑块号**返回数据单元。
+    /// Read file data by inode and return data units keyed by **logical block number**.
     ///
-    /// 返回 `(lblk, bytes, is_zero)` 序列，按 `lblk` 升序：
-    /// - `lblk` 是逻辑块号（ext4 `ee_block`），供 fscrypt 的
-    ///   `IV_INO_LBLK_32/64` 派生 IV；
-    /// - `is_zero=true` 表示该单元是空洞（hole）或未初始化（unwritten），
-    ///   `bytes` 为等长零填充，调用方应对其直接跳过解密。
+    /// Returns a sequence of `(lblk, bytes, is_zero)` in ascending `lblk` order:
+    /// - `lblk` is the logical block number (ext4 `ee_block`), used by fscrypt to
+    ///   derive the IV for `IV_INO_LBLK_32/64`;
+    /// - `is_zero=true` means the unit is a hole or an unwritten extent,
+    ///   and `bytes` is an equal-length zero fill, for which the caller should skip decryption directly.
     fn read_inode_data_units(&mut self, _ino: u64) -> Result<Vec<DataUnit>> {
-        Err(Error::msg("该文件系统不支持按 inode 取数据单元"))
+        Err(Error::msg(
+            "this filesystem does not support getting data units by inode",
+        ))
     }
 }
 
-/// 擦除 / 格式化接口。
+/// Erase / format interface.
 pub trait FsEraser {
-    /// 格式化出空镜像并写入 `out`。
+    /// Format an empty image and write it into `out`.
     fn format(&mut self, total_size: u64, out: &mut dyn std::io::Write) -> Result<()>;
-    /// 类型名。
+    /// Type name.
     fn kind(&self) -> &'static str;
 }

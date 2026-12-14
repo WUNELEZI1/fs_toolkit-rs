@@ -1,4 +1,4 @@
-//! erofs 文件系统（AOSP 新版 system 分区）：只读解析 + 从节点树构建。
+//! erofs filesystem (newer AOSP system partition): read-only parsing + build from a node tree.
 
 pub mod reader;
 pub mod writer;

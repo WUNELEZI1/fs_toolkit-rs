@@ -1,18 +1,18 @@
-//! erofs 只读解析器（AOSP 新版 Android system 分区常用）。
+//! erofs read-only parser (common in newer AOSP Android system partitions).
 //!
-//! on-disk 结构对齐 Linux `include/linux/erofs_fs.h`：
+//! On-disk structures align with Linux `include/linux/erofs_fs.h`:
 //! - superblock @ 0x400，magic=0xE0F5E1E2
-//! - inode 由 nid 索引，位于 meta_blkaddr 区；compact=32B / extended=64B
+//! - inodes indexed by nid, located in the meta_blkaddr area; compact=32B / extended=64B
 //! - i_format: bit0=version(0 compact/1 extended), bit1..3=datalayout
 //!   (0=plain, 1=compressed legacy, 2=inline, 3=compressed)
-//! - 目录项 erofs_dirent(12B) + 名字区（nameoff 相对目录数据起点）
-//! - xattr：内联在 inode 头部 + 共享 xattr 区；index 6 = security.*
+//! - directory entries erofs_dirent(12B) + name area (nameoff relative to the directory data start)
+//! - xattr: inline in the inode header + shared xattr area; index 6 = security.*
 //!
-//! 文件内容：plain/inline 完整支持；legacy 压缩(LZ4)按 cluster 解压；
-//! 现代压缩(layout 3 / compact index)支持 HEAD1/PLAIN + deflate/lz4，
-//! 单 pcluster（含 big_pcluster），真实 mkfs.erofs -zdeflate 镜像回归通过。
-//! 限制：packed inode / fragment / interlaced、extent index（EXTENTS）明确报错。
-//! 零依赖、随机读、不整包加载。
+//! file contents: plain/inline fully supported; legacy compression (LZ4) decompressed per cluster;
+//! modern compression (layout 3 / compact index) supports HEAD1/PLAIN + deflate/lz4,
+//! single pcluster (including big_pcluster), verified against real mkfs.erofs -zdeflate images.
+//! limitations: packed inode / fragment / interlaced, extent index (EXTENTS) report clear errors.
+//! Zero-dependency, random access, no whole-image load.
 
 use std::collections::BTreeMap;
 
@@ -21,14 +21,14 @@ use crate::error::{Error, Result};
 use crate::io::RandomRead;
 use crate::traits::{Entry, EntryKind, FsReader};
 
-/// erofs 目录项：(展示名, 原始名字节, inode, 文件类型)
+/// erofs directory entry: (display name, raw name bytes, inode, file type)
 type DirEntry = (String, Vec<u8>, u64, u8);
 
 const EROFS_MAGIC: u32 = 0xE0F5_E1E2;
 const SUPER_OFFSET: u64 = 1024;
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // inos/xattr_blkaddr 预留给共享 xattr 区
+#[allow(dead_code)] // inos/xattr_blkaddr reserved for the shared xattr area
 struct Superblock {
     block_size: u64,
     blkszbits: u8,
@@ -37,14 +37,14 @@ struct Superblock {
     meta_blkaddr: u64,
     xattr_blkaddr: u64,
     feature_incompat: u32,
-    /// superblock 可用的压缩算法位图（Z_EROFS_COMPRESSION_*）。
+    /// bitmap of compression algorithms available to the superblock (Z_EROFS_COMPRESSION_*).
     available_compr_algs: u16,
-    /// fragment 数据使用的 packed inode（0 表示无 fragment 特性）。
+    /// the packed inode holding fragment data (0 means no fragment feature).
     packed_nid: u64,
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // nlink/raw 预留
+#[allow(dead_code)] // nlink/raw reserved
 struct Inode {
     nid: u64,
     mode: u16,
@@ -55,38 +55,38 @@ struct Inode {
     version: u8, // 0 compact, 1 extended
     datalayout: u8,
     xattr_icount: u16,
-    /// compact/extended 的 i_u 联合（plain=blkaddr, compressed=compressed_blocks）
+    /// the i_u union for compact/extended (plain=blkaddr, compressed=compressed_blocks)
     iu: u32,
-    /// compressed inode 的完整块数：iu(low) | (i_nb.blocks_hi << 32)。
+    /// full block count of a compressed inode: iu(low) | (i_nb.blocks_hi << 32).
     compressed_blocks: u64,
     raw: Vec<u8>,
 }
 
-/// 单个 lcn 的解码结果（多 lcluster 引擎）。
+/// decode result for a single lcn (multi-lcluster engine).
 #[derive(Debug, Clone, Copy)]
 struct LCluster {
     typ: u8,           // 0=PLAIN 1=HEAD1 2=NONHEAD 3=HEAD2
-    clusterofs: usize, // HEAD 内数据起点；NONHEAD 为 1<<lclusterbits
-    pblk: u32,         // HEAD 的物理块号
-    cblkcnt: u32,      // 由 CBLKCNT 解析出的压缩块数（0=未指定）
+    clusterofs: usize, // data start within HEAD; NONHEAD is 1<<lclusterbits
+    pblk: u32,         // physical block number of HEAD
+    cblkcnt: u32,      // compressed block count parsed from CBLKCNT (0=unspecified)
 }
 
-/// fragment 信息：数据的存放方式。
+/// fragment info: how data is stored.
 #[derive(Debug, Clone, Copy)]
 enum Fragment {
-    /// 无 fragment，按常规解压。
+    /// no fragment, decompress normally.
     None,
-    /// 整文件存放在 packed inode，值为 packed 内偏移。
+    /// the whole file is stored in the packed inode; value is the offset within packed.
     Whole(u64),
-    /// 仅尾部 pcluster 在 packed inode，值为 packed 内偏移。
+    /// only the tail pcluster is in the packed inode; value is the offset within packed.
     Tail(u64),
 }
 
-/// erofs 只读读取器。
+/// erofs read-only reader.
 pub struct ErofsReader<'a> {
     io: &'a mut dyn RandomRead,
     sb: Superblock,
-    /// packed inode 解压后的完整数据（fragment 文件从此切片），惰性加载。
+    /// the full decompressed data of the packed inode (fragment files are sliced from here), loaded lazily.
     packed_cache: Option<Vec<u8>>,
 }
 
@@ -100,29 +100,29 @@ impl<'a> ErofsReader<'a> {
         })
     }
 
-    /// 按 nid 直接读取 inode 数据（调试用：可导出 packed inode 等无路径节点）。
+    /// read inode data directly by nid (for debugging: export packed inodes and other pathless nodes).
     pub fn read_nid(&mut self, nid: u64) -> Result<Vec<u8>> {
         let inode = self.read_inode(nid)?;
         self.read_file_data(&inode)
     }
 
     fn read_super(io: &mut dyn RandomRead) -> Result<Superblock> {
-        // 先读头部 128B 拿 magic / feature_compat / blkszbits。
+        // first read the 128B header to get magic / feature_compat / blkszbits.
         let head = io.read_at(SUPER_OFFSET, 128)?;
         if head.len() < 0x56 {
-            return Err(Error::msg("erofs superblock 短读"));
+            return Err(Error::msg("erofs superblock short read"));
         }
         let magic = u32::from_le_bytes(head[0..4].try_into().unwrap());
         if magic != EROFS_MAGIC {
-            return Err(Error::msg(format!("erofs magic 不匹配: 0x{magic:08X}")));
+            return Err(Error::msg(format!("erofs magic mismatch: 0x{magic:08X}")));
         }
         let blkszbits = head[12];
         if !(9..=20).contains(&blkszbits) {
-            return Err(Error::msg(format!("erofs blkszbits 非法: {blkszbits}")));
+            return Err(Error::msg(format!("erofs blkszbits invalid: {blkszbits}")));
         }
         let block_size = 1u64 << blkszbits;
 
-        // feature_compat bit0 = SB_CHKSUM：CRC32C 覆盖 1024..block_end（block_size-1024 字节）。
+        // feature_compat bit0 = SB_CHKSUM: CRC32C covers 1024..block_end (block_size-1024 bytes).
         let feature_compat = u32::from_le_bytes(head[8..12].try_into().unwrap());
         if feature_compat & 1 != 0 {
             let checksum_len = block_size - SUPER_OFFSET;
@@ -133,7 +133,7 @@ impl<'a> ErofsReader<'a> {
             let actual = crate::compress::crc32c::update(u32::MAX, &zeroed);
             if actual != expected {
                 return Err(Error::msg(format!(
-                    "erofs superblock checksum 错误（实际 0x{actual:08X}，应为 0x{expected:08X}）"
+                    "erofs superblock checksum error (actual 0x{actual:08X}, expected 0x{expected:08X})"
                 )));
             }
         }
@@ -144,7 +144,7 @@ impl<'a> ErofsReader<'a> {
         let xattr_blkaddr = u32::from_le_bytes(head[44..48].try_into().unwrap()) as u64;
         let feature_incompat = u32::from_le_bytes(head[0x50..0x54].try_into().unwrap());
         let available_compr_algs = u16::from_le_bytes(head[0x54..0x56].try_into().unwrap());
-        // packed_nid @ 0x60（96）：fragment 特性下指向存放 fragment 数据的 packed inode。
+        // packed_nid @ 0x60 (96): with the fragment feature, points to the packed inode holding fragment data.
         let packed_nid = u64::from_le_bytes(head[0x60..0x68].try_into().unwrap());
         Ok(Superblock {
             block_size,
@@ -159,20 +159,20 @@ impl<'a> ErofsReader<'a> {
         })
     }
 
-    /// 按 nid 定位 inode 物理偏移并读取。
+    /// Locate an inode's physical offset by nid and read it.
     fn read_inode(&mut self, nid: u64) -> Result<Inode> {
-        // 先按 compact(32B) 计算；version 位会决定实际大小，但 inode 起点只依赖 nid 与每块 inode 数。
-        // erofs: inode 按固定 slots 排列，nid 从 0 开始；每块可放 block_size/32 个 compact inode。
-        // extended inode 占 2 个 slot（64B），起点仍按 slot*32 对齐。
+        // compute as compact(32B) first; the version bit determines the actual size, but the inode start depends only on nid and inodes-per-block.
+        // erofs: inodes are laid out in fixed slots, nid starts at 0; each block holds block_size/32 compact inodes.
+        // an extended inode occupies 2 slots (64B), but its start is still aligned to slot*32.
         let slot_size = 32u64;
         let per_block = self.sb.block_size / slot_size;
         let blk = self.sb.meta_blkaddr + nid / per_block;
         let off = (nid % per_block) * slot_size;
         let abs = blk * self.sb.block_size + off;
-        // 先读 32 字节拿 i_format 判断 version
+        // read 32 bytes first to get i_format and determine the version.
         let head = self.io.read_at(abs, 32)?;
         if head.len() < 32 {
-            return Err(Error::msg(format!("erofs inode {nid} 短读")));
+            return Err(Error::msg(format!("erofs inode {nid} short read")));
         }
         let format = u16::from_le_bytes([head[0], head[1]]);
         let version = (format & 1) as u8;
@@ -201,8 +201,8 @@ impl<'a> ErofsReader<'a> {
             let gid = u32::from_le_bytes(raw[28..32].try_into().unwrap());
             (size, uid, gid, iu)
         };
-        // EROFS_I_NLINK_1_BIT(bit4)：非目录 compact inode 置位时 nlink 隐含为 1，
-        // i_nb 解释为 blocks_hi；未置位时 i_nb 是实际 nlink。
+        // EROFS_I_NLINK_1_BIT(bit4): when set on a non-directory compact inode, nlink is implicitly 1,
+        // and i_nb is interpreted as blocks_hi; when unset, i_nb is the actual nlink.
         let nlink_1_bit = format & (1 << 4) != 0;
         let nb = u16::from_le_bytes(raw[6..8].try_into().unwrap());
         let nlink = if version == 0 {
@@ -214,8 +214,8 @@ impl<'a> ErofsReader<'a> {
         } else {
             u32::from_le_bytes(raw[52..56].try_into().unwrap()) as u16
         };
-        // compressed inode 块数 = iu(low) | (i_nb.blocks_hi << 32)，
-        // 仅当 i_format bit4 置位时 i_nb 才是 blocks_hi，否则块数就是 iu。
+        // compressed inode block count = iu(low) | (i_nb.blocks_hi << 32),
+        // i_nb is blocks_hi only when i_format bit4 is set; otherwise the count is just iu.
         let compressed_blocks = if datalayout == 3 {
             if nlink_1_bit && version == 0 {
                 iu as u64 | ((nb as u64) << 32)
@@ -246,18 +246,18 @@ impl<'a> ErofsReader<'a> {
             .read_at(blkaddr * self.sb.block_size, self.sb.block_size)
     }
 
-    /// 解析 inode 的 `z_erofs_map_header`（紧邻 inode 元数据之后，8 字节）。
+    /// Parse an inode's `z_erofs_map_header` (immediately after inode metadata, 8 bytes).
     ///
-    /// - header 最高位为 1 → 整文件存放在 packed inode，其余 63 位为偏移；
-    /// - `h_advise` bit5（FRAGMENT_PCLUSTER）→ 仅尾部 pcluster 在 packed inode，
-    ///   偏移取 `h_fragmentoff`（header 低 32 位）。
+    /// - top bit of the header is 1 -> the whole file is in the packed inode, remaining 63 bits are the offset;
+    /// - `h_advise` bit5 (FRAGMENT_PCLUSTER) -> only the tail pcluster is in the packed inode,
+    ///   offset taken from `h_fragmentoff` (low 32 bits of header).
     fn fragment_info(&mut self, inode: &Inode) -> Result<Fragment> {
         let hdr_off = self.inode_abs_offset(inode)
             + self.inode_ondisk_size(inode) as u64
             + self.inline_xattr_bytes(inode) as u64;
         let raw = self.io.read_at(hdr_off, 8)?;
         if raw.len() != 8 {
-            return Err(Error::msg("erofs map header 短读"));
+            return Err(Error::msg("erofs map header short read"));
         }
         let v = u64::from_le_bytes(raw[..8].try_into().unwrap());
         if v >> 63 != 0 {
@@ -266,44 +266,45 @@ impl<'a> ErofsReader<'a> {
         let advise = u16::from_le_bytes([raw[4], raw[5]]);
         const FRAGMENT_PCLUSTER: u16 = 0x0020;
         if advise & FRAGMENT_PCLUSTER != 0 {
-            // compact index（layout3）下 fragmentoff 为 32 位；
-            // full index（layout1）的高 32 位来自 m.pblk，真机极少见，这里按 32 位处理。
+            // under compact index (layout3) fragmentoff is 32 bits;
+            // under full index (layout1) the high 32 bits come from m.pblk, very rare on real devices, handled here as 32 bits.
             let frag_off = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as u64;
             return Ok(Fragment::Tail(frag_off));
         }
         Ok(Fragment::None)
     }
 
-    /// inode 在镜像内的绝对字节偏移。
+    /// the inode's absolute byte offset within the image.
     fn inode_abs_offset(&self, inode: &Inode) -> u64 {
         let per_block = self.sb.block_size / 32;
         let blk = self.sb.meta_blkaddr + inode.nid / per_block;
         blk * self.sb.block_size + (inode.nid % per_block) * 32
     }
 
-    /// 从 packed inode 的已解压数据中切片得到 fragment 文件内容。
+    /// Slice fragment file contents from the decompressed packed inode data.
     fn read_fragment(&mut self, frag_off: u64, size: usize) -> Result<Vec<u8>> {
         let packed = self.packed_bytes()?;
-        let start = usize::try_from(frag_off).map_err(|_| Error::msg("fragment 偏移溢出"))?;
+        let start =
+            usize::try_from(frag_off).map_err(|_| Error::msg("fragment offset overflow"))?;
         let end = start
             .checked_add(size)
-            .ok_or_else(|| Error::msg("fragment 范围溢出"))?;
+            .ok_or_else(|| Error::msg("fragment range overflow"))?;
         if end > packed.len() {
             return Err(Error::msg(format!(
-                "erofs fragment 越界: off={start} len={size} packed={}",
+                "erofs fragment out of bounds: off={start} len={size} packed={}",
                 packed.len()
             )));
         }
         Ok(packed[start..end].to_vec())
     }
 
-    /// 惰性加载 packed inode 的完整数据（其为普通压缩/flat inode，不会自引用）。
+    /// Lazily load the full data of the packed inode (it is a normal compressed/flat inode, no self-reference).
     fn packed_bytes(&mut self) -> Result<Vec<u8>> {
         if let Some(v) = &self.packed_cache {
             return Ok(v.clone());
         }
         if self.sb.packed_nid == 0 {
-            return Err(Error::msg("erofs fragment: superblock 无 packed_nid"));
+            return Err(Error::msg("erofs fragment: superblock has no packed_nid"));
         }
         let inode = self.read_inode(self.sb.packed_nid)?;
         let data = self.read_file_data(&inode)?;
@@ -311,11 +312,11 @@ impl<'a> ErofsReader<'a> {
         Ok(data)
     }
 
-    /// 读取文件的原始内容。
+    /// Read a file's raw contents.
     fn read_file_data(&mut self, inode: &Inode) -> Result<Vec<u8>> {
         let size = inode.size as usize;
-        // fragment：数据存放在 packed inode。只有压缩布局（1/3）才有 map header；
-        // layout4 的 inode 后紧跟 chunk index 数组，不能按 map header 解析。
+        // fragment: data is stored in the packed inode. Only compressed layouts (1/3) have a map header;
+        // layout4's inode is immediately followed by a chunk index array, cannot be parsed as a map header.
         let mut frag_tail: Option<u64> = None;
         if inode.datalayout == 1 || inode.datalayout == 3 {
             match self.fragment_info(inode)? {
@@ -326,7 +327,7 @@ impl<'a> ErofsReader<'a> {
         }
         match inode.datalayout {
             0 => {
-                // FLAT_PLAIN：i_u.blkaddr 指向数据块起点，连续 nblocks 块（不压缩）
+                // FLAT_PLAIN: i_u.blkaddr points to the data block start, nblocks consecutive blocks (uncompressed)
                 let nblocks = size.div_ceil(self.sb.block_size as usize);
                 let mut out = Vec::with_capacity(size);
                 for b in 0..nblocks {
@@ -337,11 +338,11 @@ impl<'a> ErofsReader<'a> {
                 Ok(out)
             }
             1 => {
-                // COMPRESSED_FULL：现代 full index（有 map_header）用定长 index；
-                // 老式 VLE（无 map_header）回退到 decompressed index。
+                // COMPRESSED_FULL: modern full index (with map_header) uses a fixed-length index;
+                // older VLE (no map_header) falls back to the decompressed index.
                 if frag_tail.is_some() {
                     return Err(Error::msg(
-                        "erofs fragment: full index 的尾部 fragment 暂不支持",
+                        "erofs fragment: tail fragment in full index not yet supported",
                     ));
                 }
                 if self.sb.feature_incompat & 0x1 != 0 {
@@ -351,13 +352,13 @@ impl<'a> ErofsReader<'a> {
                 }
             }
             2 => {
-                // FLAT_INLINE（tailpacking）：前 nblocks-1 个完整块从 i_u.blkaddr
-                // 连续读；不足一块的尾部从 inode 头（含 inline xattr）之后读。
-                // 对齐 erofs-utils data.c: __erofs_map_blocks 的 tailpacking 分支：
+                // FLAT_INLINE (tailpacking): read the first nblocks-1 full blocks from i_u.blkaddr
+                // consecutively; the sub-block tail is read from after the inode header (including inline xattr).
+                // align with erofs-utils data.c: __erofs_map_blocks tailpacking branch:
                 //   pos = (nblocks - 1) * block_size
-                //   la < pos  → pa = blkaddr*block_size + la（主数据区）
+                //   la < pos  -> pa = blkaddr*block_size + la (main data area)
                 //   la >= pos → pa = inode_pos + inode_isize + xattr_isize + blkoff(la)
-                // 小文件 nblocks=1 时主数据区为 0，全部走尾部（旧行为）。
+                // for a small file with nblocks=1 the main data area is 0, everything goes to the tail (old behavior).
                 let bs = self.sb.block_size as usize;
                 let nblocks = size.div_ceil(bs);
                 let main_blocks = nblocks.saturating_sub(1);
@@ -385,21 +386,21 @@ impl<'a> ErofsReader<'a> {
             3 => self.read_compressed_modern(inode, size, frag_tail),
             4 => self.read_chunk_based(inode, size),
             _ => Err(Error::msg(format!(
-                "erofs 未知 datalayout {}",
+                "erofs unknown datalayout {}",
                 inode.datalayout
             ))),
         }
     }
 
-    /// chunk-based 布局（datalayout=4）：文件按固定大小 chunk 切分，每 chunk 映射到
-    /// 独立物理块；blkaddr=0 表示稀疏洞（全零）。
+    /// chunk-based layout (datalayout=4): the file is split into fixed-size chunks, each mapped to
+    /// an independent physical block; blkaddr=0 means a sparse hole (all zeros).
     ///
     /// on-disk（Linux `erofs_fs.h`）：
-    /// - `i_u.chunk_info.format`：低 5 位为 chunkbits **增量**（chunkbits = blkszbits + 值），
-    ///   bit5 = INDEXES。有 INDEXES 时每个 chunk 用 8 字节索引
-    ///   （`startblk_hi/advise:u16, device_id:u16, blkaddr:u32`）；无 INDEXES 时为
-    ///   紧凑的 4 字节 blkaddr 数组。
-    /// - 索引/数组紧跟 inode 元数据（inode_isize + xattr_isize）之后。
+    /// - `i_u.chunk_info.format`: low 5 bits are the chunkbits **increment** (chunkbits = blkszbits + value),
+    ///   bit5 = INDEXES. With INDEXES each chunk uses an 8-byte index
+    ///   (`startblk_hi/advise:u16, device_id:u16, blkaddr:u32`); without INDEXES it is a
+    ///   compact 4-byte blkaddr array.
+    /// - the index/array immediately follows the inode metadata (inode_isize + xattr_isize).
     fn read_chunk_based(&mut self, inode: &Inode, size: usize) -> Result<Vec<u8>> {
         const CHUNK_FORMAT_BLKBITS_MASK: u32 = 0x1F;
         const CHUNK_FORMAT_INDEXES: u32 = 0x20;
@@ -409,16 +410,16 @@ impl<'a> ErofsReader<'a> {
         let chunkbits = blkszbits + (format & CHUNK_FORMAT_BLKBITS_MASK);
         if chunkbits > 30 {
             return Err(Error::msg(format!(
-                "erofs chunk-based: 非法 chunkbits {chunkbits}"
+                "erofs chunk-based: invalid chunkbits {chunkbits}"
             )));
         }
         let chunk_size = 1usize << chunkbits;
         let nchunks = size.div_ceil(chunk_size);
-        // 有 INDEXES → 8 字节索引；否则 4 字节 blkaddr 数组。
+        // with INDEXES -> 8-byte index; otherwise a 4-byte blkaddr array.
         let has_indexes = format & CHUNK_FORMAT_INDEXES != 0;
         let entry_size = if has_indexes { 8u64 } else { 4u64 };
 
-        // 数组起点 = inode 位置 + inode 结构大小 + inline xattr
+        // array start = inode position + inode structure size + inline xattr
         let per_block = self.sb.block_size / 32;
         let ino_off = self.sb.meta_blkaddr * self.sb.block_size
             + (inode.nid / per_block) * self.sb.block_size
@@ -432,7 +433,7 @@ impl<'a> ErofsReader<'a> {
                 .io
                 .read_at(idx_off + (i as u64) * entry_size, entry_size)?;
             if raw.len() != entry_size as usize {
-                return Err(Error::msg("erofs chunk index 短读"));
+                return Err(Error::msg("erofs chunk index short read"));
             }
             let device_id = u16::from_le_bytes([raw[2], raw[3]]);
             let blkaddr = if has_indexes {
@@ -442,19 +443,19 @@ impl<'a> ErofsReader<'a> {
             };
             let take = chunk_size.min(size - i * chunk_size);
             if blkaddr == 0 {
-                // 稀疏洞
+                // sparse hole
                 out.resize(out.len() + take, 0);
                 continue;
             }
             if device_id != 0 {
                 return Err(Error::msg(format!(
-                    "erofs chunk-based: 多设备 chunk（device_id={device_id}）不支持"
+                    "erofs chunk-based: multi-device chunk (device_id={device_id}) not supported"
                 )));
             }
             let pa = blkaddr as u64 * self.sb.block_size;
             let data = self.io.read_at(pa, take as u64)?;
             if data.len() != take {
-                return Err(Error::msg("erofs chunk 数据短读"));
+                return Err(Error::msg("erofs chunk data short read"));
             }
             out.extend_from_slice(&data);
         }
@@ -467,7 +468,7 @@ impl<'a> ErofsReader<'a> {
     }
 
     fn inline_xattr_bytes(&self, inode: &Inode) -> usize {
-        // erofs_xattr_ibody_size = 12 + 4*(icount-1)，icount=0 时为 0。
+        // erofs_xattr_ibody_size = 12 + 4*(icount-1), 0 when icount=0.
         if inode.xattr_icount == 0 {
             0
         } else {
@@ -475,19 +476,19 @@ impl<'a> ErofsReader<'a> {
         }
     }
 
-    // ---- 现代压缩（layout 3 / EROFS_INODE_COMPRESSED_*）----
+    // ---- modern compression (layout 3 / EROFS_INODE_COMPRESSED_*) ----
     //
-    // on-disk：inode 之后（跳过 inline xattr）8 字节 map_header：
+    // on-disk: after the inode (skipping inline xattr) an 8-byte map_header:
     //   h_fragmentoff/extents_lo[0..4], h_advise[4..6], h_algorithmtype[6], h_clusterbits[7]
-    // 之后是 lcluster index。本实现支持 compact index（ADVISE 无 EXTENTS 位）：
-    //   4B-per-record 紧凑编码，decode_compactedbits(lobits, encodebits*i) 得到
+    // then the lcluster index. This implementation supports compact index (ADVISE without EXTENTS bit):
+    //   4B-per-record compact encoding, decode_compactedbits(lobits, encodebits*i) yields
     //   (lo, type)：type 0=PLAIN, 1=HEAD1, 2=NONHEAD, 3=HEAD2。
-    // 每个 HEAD lcluster 的数据在 pblk 指向的物理块，跳过后继 0 padding
-    // （z_erofs_fixup_insize）后为 raw deflate/lz4 流。
-    // 限制：单 lcluster（文件 ≤ cluster size）、无 packed/fragment/interlaced；
-    //       超范围明确报错，不静默给错数据。
+    // the data of each HEAD lcluster at the physical block pointed to by pblk, after skipping trailing 0 padding
+    // (z_erofs_fixup_insize), a raw deflate/lz4 stream.
+    // limitations: single lcluster (file <= cluster size), no packed/fragment/interlaced;
+    //   out-of-range reports a clear error, never silently giving wrong data.
 
-    /// 解析压缩文件的 map_header，返回 (advise, lclusterbits, alg_index)。
+    /// Parse a compressed file's map_header, returning (advise, lclusterbits, alg_index).
     fn z_map_header(&mut self, inode: &Inode) -> Result<(u16, u32, u8)> {
         let per_block = self.sb.block_size / 32;
         let ino_off = self.sb.meta_blkaddr * self.sb.block_size
@@ -498,26 +499,26 @@ impl<'a> ErofsReader<'a> {
         let pos = (header_end + 7) & !7; // round_up(..., 8)
         let d = self.io.read_at(pos, 8)?;
         if d.len() < 8 {
-            return Err(Error::msg("erofs map_header 短读"));
+            return Err(Error::msg("erofs map_header short read"));
         }
         let advise = u16::from_le_bytes([d[4], d[5]]);
         let alg_type = d[6];
         let clusterbits = d[7];
-        // bit7 (packed inode) 不支持
+        // bit7 (packed inode) not supported
         if clusterbits & 0x80 != 0 {
-            return Err(Error::msg("erofs layout3: packed inode 不支持"));
+            return Err(Error::msg("erofs layout3: packed inode not supported"));
         }
         let lclusterbits = self.sb.blkszbits as u32 + (clusterbits & 0xF) as u32;
         Ok((advise, lclusterbits, alg_type & 0xF))
     }
 
-    // ---- 通用多 lcluster 引擎（对齐内核 lib/zmap.c）----
+    // ---- generic multi-lcluster engine (aligned with kernel lib/zmap.c) ----
     //
-    // erofs 压缩文件由若干 logical cluster(lcn) 组成，每 cluster 逻辑长
-    // 1<<lclusterbits。index 记录每个 lcn 的类型：
-    //   PLAIN(0)/HEAD1(1)/HEAD2(3)：新 pcluster 起点，带 clusterofs 与 pblk；
-    //   NONHEAD(2)：属于前面某个 HEAD 的 pcluster，delta[0] 是到 HEAD 的距离。
-    // 一个 pcluster 解压后覆盖若干 lcn（big pcluster 时更多）。
+    // an erofs compressed file consists of several logical clusters (lcn), each with logical length
+    // 1<<lclusterbits. The index records each lcn's type:
+    //   PLAIN(0)/HEAD1(1)/HEAD2(3): start of a new pcluster, with clusterofs and pblk;
+    //   NONHEAD(2): belongs to a preceding HEAD's pcluster, delta[0] is the distance to the HEAD.
+    // one pcluster after decompression covers several lcns (more for big pcluster).
 
     fn decode_compactedbits(lobits: u32, data: &[u8], pos: usize) -> (u32, u8) {
         // get_unaligned_le32(data + pos/8) >> (pos&7)
@@ -525,7 +526,7 @@ impl<'a> ErofsReader<'a> {
         let word = if byte + 4 <= data.len() {
             u32::from_le_bytes(data[byte..byte + 4].try_into().unwrap())
         } else {
-            // 尾部不足 4B 时按 0 补齐（对齐 le32 unaligned 读的语义）
+            // pad with 0 when the tail is shorter than 4B (aligned with le32 unaligned read semantics)
             let mut b = [0u8; 4];
             for (i, &v) in data.get(byte..).unwrap_or(&[]).iter().enumerate().take(4) {
                 b[i] = v;
@@ -538,7 +539,7 @@ impl<'a> ErofsReader<'a> {
         (lo, typ)
     }
 
-    /// 加载 compact index 的第 lcn 条记录。
+    /// Load the lcn-th record of the compact index.
     fn load_compact_lcn(
         &mut self,
         inode: &Inode,
@@ -552,7 +553,7 @@ impl<'a> ErofsReader<'a> {
         let totalidx = (inode.size as usize).div_ceil(1usize << lclusterbits);
         if lcn >= totalidx || lclusterbits > 14 {
             return Err(Error::msg(
-                "erofs compact index: lcn 越界或 lclusterbits 过大",
+                "erofs compact index: lcn out of bounds or lclusterbits too large",
             ));
         }
         let per_block = self.sb.block_size / 32;
@@ -569,7 +570,7 @@ impl<'a> ErofsReader<'a> {
             0
         };
 
-        // 定位 pos / amortizedshift / 有效 lcn
+        // locate pos / amortizedshift / effective lcn
         let mut pos = ebase as usize;
         let mut amortizedshift: u32 = 2;
         let mut lc = lcn;
@@ -592,13 +593,13 @@ impl<'a> ErofsReader<'a> {
             16
         } else {
             return Err(Error::msg(
-                "erofs compact index: amortizedshift/lclusterbits 组合不支持",
+                "erofs compact index: amortizedshift/lclusterbits combo not supported",
             ));
         };
         let packsize = (vcnt << amortizedshift) as usize;
         let lobits = lclusterbits.max(12);
-        // 内核：encodebits = (((vcnt << shift) - 4) * 8) >> ilog2(vcnt)
-        // vcnt 是 2 的幂，ilog2 = trailing_zeros
+        // kernel: encodebits = (((vcnt << shift) - 4) * 8) >> ilog2(vcnt)
+        // vcnt is a power of two, ilog2 = trailing_zeros
         let encodebits = (((vcnt << amortizedshift) - 4) * 8) >> vcnt.trailing_zeros();
 
         let packbase = pos & !(packsize - 1);
@@ -606,7 +607,7 @@ impl<'a> ErofsReader<'a> {
         let idx = (bytes >> amortizedshift) as i32;
         let raw = self.io.read_at(packbase as u64, packsize as u64)?;
         if raw.len() < packsize {
-            return Err(Error::msg("erofs compact index 短读"));
+            return Err(Error::msg("erofs compact index short read"));
         }
         let dec = |j: i32| -> (u32, u8) {
             Self::decode_compactedbits(lobits, &raw, (encodebits as i32 * j) as usize)
@@ -614,10 +615,12 @@ impl<'a> ErofsReader<'a> {
         let (lo, typ) = dec(idx);
 
         if typ == 2 {
-            // NONHEAD：提取 CBLKCNT（第一个 NONHEAD 的 lo 带 big-pcluster 压缩块数）
+            // NONHEAD: extract CBLKCNT (the first NONHEAD's lo carries the big-pcluster compressed block count)
             let cblkcnt = if lo & D0_CBLKCNT != 0 {
                 if advise & BIG_PCLUSTER_1 == 0 {
-                    return Err(Error::msg("erofs compact index: CBLKCNT 但非 big pcluster"));
+                    return Err(Error::msg(
+                        "erofs compact index: CBLKCNT but not a big pcluster",
+                    ));
                 }
                 lo & !D0_CBLKCNT
             } else {
@@ -630,7 +633,7 @@ impl<'a> ErofsReader<'a> {
                 cblkcnt,
             })
         } else {
-            // HEAD：从 pack 末尾 le32 + 回溯 nblk 得 pblk（内核 i 为有符号）
+            // HEAD: get pblk from the trailing le32 + backtracking nblk (kernel i is signed)
             let mut nblk: i32 = if advise & BIG_PCLUSTER_1 != 0 { 0 } else { 1 };
             let mut j = idx;
             while j > 0 {
@@ -644,7 +647,9 @@ impl<'a> ErofsReader<'a> {
                             continue;
                         }
                         if l <= 1 {
-                            return Err(Error::msg("erofs compact index: 非法 big pcluster delta"));
+                            return Err(Error::msg(
+                                "erofs compact index: invalid big pcluster delta",
+                            ));
                         }
                         j -= (l - 2) as i32;
                         continue;
@@ -667,7 +672,7 @@ impl<'a> ErofsReader<'a> {
         }
     }
 
-    /// 解压单个压缩 cluster：从 pblk 起读 compressed_blocks 块，跳 padding，按算法解压。
+    /// Decompress a single compressed cluster: read compressed_blocks blocks from pblk, skip padding, decompress by algorithm.
     fn z_decompress_cluster(&mut self, pblk: u32, blocks: u64, alg: u8) -> Result<Vec<u8>> {
         let n = blocks.max(1) as usize;
         let mut input = Vec::with_capacity(n * self.sb.block_size as usize);
@@ -682,20 +687,20 @@ impl<'a> ErofsReader<'a> {
         match alg {
             // Z_EROFS_COMPRESSION_DEFLATE = 2
             2 => crate::compress::deflate::inflate(src),
-            // Z_EROFS_COMPRESSION_LZ4 = 0：legacy block 格式
+            // Z_EROFS_COMPRESSION_LZ4 = 0: legacy block format
             0 => lz4::decompress(src, 0),
-            // Z_EROFS_COMPRESSION_ZSTD = 3：zstd frame（含 COMPRESSED block）
+            // Z_EROFS_COMPRESSION_ZSTD = 3: zstd frame (including COMPRESSED block)
             3 => crate::compress::zstd::decompress(src),
             _ => Err(Error::msg(format!(
-                "erofs layout3: 压缩算法 {alg} 暂未支持（已支持 deflate=2/lz4=0/zstd=3）"
+                "erofs layout3: compression algorithm {alg} not yet supported (supported: deflate=2/lz4=0/zstd=3)"
             ))),
         }
     }
 
-    /// 现代压缩文件读取：通用多 pcluster 引擎（COMPRESSED_COMPACT）。
+    /// Modern compressed file read: generic multi-pcluster engine (COMPRESSED_COMPACT).
     ///
-    /// 逐 HEAD 遍历：解压每个 pcluster，逐 lcn 扫描定位下一个 HEAD 以确定
-    /// 覆盖的逻辑区间，拼接所有区间。支持单 pcluster 与多 pcluster 大文件。
+    /// Traverse HEAD by HEAD: decompress each pcluster, scan lcn by lcn to locate the next HEAD to determine
+    /// the covered logical range, concatenate all ranges. Supports single and multi-pcluster large files.
     fn read_compressed_modern(
         &mut self,
         inode: &Inode,
@@ -703,14 +708,16 @@ impl<'a> ErofsReader<'a> {
         frag_tail: Option<u64>,
     ) -> Result<Vec<u8>> {
         let (advise, lclusterbits, alg_idx) = self.z_map_header(inode)?;
-        // 算法 id：无 compr_cfgs 时 h_algorithmtype 直接是 Z_EROFS_COMPRESSION_*；
-        // 有 compr_cfgs 时是 ccfg 索引，这里在单算法镜像下由 available_compr_algs 推断。
+        // algorithm id: without compr_cfgs h_algorithmtype is directly Z_EROFS_COMPRESSION_*;
+        // with compr_cfgs it is a ccfg index, inferred here from available_compr_algs for single-algorithm images.
         let alg = if self.sb.feature_incompat & 0x4 == 0 {
             alg_idx
         } else if self.sb.available_compr_algs.count_ones() == 1 {
             self.sb.available_compr_algs.trailing_zeros() as u8
         } else {
-            return Err(Error::msg("erofs layout3: 多算法 compr_cfgs 暂未支持"));
+            return Err(Error::msg(
+                "erofs layout3: multi-algorithm compr_cfgs not yet supported",
+            ));
         };
         let totalidx = size.div_ceil(1usize << lclusterbits);
         const BIG_PCLUSTER_1: u16 = 0x2;
@@ -722,11 +729,11 @@ impl<'a> ErofsReader<'a> {
         while lcn < totalidx {
             let cur = self.load_compact_lcn(inode, advise, lclusterbits, lcn)?;
             if cur.typ == NONHEAD {
-                return Err(Error::msg("erofs compact index: 孤立 NONHEAD lcn"));
+                return Err(Error::msg("erofs compact index: orphan NONHEAD lcn"));
             }
             let map_la = (lcn << lclusterbits) + cur.clusterofs;
 
-            // compressedblks：HEAD1 非 big → 1；否则从下一 lcn 的 CBLKCNT 取
+            // compressedblks: HEAD1 non-big -> 1; otherwise from the next lcn's CBLKCNT
             let mut comp_blks = if cur.typ == HEAD1 && advise & BIG_PCLUSTER_1 == 0 {
                 1u64
             } else {
@@ -739,9 +746,9 @@ impl<'a> ErofsReader<'a> {
                 }
             }
 
-            // 覆盖逻辑长度：逐 lcn 扫描到下一个 HEAD 或 EOF。
-            // （内核用 NONHEAD 的 delta1 跳，但跨 compact pack 边界时 delta1
-            //   只到 pack 末尾；逐 lcn 扫描更稳妥，lcn 数量有限，代价可接受。）
+            // covered logical length: scan lcn by lcn to the next HEAD or EOF.
+            // (the kernel jumps using NONHEAD's delta1, but across compact-pack boundaries delta1
+            //   only reaches the end of the pack; scanning lcn by lcn is more robust, lcn count is finite, cost acceptable.)
             let mut next = lcn + 1;
             let mut covered_end = size;
             while next < totalidx {
@@ -760,21 +767,22 @@ impl<'a> ErofsReader<'a> {
                 break;
             }
 
-            // 尾部 pcluster 打包：最后一个 HEAD（其覆盖区间延伸到文件末尾）的数据不在
-            // 本 pcluster，而在 packed inode 的 fragmentoff 处，长度 = 该 extent 的逻辑长度。
-            // 尾部 extent = 覆盖到文件末尾的那个（内核 FINDTAIL 记录的 tailextent_headlcn），
-            // 与 next 是否越过 totalidx 无关。
+            // tail pcluster packing: the last HEAD's (whose range extends to EOF) data is not in
+            // this pcluster, but at the fragmentoff of the packed inode, length = that extent's logical length.
+            // tail extent = the one covering to EOF (kernel FINDTAIL's tailextent_headlcn),
+            // independent of whether next exceeds totalidx.
             let is_tail = covered_end >= size;
             if let Some(fo) = frag_tail {
                 if is_tail {
                     let packed = self.packed_bytes()?;
-                    let start = usize::try_from(fo).map_err(|_| Error::msg("fragment 偏移溢出"))?;
+                    let start =
+                        usize::try_from(fo).map_err(|_| Error::msg("fragment offset overflow"))?;
                     let end = start
                         .checked_add(covered)
-                        .ok_or_else(|| Error::msg("fragment 范围溢出"))?;
+                        .ok_or_else(|| Error::msg("fragment range overflow"))?;
                     if end > packed.len() {
                         return Err(Error::msg(format!(
-                            "erofs 尾部 fragment 越界: off={start} len={covered} packed={}",
+                            "erofs tail fragment out of bounds: off={start} len={covered} packed={}",
                             packed.len()
                         )));
                     }
@@ -785,11 +793,11 @@ impl<'a> ErofsReader<'a> {
             }
 
             if cur.typ == 0 {
-                // PLAIN HEAD：未压缩数据，直接物理拷贝。起点分两种（内核 zmap.c）：
-                // - SHIFTED（无 INTERLACED 标志）：物理从 pblk*block_size 起，
-                //   逻辑写到 map_la（块内 cofs 处）；
-                // - INTERLACED：物理从 pblk*block_size + clusterofs 起（数据与其它
-                //   pcluster 在块内交错存放）。
+                // PLAIN HEAD: uncompressed data, copied physically. Two cases for the start (kernel zmap.c):
+                // - SHIFTED (no INTERLACED flag): physical starts at pblk*block_size,
+                //   logical written at map_la (cofs within the block);
+                // - INTERLACED: physical starts at pblk*block_size + clusterofs (data interleaved
+                //   with other pclusters within the block).
                 let bs = self.sb.block_size;
                 const ADVISE_INTERLACED: u16 = 0x0010;
                 let shift = if advise & ADVISE_INTERLACED != 0 {
@@ -809,9 +817,9 @@ impl<'a> ErofsReader<'a> {
                     remaining -= n;
                 }
             } else {
-                // 解压输出 decomp[0] 对应 map_la（内核 map.m_la = (lcn<<bits)|clusterofs，
-                // decompress 输出即该处数据）；clusterofs 只用于算 map_la/covered_end，
-                // 不能再对 decomp 二次切片。
+                // decompress output decomp[0] corresponds to map_la (kernel map.m_la = (lcn<<bits)|clusterofs,
+                // decompress output is the data there); clusterofs is only used to compute map_la/covered_end,
+                // it must not be used to slice decomp a second time.
                 let decomp = self.z_decompress_cluster(cur.pblk, comp_blks, alg)?;
                 let take = covered.min(decomp.len());
                 out.extend_from_slice(&decomp[..take]);
@@ -823,31 +831,33 @@ impl<'a> ErofsReader<'a> {
         Ok(out)
     }
 
-    /// COMPRESSED_FULL 现代 full index 读取（erofs feature COMPRESSION bit 置位）。
+    /// COMPRESSED_FULL modern full index read (erofs feature COMPRESSION bit set).
     ///
-    /// index 是定长 8B `z_erofs_lcluster_index`，起点 =
-    /// `round_up(inode_end, 8) + 8(map_header) + 8`，即 map_header 之后再 +8。
-    /// HEAD 记录：di_advise(type), di_clusterofs, di_u.blkaddr；
-    /// 紧随的第一个 NONHEAD 若 d0 带 CBLKCNT(bit11)，低 11 位是 pcluster 压缩块数。
-    /// 单 pcluster（HEAD1 + NONHEAD 链）下，一次解压 HEAD 的 pblk 即可覆盖整个文件。
+    /// The index is a fixed-length 8B `z_erofs_lcluster_index`, start =
+    /// `round_up(inode_end, 8) + 8(map_header) + 8`, i.e. +8 after the map_header.
+    /// HEAD record: di_advise(type), di_clusterofs, di_u.blkaddr;
+    /// the first NONHEAD following it, if d0 carries CBLKCNT(bit11), its low 11 bits are the pcluster's compressed block count.
+    /// With a single pcluster (HEAD1 + NONHEAD chain), one decompression of HEAD's pblk covers the whole file.
     fn read_compressed_full_index(&mut self, inode: &Inode, size: usize) -> Result<Vec<u8>> {
         let (_advise, lclusterbits, alg_idx) = self.z_map_header(inode)?;
         if lclusterbits > 14 {
             return Err(Error::msg(format!(
-                "erofs full index: lclusterbits {lclusterbits} 过大"
+                "erofs full index: lclusterbits {lclusterbits} too large"
             )));
         }
-        // 算法 id：无 compr_cfgs(feature bit2) 时直接是 Z_EROFS_COMPRESSION_*；
-        // 有 compr_cfgs 且单算法时由 available_compr_algs 推断。
+        // algorithm id: without compr_cfgs (feature bit2) directly Z_EROFS_COMPRESSION_*;
+        // with compr_cfgs and a single algorithm, inferred from available_compr_algs.
         let alg = if self.sb.feature_incompat & 0x4 == 0 {
             alg_idx
         } else if self.sb.available_compr_algs.count_ones() == 1 {
             self.sb.available_compr_algs.trailing_zeros() as u8
         } else {
-            return Err(Error::msg("erofs full index: 多算法 compr_cfgs 暂未支持"));
+            return Err(Error::msg(
+                "erofs full index: multi-algorithm compr_cfgs not yet supported",
+            ));
         };
 
-        // map_header 位置（与 z_map_header 一致），full index = +8(map_header)+8
+        // map_header position (same as z_map_header), full index = +8(map_header)+8
         let per_block = self.sb.block_size / 32;
         let ino_off = self.sb.meta_blkaddr * self.sb.block_size
             + (inode.nid / per_block) * self.sb.block_size
@@ -861,7 +871,7 @@ impl<'a> ErofsReader<'a> {
         // lcn0：HEAD
         let d0 = self.io.read_at(idx_base, 8)?;
         if d0.len() < 8 {
-            return Err(Error::msg("erofs full index 短读"));
+            return Err(Error::msg("erofs full index short read"));
         }
         let advise0 = u16::from_le_bytes([d0[0], d0[1]]);
         let typ0 = advise0 & 0x3;
@@ -874,12 +884,12 @@ impl<'a> ErofsReader<'a> {
         const D0_CBLKCNT: u32 = 1 << 11;
         if typ0 != HEAD1 && typ0 != HEAD2 && typ0 != PLAIN {
             return Err(Error::msg(format!(
-                "erofs full index: 首 lcluster type={typ0}（非 HEAD/PLAIN）"
+                "erofs full index: first lcluster type={typ0} (not HEAD/PLAIN)"
             )));
         }
         let pblk = u0;
 
-        // compressedblks：从紧随的 NONHEAD 的 CBLKCNT 读；否则回退 inode 块数。
+        // compressedblks: read from the following NONHEAD's CBLKCNT; otherwise fall back to the inode block count.
         let mut compressed_blks = inode.compressed_blocks.max(1);
         if totalidx > 1 {
             let d1 = self.io.read_at(idx_base + 8, 8)?;
@@ -893,7 +903,7 @@ impl<'a> ErofsReader<'a> {
         }
 
         if typ0 == PLAIN {
-            // PLAIN HEAD：数据未压缩，pblk 起连续 nblocks 块
+            // PLAIN HEAD: data uncompressed, nblocks consecutive blocks from pblk
             let nblocks = size.div_ceil(self.sb.block_size as usize);
             let mut out = Vec::with_capacity(size);
             for b in 0..nblocks {
@@ -905,17 +915,17 @@ impl<'a> ErofsReader<'a> {
 
         let decomp = self.z_decompress_cluster(pblk, compressed_blks, alg)?;
         if clusterofs > decomp.len() {
-            return Err(Error::msg("erofs full index: clusterofs 越界"));
+            return Err(Error::msg("erofs full index: clusterofs out of bounds"));
         }
         let mut out = decomp[clusterofs..].to_vec();
         out.truncate(size);
         Ok(out)
     }
 
-    /// legacy VLE 压缩：compressed_blocks 个压缩块，配 decompressed index 表。
+    /// legacy VLE compression: compressed_blocks compressed blocks, with a decompressed index table.
     fn read_compressed_legacy(&mut self, inode: &Inode, size: usize) -> Result<Vec<u8>> {
         let comp_blocks = inode.iu as usize; // i_u.compressed_blocks
-        // index 表紧跟 inode + inline xattr
+        // the index table immediately follows inode + inline xattr
         let per_block = self.sb.block_size / 32;
         let ino_off = self.sb.meta_blkaddr * self.sb.block_size
             + (inode.nid / per_block) * self.sb.block_size
@@ -932,13 +942,13 @@ impl<'a> ErofsReader<'a> {
             let ctype = advise & 0x3;
             let clusterofs = u16::from_le_bytes([e[2], e[3]]) as usize;
             if ctype == 0 {
-                // literal cluster：blkaddr 直接指向未压缩块
+                // literal cluster: blkaddr points directly to an uncompressed block
                 let blkaddr = u32::from_le_bytes([e[4], e[5], e[6], e[7]]) as u64;
                 let d = self.read_block(blkaddr)?;
                 let start = if c == 0 { clusterofs } else { 0 };
                 out.extend_from_slice(&d[start..]);
             } else {
-                // compressed cluster：blkaddr 指向压缩数据；lz4 解压
+                // compressed cluster: blkaddr points to compressed data; lz4 decompress
                 let blkaddr = u32::from_le_bytes([e[4], e[5], e[6], e[7]]) as u64;
                 let compressed = self.read_block(blkaddr)?;
                 let decomp = lz4::decompress(&compressed, 0)?;
@@ -950,12 +960,12 @@ impl<'a> ErofsReader<'a> {
         Ok(out)
     }
 
-    /// 读取 inode 的 xattr（内联）。
+    /// Read an inode's xattr (inline).
     ///
-    /// i_xattr_icount 是 4 字节单元数而非 entry 个数：
+    /// i_xattr_icount is a count of 4-byte units, not entries:
     /// xattr_isize = 12 + 4*(icount-1)（header 12B + (icount-1)*4）。
-    /// entry 从 header 之后开始，按各自的 e_name_len + e_value_size（4B 对齐）依次遍历，
-    /// 直到 xattr_isize 耗尽。
+    /// entries start after the header, traversed by each e_name_len + e_value_size (4B aligned),
+    /// until xattr_isize is exhausted.
     fn read_xattrs(&mut self, inode: &Inode) -> Result<BTreeMap<String, Vec<u8>>> {
         let mut out = BTreeMap::new();
         if inode.xattr_icount == 0 {
@@ -964,7 +974,7 @@ impl<'a> ErofsReader<'a> {
         let icount = inode.xattr_icount as usize;
         let isize = 12 + 4 * (icount - 1); // erofs_xattr_ibody_size
         if isize <= 12 {
-            return Ok(out); // header-only，无 entry
+            return Ok(out); // header-only, no entries
         }
         let per_block = self.sb.block_size / 32;
         let ino_off = self.sb.meta_blkaddr * self.sb.block_size
@@ -974,7 +984,7 @@ impl<'a> ErofsReader<'a> {
         let xhdr_off = ino_off + inode_bytes as u64;
         let xhdr = self.io.read_at(xhdr_off, 12)?;
         let shared_count = if xhdr.len() > 4 { xhdr[4] as usize } else { 0 };
-        // entry 区起点 = header(12) + shared_count*4
+        // entry area start = header(12) + shared_count*4
         let entries_off = xhdr_off + 12 + (shared_count * 4) as u64;
         let entry_bytes = isize - 12 - shared_count * 4;
         let data = self.io.read_at(entries_off, entry_bytes as u64)?;
@@ -1003,7 +1013,7 @@ impl<'a> ErofsReader<'a> {
                 _ => suffix,
             };
             out.insert(name, data[val_start..end].to_vec());
-            pos = (end + 3) & !3; // 4B 对齐
+            pos = (end + 3) & !3; // 4B alignment
         }
         Ok(())
     }
@@ -1034,10 +1044,10 @@ impl<'a> ErofsReader<'a> {
         Ok(e)
     }
 
-    /// 目录数据：dirent 数组（i_size 字节）+ 其后的名字区。读整块以覆盖 nameoff。
+    /// Directory data: a dirent array (i_size bytes) + the name area after it. Read the whole block to cover nameoff.
     fn read_dir_data(&mut self, inode: &Inode) -> Result<Vec<u8>> {
         if inode.datalayout == 2 {
-            // inline 目录：数据紧跟 inode + inline xattr，i_u 为 INVALID_ADDR。
+            // inline directory: data immediately follows inode + inline xattr, i_u is INVALID_ADDR.
             let per_block = self.sb.block_size / 32;
             let ino_off = self.sb.meta_blkaddr * self.sb.block_size
                 + (inode.nid / per_block) * self.sb.block_size
@@ -1050,9 +1060,9 @@ impl<'a> ErofsReader<'a> {
     }
 
     fn parse_dirents(&mut self, data: &[u8], _dir_size: usize) -> Result<Vec<DirEntry>> {
-        // erofs 规范：dirent 数组紧跟名字区，第一个 dirent 的 nameoff 即名字区起点，
-        // 也等于 dirent 数组字节数（每个 dirent 12B）。i_size 覆盖 dirent+名字区，
-        // 故不能拿 i_size 当 dirent 边界（会把名字区误解析）。
+        // erofs spec: the dirent array is immediately followed by the name area, the first dirent's nameoff is the name area start,
+        // which also equals the dirent array byte count (each dirent 12B). i_size covers dirent+name area,
+        // so i_size cannot be used as the dirent boundary (would misparse the name area).
         let first_nameoff = if data.len() >= 10 {
             u16::from_le_bytes(data[8..10].try_into().unwrap()) as usize
         } else {
@@ -1062,13 +1072,13 @@ impl<'a> ErofsReader<'a> {
             if first_nameoff >= 12 && first_nameoff % 12 == 0 && first_nameoff <= data.len() {
                 first_nameoff
             } else {
-                // 兼容旧布局（nameoff 不指向名字区起点时退化为整块扫描）
+                // compatibility with the old layout (fall back to whole-block scan when nameoff doesn't point to the name area start)
                 data.len().min(4096)
             };
         let mut out = Vec::new();
         let nentries = dirent_bytes.min(data.len()) / 12;
-        // erofs 名字不以 NUL 分隔：每个名字长度 = 下一个 dirent 的 nameoff - 当前 nameoff，
-        // 最后一个名字延伸到目录数据末尾。（plain 布局也可能带 NUL，但差值法通用。）
+        // erofs names are not NUL-separated: each name length = next dirent's nameoff - current nameoff,
+        // the last name extends to the end of directory data. (plain layout may also have NULs, but the difference method is general.)
         for e in 0..nentries {
             let pos = e * 12;
             let nid = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
@@ -1092,14 +1102,14 @@ impl<'a> ErofsReader<'a> {
                 data.len()
             };
             let mut nlen = name_end - nameoff;
-            // plain 布局名字区带 NUL 填充时去掉尾部 NUL。
+            // strip trailing NUL when a plain layout's name area has NUL padding.
             while nlen > 0 && data[nameoff + nlen - 1] == 0 {
                 nlen -= 1;
             }
-            // 保留原始字节（fscrypt 场景下名字是二进制）。
+            // preserve raw bytes (in fscrypt scenarios names are binary).
             let raw = data[nameoff..nameoff + nlen].to_vec();
             let name = String::from_utf8_lossy(&raw).into_owned();
-            // "." / ".." 是目录链接，不作为子项暴露，避免 walk 递归自引用。
+            // "." / ".." are directory links, not exposed as children, to avoid walk recursion self-reference.
             if name != "." && name != ".." {
                 out.push((name, raw, nid, ftype));
             }
@@ -1116,7 +1126,7 @@ impl<'a> ErofsReader<'a> {
             let found = entries
                 .iter()
                 .find(|(n, _, _, _)| n == seg)
-                .ok_or_else(|| Error::msg(format!("erofs 路径未找到: {path} ({seg})")))?;
+                .ok_or_else(|| Error::msg(format!("erofs path not found: {path} ({seg})")))?;
             current = found.2;
         }
         Ok(current)
@@ -1126,7 +1136,7 @@ impl<'a> ErofsReader<'a> {
         let nid = self.resolve_nid(path)?;
         let inode = self.read_inode(nid)?;
         if inode.mode & 0xF000 != 0x4000 {
-            return Err(Error::msg(format!("不是目录: {path}")));
+            return Err(Error::msg(format!("not a directory: {path}")));
         }
         let data = self.read_dir_data(&inode)?;
         let entries = self.parse_dirents(&data, inode.size as usize)?;
@@ -1171,7 +1181,7 @@ impl FsReader for ErofsReader<'_> {
         let nid = self.resolve_nid(path)?;
         let inode = self.read_inode(nid)?;
         if inode.mode & 0xF000 == 0x4000 {
-            return Err(Error::msg(format!("是目录: {path}")));
+            return Err(Error::msg(format!("is a directory: {path}")));
         }
         self.read_file_data(&inode)
     }
@@ -1209,10 +1219,10 @@ mod tests {
         let base = bs;
         img[base..base + 2].copy_from_slice(&0u16.to_le_bytes()); // format: compact, plain
         img[base + 4..base + 6].copy_from_slice(&0x4000u16.to_le_bytes()); // dir mode
-        img[base + 8..base + 12].copy_from_slice(&12u32.to_le_bytes()); // i_size=12 (1个 dirent=12B；name 区不计入)
-        // i_u @16: raw_blkaddr = 2 (目录数据在 block2)
+        img[base + 8..base + 12].copy_from_slice(&12u32.to_le_bytes()); // i_size=12 (1 dirent=12B; name area not counted)
+        // i_u @16: raw_blkaddr = 2 (directory data is in block2)
         img[base + 16..base + 20].copy_from_slice(&2u32.to_le_bytes());
-        // 目录数据 @ block2: 一个 dirent 指向 nid=1, nameoff=12
+        // directory data @ block2: one dirent pointing to nid=1, nameoff=12
         let db = bs * 2;
         img[db..db + 8].copy_from_slice(&1u64.to_le_bytes()); // nid=1
         img[db + 8..db + 10].copy_from_slice(&12u16.to_le_bytes()); // nameoff=12
@@ -1224,7 +1234,7 @@ mod tests {
         img[ib..ib + 2].copy_from_slice(&format.to_le_bytes());
         img[ib + 4..ib + 6].copy_from_slice(&0x8000u16.to_le_bytes()); // reg
         img[ib + 8..ib + 12].copy_from_slice(&5u32.to_le_bytes()); // size=5
-        // inline data 紧跟 inode(32B)，xattr_icount=0 → offset ib+32
+        // inline data immediately follows inode(32B), xattr_icount=0 -> offset ib+32
         img[ib + 32..ib + 37].copy_from_slice(b"HELLO");
         img
     }

@@ -1,7 +1,7 @@
-//! 统一高层 API：其他项目依赖本 crate 的主要入口。
+//! Unified high-level API: the main entry point other crates depend on.
 //!
-//! 目标：几行代码完成「探测 → 读取 → 提取 → 改写 → 写回」，
-//! 不暴露内部 superblock / extent 等实现细节。
+//! Goal: do "detect -> read -> extract -> modify -> write back" in a few lines,
+//! without exposing internal superblock / extent implementation details.
 //!
 //! ```no_run
 //! use fs_toolkit::api::{FsImage, Overlay};
@@ -18,9 +18,9 @@
 //! # Ok::<(), fs_toolkit::Error>(())
 //! ```
 //!
-//! 改写语义：采用 read-modify-rebuild。读出原镜像全部节点，应用 Overlay
-//! （新增/替换/删除/改属性），再用写侧重建成新镜像，未改动节点原样保留。
-//! ext4/f2fs/erofs 均具备从 Node 树重建的写侧；sparse 是容器，需先展开。
+//! Rewrite semantics: read-modify-rebuild. Read all nodes of the source image, apply an Overlay
+//! (add/replace/delete/change attributes), then rebuild a new image with the writer; unchanged nodes are kept as-is.
+//! ext4/f2fs/erofs all support rebuilding from a Node tree on the write side; sparse is a container and must be expanded first.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,15 +28,15 @@ use crate::error::{Error, Result};
 use crate::io::RandomRead;
 use crate::traits::{Content, Entry, EntryKind, FsReader, FsWriter, Node};
 
-/// 支持的镜像/文件系统类型。
+/// Supported image / filesystem types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsKind {
     Ext4,
     F2fs,
     Erofs,
-    /// Android sparse 容器（需先展开为线性镜像再解析其内 FS）。
+    /// Android sparse container (must be expanded to a linear image before parsing the inner FS).
     Sparse,
-    /// 无法识别的类型：`detect` 严格返回 Err，但上层 facade 可用本变体兜底分层提示。
+    /// Unrecognized type: `detect` strictly returns Err, but the upper facade can use this variant for layered fallback hints.
     Unknown,
 }
 
@@ -51,7 +51,7 @@ impl FsKind {
         }
     }
 
-    /// 解析类型 token（大小写不敏感），未知返回 `Unknown` 兜底。
+    /// Parse a type token (case-insensitive); unknown returns `Unknown` as fallback.
     pub fn from_token(s: &str) -> Self {
         match s.to_ascii_lowercase().as_str() {
             "ext4" => FsKind::Ext4,
@@ -62,13 +62,13 @@ impl FsKind {
         }
     }
 
-    /// 是否具备完整写侧（可 commit 改写）。
+    /// Whether a full write side is available (can commit rewrites).
     pub fn writable(&self) -> bool {
         matches!(self, FsKind::Ext4 | FsKind::F2fs | FsKind::Erofs)
     }
 }
 
-/// 探测镜像类型（读取头部 magic，不加载整包）。
+/// Detect image type (read header magic, do not load the entire image).
 pub fn detect(io: &mut dyn RandomRead) -> Result<FsKind> {
     use crate::image::sparse::SPARSE_MAGIC;
 
@@ -89,47 +89,49 @@ pub fn detect(io: &mut dyn RandomRead) -> Result<FsKind> {
             return Ok(FsKind::Erofs);
         }
     }
-    Err(Error::msg("无法识别镜像类型（ext4/f2fs/erofs/sparse）"))
+    Err(Error::msg(
+        "Unrecognized image type (ext4/f2fs/erofs/sparse)",
+    ))
 }
 
-/// 统一镜像 handle。仅保存类型；所有操作按方法借用 IO，避免长期持有可变借用。
+/// Unified image handle. Stores only the type; all operations borrow IO per method, avoiding long-lived mutable borrows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FsImage {
     pub kind: FsKind,
 }
 
 impl FsImage {
-    /// 由已知类型构造。
+    /// Construct from a known type.
     pub fn new(kind: FsKind) -> Self {
         Self { kind }
     }
 
-    /// 自动探测构造。
+    /// Construct via auto-detection.
     pub fn detect(io: &mut dyn RandomRead) -> Result<Self> {
         Ok(Self { kind: detect(io)? })
     }
 
-    /// 列出目录直接子项。
+    /// List direct children of a directory.
     pub fn list(&self, io: &mut dyn RandomRead, path: &str) -> Result<Vec<Entry>> {
         with_reader(self.kind, io, |r| r.list(path))
     }
 
-    /// 递归列出全部条目。
+    /// Recursively list all entries.
     pub fn walk(&self, io: &mut dyn RandomRead) -> Result<Vec<Entry>> {
         with_reader(self.kind, io, |r| r.walk())
     }
 
-    /// 读单个文件内容。
+    /// Read the contents of a single file.
     pub fn read(&self, io: &mut dyn RandomRead, path: &str) -> Result<Vec<u8>> {
         with_reader(self.kind, io, |r| r.read(path))
     }
 
-    /// 查询条目元数据。
+    /// Query entry metadata.
     pub fn stat(&self, io: &mut dyn RandomRead, path: &str) -> Result<Entry> {
         with_reader(self.kind, io, |r| r.stat(path))
     }
 
-    /// 读取指定扩展属性。
+    /// Read a specified extended attribute.
     pub fn xattr(
         &self,
         io: &mut dyn RandomRead,
@@ -139,7 +141,7 @@ impl FsImage {
         with_reader(self.kind, io, |r| r.xattr(path, name))
     }
 
-    /// 把整棵文件系统读成 Node 树（供改写/迁移消费）。
+    /// Read the whole filesystem into a Node tree (for rewrite/migration consumers).
     pub fn read_nodes(&self, io: &mut dyn RandomRead) -> Result<Vec<Node>> {
         let entries = self.walk(io)?;
         let mut nodes = Vec::with_capacity(entries.len());
@@ -153,10 +155,10 @@ impl FsImage {
         Ok(nodes)
     }
 
-    /// 应用 Overlay 并重建镜像写入 `out`。
+    /// Apply an Overlay and rebuild the image into `out`.
     ///
-    /// `total_size` 为目标分区大小（字节）。读取在借用 `io` 的短生命周期内完成，
-    /// 写完即释放，因此 `out` 可以是与 `io` 不同的目标（含新建文件）。
+    /// `total_size` is the target partition size (bytes). Reading finishes within the short borrow of `io`,
+    /// then releases it, so `out` may be a different target than `io` (including a newly created file).
     pub fn commit(
         &self,
         io: &mut dyn RandomRead,
@@ -165,11 +167,13 @@ impl FsImage {
         out: &mut dyn std::io::Write,
     ) -> Result<()> {
         if self.kind == FsKind::Sparse {
-            return Err(Error::msg("sparse 是容器，先展开为线性镜像再 commit"));
+            return Err(Error::msg(
+                "sparse is a container; expand to a linear image before commit",
+            ));
         }
         if !self.kind.writable() {
             return Err(Error::msg(format!(
-                "{} 不支持 commit 改写",
+                "{} does not support commit rewrite",
                 self.kind.as_str()
             )));
         }
@@ -190,26 +194,28 @@ impl FsImage {
                 let mut writer = crate::fs::erofs::ErofsWriter::new();
                 writer.build(&nodes, total_size, out)
             }
-            FsKind::Sparse => Err(Error::msg("sparse 是容器，先展开为线性镜像再 commit")),
-            FsKind::Unknown => Err(Error::msg("未知文件系统类型，无法 commit")),
+            FsKind::Sparse => Err(Error::msg(
+                "sparse is a container; expand to a linear image before commit",
+            )),
+            FsKind::Unknown => Err(Error::msg("Unknown filesystem type; cannot commit")),
         }
     }
 }
 
-/// 对镜像的增量修改集合。
+/// The set of incremental modifications to an image.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Overlay {
-    /// 新增或替换的文件内容：路径 → 字节。
+    /// File contents to add or replace: path -> bytes.
     puts: BTreeMap<String, Vec<u8>>,
-    /// 删除的路径。
+    /// Paths to delete.
     deletes: BTreeSet<String>,
-    /// 覆盖已有条目的元数据（mode/uid/gid/selinux）。
+    /// Metadata overrides for existing entries (mode/uid/gid/selinux).
     attrs: BTreeMap<String, AttrPatch>,
-    /// 需要创建的目录（避免 put 深层路径时父目录缺失）。
+    /// Directories to create (avoid missing parents when putting deep paths).
     mkdirs: BTreeSet<String>,
 }
 
-/// 元数据补丁。None 表示不改动该字段。
+/// Metadata patch. None means leave that field unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AttrPatch {
     pub mode: Option<u16>,
@@ -223,31 +229,31 @@ impl Overlay {
         Self::default()
     }
 
-    /// 新增/替换一个文件。
+    /// Add/replace a file.
     pub fn put(&mut self, path: impl Into<String>, data: Vec<u8>) -> &mut Self {
         self.puts.insert(normalize(path.into()), data);
         self
     }
 
-    /// 删除一个路径（含其下子树由 writer 重建时自然消失）。
+    /// Delete a path (its subtree naturally disappears when the writer rebuilds).
     pub fn delete(&mut self, path: impl Into<String>) -> &mut Self {
         self.deletes.insert(normalize(path.into()));
         self
     }
 
-    /// 创建一个目录。
+    /// Create a directory.
     pub fn mkdir(&mut self, path: impl Into<String>) -> &mut Self {
         self.mkdirs.insert(normalize(path.into()));
         self
     }
 
-    /// 给路径打元数据补丁（文件/目录/符号链接均可）。
+    /// Apply a metadata patch to a path (file/directory/symlink are all allowed).
     pub fn attr(&mut self, path: impl Into<String>, patch: AttrPatch) -> &mut Self {
         self.attrs.insert(normalize(path.into()), patch);
         self
     }
 
-    /// 读取当前修改集合（调试/审计用）。
+    /// Read the current modification set (for debugging/auditing).
     pub fn summary(&self) -> (usize, usize, usize, usize) {
         (
             self.puts.len(),
@@ -257,11 +263,11 @@ impl Overlay {
         )
     }
 
-    /// 应用到节点树。
+    /// Apply to the node tree.
     fn apply(&self, nodes: &mut Vec<Node>, total_size: u64) -> Result<()> {
-        let _ = total_size; // 预留：后续可做容量检查
+        let _ = total_size; // reserved: capacity check can be added later
 
-        // 1) 删除：精确路径 + 子树
+        // 1) Delete: exact path + subtree
         nodes.retain(|n| {
             let p = n.entry.path.as_str();
             !self
@@ -270,7 +276,7 @@ impl Overlay {
                 .any(|d| p == d || p.starts_with(&format!("{d}/")))
         });
 
-        // 2) 确保 put/mkdir 涉及的父目录存在（自动生成，mode 默认 0755）
+        // 2) Ensure parent directories for put/mkdir exist (auto-created, mode defaults to 0755)
         let mut need_dirs: BTreeSet<String> = self.mkdirs.clone();
         for p in self.puts.keys() {
             need_dirs.extend(ancestors(p));
@@ -284,11 +290,13 @@ impl Overlay {
             }
         }
 
-        // 3) 替换已有文件 / 追加新文件
+        // 3) Replace existing files / append new files
         for (path, data) in &self.puts {
             if let Some(n) = nodes.iter_mut().find(|n| n.entry.path == *path) {
                 if n.entry.kind != EntryKind::File {
-                    return Err(Error::msg(format!("overlay.put 目标不是普通文件: {path}")));
+                    return Err(Error::msg(format!(
+                        "overlay.put target is not a regular file: {path}"
+                    )));
                 }
                 n.entry.size = data.len() as u64;
                 n.content = Content::Inline(data.clone());
@@ -300,12 +308,12 @@ impl Overlay {
             }
         }
 
-        // 4) 元数据补丁
+        // 4) Metadata patch
         for (path, patch) in &self.attrs {
             let n = nodes
                 .iter_mut()
                 .find(|n| n.entry.path == *path)
-                .ok_or_else(|| Error::msg(format!("overlay.attr 目标不存在: {path}")))?;
+                .ok_or_else(|| Error::msg(format!("overlay.attr target not found: {path}")))?;
             if let Some(m) = patch.mode {
                 n.entry.mode = m;
             }
@@ -326,7 +334,7 @@ impl Overlay {
     }
 }
 
-/// 去掉前导 `/`、规整重复 `/` 与结尾 `/`。根目录返回空串。
+/// Strip leading `/`, normalize duplicate `/` and trailing `/`. The root directory returns an empty string.
 fn normalize(p: String) -> String {
     let p = p.trim_matches('/');
     let mut out = String::with_capacity(p.len());
@@ -345,7 +353,7 @@ fn normalize(p: String) -> String {
     out
 }
 
-/// 返回路径的所有祖先目录（不含自身、不含空串）。
+/// Return all ancestor directories of a path (excluding itself and the empty string).
 fn ancestors(path: &str) -> impl Iterator<Item = String> + '_ {
     let mut parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let mut idx = parts.len();
@@ -359,7 +367,7 @@ fn ancestors(path: &str) -> impl Iterator<Item = String> + '_ {
     })
 }
 
-/// 按类型构造只读 reader 执行闭包（方法级借用，闭包返回后即释放）。
+/// Build a read-only reader by type and run a closure (method-level borrow, released after the closure returns).
 fn with_reader<T>(
     kind: FsKind,
     io: &mut dyn RandomRead,
@@ -369,8 +377,10 @@ fn with_reader<T>(
         FsKind::Ext4 => f(&mut crate::fs::ext4::Ext4Reader::open(io)?),
         FsKind::Erofs => f(&mut crate::fs::erofs::ErofsReader::open(io)?),
         FsKind::F2fs => f(&mut crate::fs::f2fs::F2fsReader::open(io)?),
-        FsKind::Sparse => Err(Error::msg("sparse 是容器，先展开为线性镜像再操作 FS")),
-        FsKind::Unknown => Err(Error::msg("未知文件系统类型，无法读取")),
+        FsKind::Sparse => Err(Error::msg(
+            "sparse is a container; expand to a linear image before FS operations",
+        )),
+        FsKind::Unknown => Err(Error::msg("Unknown filesystem type; cannot read")),
     }
 }
 

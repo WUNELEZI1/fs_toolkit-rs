@@ -1,26 +1,26 @@
-//! 纯 Rust cpio newc / crc（070701 / 070702）读写，零外部依赖。
+//! Pure Rust cpio newc / crc (070701 / 070702) reader and writer, zero external dependencies.
 //!
-//! 用于 Android boot/recovery ramdisk 的解析与改写。newc 是 boot ramdisk 的事实标准。
-//! 每个条目：110 字节 ASCII 十六进制头 + NUL 结尾文件名（4 字节对齐） + 数据（4 字节对齐）。
-//! 以 `TRAILER!!!` 条目结束。
+//! Used for parsing and rewriting Android boot/recovery ramdisk. newc is the de facto standard for boot ramdisk.
+//! Each entry: 110-byte ASCII hex header + NUL-terminated filename (4-byte aligned) + data (4-byte aligned).
+//! Ends with a `TRAILER!!!` entry.
 //!
-//! ## 070702 的「CRC」是累加和，不是 CRC32
+//! ## The "CRC" of 070702 is a checksum, not CRC32
 //!
-//! cpio(5) 与 Linux `Documentation/early-userspace/buffer-format.txt` 均明确：
-//! `c_chksum` 是文件数据所有字节的 **32 位无符号累加和**（逐字节 `u32::wrapping_add`），
-//! cpio 把它称作 "crc" 属于历史误称。GNU cpio `src/copyout.c::read_for_checksum` 亦如此实现。
-//! 因此这里按累加和校验；若误用 CRC32，所有真实 070702 归档都会校验失败。
-//! 注意 GNU cpio 不对 symlink 计算/校验该字段（其数据为链接目标但 checksum 写 0），
-//! 本实现遵循同一规则，避免把合法 symlink 误判为损坏。
+//! cpio(5) and Linux `Documentation/early-userspace/buffer-format.txt` both state clearly:
+//! `c_chksum` is the **32-bit unsigned sum** of all data bytes (`u32::wrapping_add` byte by byte);
+//! calling it "crc" is a historical misnomer. GNU cpio `src/copyout.c::read_for_checksum` does the same.
+//! So we verify by checksum here; using CRC32 would reject every real 070702 archive.
+//! Note GNU cpio does not compute/verify this field for symlinks (data is the link target but checksum is 0);
+//! this implementation follows the same rule to avoid rejecting valid symlinks as corrupt.
 
 use crate::error::{Error, Result};
 
 pub const NEWC_MAGIC: &[u8; 6] = b"070701";
 pub const CRC_MAGIC: &[u8; 6] = b"070702";
-/// 旧名，保留兼容。
+/// Legacy name, kept for compatibility.
 pub const CRNC_MAGIC: &[u8; 6] = CRC_MAGIC;
 
-/// 归档格式。影响写出时使用的魔数与 checksum 字段。
+/// Archive format. Determines the magic and checksum fields used when writing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpioFormat {
     Newc,
@@ -36,7 +36,7 @@ impl CpioFormat {
     }
 }
 
-/// 一个 cpio 条目。字段覆盖 newc 头部的全部元数据，确保读→改→写往返不丢信息。
+/// A cpio entry. Covers all metadata of the newc header, ensuring read->modify->write round-trips lose no information.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpioEntry {
     pub name: String,
@@ -47,18 +47,18 @@ pub struct CpioEntry {
     pub mtime: u32,
     pub data: Vec<u8>,
     pub ino: u32,
-    /// 宿主设备号（c_devmajor / c_devminor）。
+    /// Host device number (c_devmajor / c_devminor).
     pub devmajor: u32,
     pub devminor: u32,
-    /// 设备节点引用（c_rdevmajor / c_rdevminor），仅字符/块设备有意义。
+    /// Device node reference (c_rdevmajor / c_rdevminor), meaningful only for character/block devices.
     pub rdevmajor: u32,
     pub rdevminor: u32,
-    /// 该条目在归档中是否为 070702（带累加和校验）。
+    /// Whether this entry is 070702 (with checksum verification) in the archive.
     pub crc_format: bool,
 }
 
 impl CpioEntry {
-    /// 构造一个普通文件条目（权限 0644）。
+    /// Construct a regular-file entry (mode 0644).
     pub fn file(name: impl Into<String>, data: Vec<u8>) -> Self {
         Self {
             name: name.into(),
@@ -77,7 +77,7 @@ impl CpioEntry {
         }
     }
 
-    /// 构造目录条目。
+    /// Construct a directory entry.
     pub fn dir(name: impl Into<String>) -> Self {
         Self {
             mode: 0o040755,
@@ -86,7 +86,7 @@ impl CpioEntry {
         }
     }
 
-    /// 构造符号链接条目（数据为链接目标，不带 NUL）。
+    /// Construct a symlink entry (data is the link target, without NUL).
     pub fn symlink(name: impl Into<String>, target: impl Into<String>) -> Self {
         Self {
             mode: 0o120777,
@@ -95,7 +95,7 @@ impl CpioEntry {
         }
     }
 
-    /// 构造硬链接条目：与 `target` 共享 `(devmajor, devminor, ino)`，自身不带数据。
+    /// Construct a hardlink entry: shares `(devmajor, devminor, ino)` with `target`, carries no data itself.
     pub fn hardlink(name: impl Into<String>, target: &CpioEntry) -> Self {
         Self {
             nlink: 2,
@@ -116,7 +116,7 @@ impl CpioEntry {
     }
 }
 
-/// cpio 的「checksum」：数据区所有字节的 32 位无符号累加和（非 CRC32）。
+/// cpio "checksum": the 32-bit unsigned sum of all data bytes (not CRC32).
 pub fn sum32(data: &[u8]) -> u32 {
     let mut sum = 0u32;
     for &b in data {
@@ -125,17 +125,17 @@ pub fn sum32(data: &[u8]) -> u32 {
     sum
 }
 
-/// 磁盘上一条目（含未回填的硬链接标记）。
+/// An on-disk entry (including the unfilled hardlink marker).
 #[derive(Debug)]
 struct RawEntry {
     entry: CpioEntry,
 }
 
-/// 解析 newc / crc cpio 归档，返回全部条目（不含 TRAILER）。
+/// Parse a newc / crc cpio archive and return all entries (excluding TRAILER).
 ///
-/// - 070702 条目校验累加和；不符返回错误（不再静默接受损坏数据）。
-/// - symlink 按 GNU cpio 规则跳过校验。
-/// - 硬链接按 `(devmajor, devminor, ino)` 回填数据。
+/// - 070702 entries: verify the checksum; return an error on mismatch (no longer silently accepting corrupt data).
+/// - symlinks: skip verification per GNU cpio rules.
+/// - hardlinks: backfill data by `(devmajor, devminor, ino)`.
 pub fn parse(buf: &[u8]) -> Result<Vec<CpioEntry>> {
     let mut raw = Vec::new();
     let mut pos = 0usize;
@@ -143,7 +143,7 @@ pub fn parse(buf: &[u8]) -> Result<Vec<CpioEntry>> {
     loop {
         if pos + 110 > buf.len() {
             return Err(Error::msg(format!(
-                "cpio: 头截断 @{}（剩余 {} 字节）",
+                "cpio: header truncated @{} ({} bytes remaining)",
                 pos,
                 buf.len().saturating_sub(pos)
             )));
@@ -155,23 +155,24 @@ pub fn parse(buf: &[u8]) -> Result<Vec<CpioEntry>> {
         } else if magic == CRC_MAGIC {
             true
         } else {
-            // 允许尾部全零填充。
+            // allow trailing all-zero padding.
             if buf[pos..].iter().all(|&b| b == 0) {
                 break;
             }
             return Err(Error::msg(format!(
-                "cpio: 非法魔数 @{}: {:02X?}",
+                "cpio: bad magic @{}: {:02X?}",
                 pos, magic
             )));
         };
 
-        // 头字段：c_ino@6 c_mode@14 c_uid@22 c_gid@30 c_nlink@38 c_mtime@46
+        // header fields: c_ino@6 c_mode@14 c_uid@22 c_gid@30 c_nlink@38 c_mtime@46
         //         c_filesize@54 c_devmajor@62 c_devminor@70 c_rdevmajor@78 c_rdevminor@86
-        //         c_namesize@94 c_check@102 —— 各 8 位十六进制 ASCII。
+        //         c_namesize@94 c_check@102 -- each 8 hex ASCII digits.
         let hx = |off: usize| -> Result<u32> {
             let s = &buf[pos + off..pos + off + 8];
-            let text = std::str::from_utf8(s).map_err(|_| Error::msg("cpio: 头字段非 ASCII"))?;
-            u32::from_str_radix(text, 16).map_err(|_| Error::msg("cpio: 头字段非法十六进制"))
+            let text =
+                std::str::from_utf8(s).map_err(|_| Error::msg("cpio: header field not ASCII"))?;
+            u32::from_str_radix(text, 16).map_err(|_| Error::msg("cpio: header field invalid hex"))
         };
 
         let ino = hx(6)?;
@@ -190,52 +191,52 @@ pub fn parse(buf: &[u8]) -> Result<Vec<CpioEntry>> {
 
         if namesize == 0 || namesize > 4096 {
             return Err(Error::msg(format!(
-                "cpio: namesize 异常 {namesize} @{}",
+                "cpio: abnormal namesize {namesize} @{}",
                 pos
             )));
         }
         let name_start = pos + 110;
         let name_end = name_start
             .checked_add(namesize)
-            .ok_or_else(|| Error::msg("cpio: 名字长度溢出"))?;
+            .ok_or_else(|| Error::msg("cpio: name length overflow"))?;
         if name_end > buf.len() {
-            return Err(Error::msg("cpio: 文件名越界"));
+            return Err(Error::msg("cpio: filename out of bounds"));
         }
         if buf[name_end - 1] != 0 {
             return Err(Error::msg(format!(
-                "cpio: 文件名未以 NUL 结尾 @{}",
+                "cpio: filename not NUL-terminated @{}",
                 name_start
             )));
         }
-        // namesize 中的 NUL 只应出现在末尾；中途 NUL 说明头损坏。
+        // the NUL in namesize should appear only at the end; an early NUL means a corrupt header.
         let name_bytes = &buf[name_start..name_end - 1];
         if name_bytes.contains(&0) {
             return Err(Error::msg(format!(
-                "cpio: 文件名含内嵌 NUL @{}",
+                "cpio: filename contains embedded NUL @{}",
                 name_start
             )));
         }
         let name = String::from_utf8_lossy(name_bytes).into_owned();
 
-        // 数据区从名字字段 4 字节对齐后开始。
+        // the data area starts after the name field is 4-byte aligned.
         let data_start = align4(name_end);
         let data_end = data_start
             .checked_add(filesize)
-            .ok_or_else(|| Error::msg("cpio: 数据长度溢出"))?;
+            .ok_or_else(|| Error::msg("cpio: data length overflow"))?;
         let next = align4(data_end);
 
         if name == "TRAILER!!!" {
-            // 归档结束标记不得携带数据（buffer-format.txt 明确要求）。
+            // the archive end marker must not carry data (buffer-format.txt requires this).
             if filesize != 0 {
                 return Err(Error::msg(format!(
-                    "cpio: TRAILER 携带数据 {filesize} 字节"
+                    "cpio: TRAILER carries data of {filesize} bytes"
                 )));
             }
             break;
         }
         if data_end > buf.len() {
             return Err(Error::msg(format!(
-                "cpio: 数据越界（{} > {}）",
+                "cpio: data out of bounds ({} > {})",
                 data_end,
                 buf.len()
             )));
@@ -258,12 +259,12 @@ pub fn parse(buf: &[u8]) -> Result<Vec<CpioEntry>> {
             crc_format,
         };
 
-        // 070702 校验：GNU cpio 对 symlink 不算 checksum，对其余条目按字节累加和。
+        // 070702 verification: GNU cpio does not compute checksum for symlinks, uses byte-wise sum for others.
         if crc_format && !entry.is_symlink() {
             let actual = sum32(&entry.data);
             if actual != check {
                 return Err(Error::msg(format!(
-                    "cpio: {} checksum 错误（实际 0x{actual:08X}，应为 0x{check:08X}）",
+                    "cpio: {} checksum mismatch (actual 0x{actual:08X}, expected 0x{check:08X})",
                     entry.name
                 )));
             }
@@ -273,8 +274,8 @@ pub fn parse(buf: &[u8]) -> Result<Vec<CpioEntry>> {
         pos = next;
     }
 
-    // 硬链接回填：按 (devmajor, devminor, ino) 索引首个带数据的条目。
-    // 两遍处理，兼容「数据条目出现在链接条目之后」的归档。
+    // hardlink backfill: index the first entry with data by (devmajor, devminor, ino).
+    // two passes, to support archives where the data entry appears after the link entry.
     let mut sources: std::collections::HashMap<(u32, u32, u32), Vec<u8>> =
         std::collections::HashMap::new();
     for r in &raw {
@@ -298,11 +299,11 @@ pub fn parse(buf: &[u8]) -> Result<Vec<CpioEntry>> {
     Ok(raw.into_iter().map(|r| r.entry).collect())
 }
 
-/// 打包选项。
+/// Packing options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuildOptions {
     pub format: CpioFormat,
-    /// 归档尾部对齐字节数，0 表示不填充。boot ramdisk 常用 512。
+    /// Number of trailing alignment bytes, 0 means no padding. Boot ramdisk often uses 512.
     pub block_pad: usize,
 }
 
@@ -315,12 +316,12 @@ impl Default for BuildOptions {
     }
 }
 
-/// 把条目列表打包成 newc cpio 归档（含 TRAILER!!! 与末尾填充到 512 字节）。
+/// Pack an entry list into a newc cpio archive (including TRAILER!!! and padding to 512 bytes).
 pub fn build(entries: &[CpioEntry]) -> Result<Vec<u8>> {
     build_with(entries, BuildOptions::default())
 }
 
-/// 按选项打包；`CpioFormat::Crc` 时写出 070702 并填写正确的累加和。
+/// Pack with options; for `CpioFormat::Crc`, write 070702 and fill in the correct checksum.
 pub fn build_with(entries: &[CpioEntry], opts: BuildOptions) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut ino = 1u32;
@@ -328,7 +329,7 @@ pub fn build_with(entries: &[CpioEntry], opts: BuildOptions) -> Result<Vec<u8>> 
         write_entry(&mut out, e, ino, opts.format);
         ino = ino.wrapping_add(1);
     }
-    // TRAILER：name=TRAILER!!!, 其余 0；GNU cpio 要求 crc 格式 nlink=1。
+    // TRAILER: name=TRAILER!!!, rest 0; GNU cpio requires nlink=1 for crc format.
     write_entry(
         &mut out,
         &CpioEntry {
@@ -356,7 +357,7 @@ pub fn build_with(entries: &[CpioEntry], opts: BuildOptions) -> Result<Vec<u8>> 
     Ok(out)
 }
 
-/// 打包成 070702（带累加和）归档。
+/// Pack into a 070702 (with checksum) archive.
 pub fn build_crc(entries: &[CpioEntry]) -> Result<Vec<u8>> {
     build_with(
         entries,
@@ -369,7 +370,7 @@ pub fn build_crc(entries: &[CpioEntry]) -> Result<Vec<u8>> {
 
 fn write_entry(out: &mut Vec<u8>, e: &CpioEntry, ino: u32, format: CpioFormat) {
     let name_bytes = e.name.as_bytes();
-    let namesize = name_bytes.len() + 1; // 含结尾 NUL
+    let namesize = name_bytes.len() + 1; // includes trailing NUL
     let check = if format == CpioFormat::Crc && !e.is_symlink() {
         sum32(&e.data)
     } else {
@@ -417,7 +418,7 @@ fn align4(n: usize) -> usize {
 mod tests {
     use super::*;
 
-    /// 手工构造 newc/crc 条目（用于精确控制 checksum 与异常字段）。
+    /// Manually construct a newc/crc entry (for precise control of checksum and abnormal fields).
     fn raw_entry(magic: &[u8; 6], name: &str, data: &[u8], check: u32) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(magic);
@@ -517,17 +518,20 @@ mod tests {
 
     #[test]
     fn crc_format_rejects_corrupted_data() {
-        // check 按 "hello" 算，但数据被改成 "hellx" —— 必须报错而非静默返回。
+        // check computed over "hello" but data changed to "hellx" -- must error, not silently return.
         let mut raw = raw_entry(CRC_MAGIC, "payload", b"hellx", sum_hex(b"hello"));
         raw.extend_from_slice(&trailer());
         let err = parse(&raw).unwrap_err().to_string();
-        assert!(err.contains("checksum 错误"), "错误信息: {err}");
-        assert!(err.contains("payload"), "错误信息应含条目名: {err}");
+        assert!(err.contains("checksum mismatch"), "error message: {err}");
+        assert!(
+            err.contains("payload"),
+            "error message should contain entry name: {err}"
+        );
     }
 
     #[test]
     fn crc_format_symlink_zero_check_is_valid() {
-        // GNU cpio 写侧对 symlink 不计算 checksum（写 0），读侧跳过校验。
+        // GNU cpio writer does not compute checksum for symlinks (writes 0), reader skips verification.
         let mut e = CpioEntry::symlink("sh", "/bin/sh");
         e.nlink = 1;
         let raw = build_with(
@@ -562,9 +566,9 @@ mod tests {
 
     #[test]
     fn hardlink_data_is_backfilled() {
-        // GNU cpio：硬链接只有最后一个条目带数据，其余 filesize=0。
+        // GNU cpio: only the last hardlink entry carries data, others have filesize=0.
         let mut first = raw_entry(NEWC_MAGIC, "a", b"", 0);
-        // 把 first 的 ino/nlink 改成 7/2（raw_entry 默认 ino=1 nlink=1）。
+        // change first's ino/nlink to 7/2 (raw_entry defaults to ino=1 nlink=1).
         first[6..14].copy_from_slice(b"00000007");
         first[38..46].copy_from_slice(b"00000002");
         let mut second = raw_entry(NEWC_MAGIC, "b", b"content", 0);
@@ -576,7 +580,10 @@ mod tests {
 
         let got = parse(&raw).unwrap();
         assert_eq!(got.len(), 2);
-        assert_eq!(got[0].data, b"content", "硬链接应回填数据");
+        assert_eq!(
+            got[0].data, b"content",
+            "hardlink should be backfilled with data"
+        );
         assert_eq!(got[1].data, b"content");
     }
 
@@ -599,7 +606,7 @@ mod tests {
     #[test]
     fn reject_name_without_nul() {
         let mut raw = raw_entry(NEWC_MAGIC, "abc", b"x", 0);
-        // 名字区 "abc\0" 的 NUL 位于第 14 字节偏移（110+3）。
+        // the NUL of the name area "abc\0" is at byte offset 14 (110+3).
         raw[113] = b'Z';
         raw.extend_from_slice(&trailer());
         assert!(parse(&raw).is_err());
@@ -608,7 +615,7 @@ mod tests {
     #[test]
     fn reject_trailer_with_data() {
         let mut t = trailer();
-        // TRAILER 的 filesize 字段 @54（相对该条目起点）。
+        // TRAILER's filesize field @54 (relative to the entry start).
         t[54..62].copy_from_slice(b"00000001");
         let mut raw = raw_entry(NEWC_MAGIC, "a", b"x", 0);
         raw.extend_from_slice(&t);

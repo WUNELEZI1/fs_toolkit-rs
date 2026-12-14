@@ -1,5 +1,5 @@
-//! 纯 Rust SHA-256（FIPS 180-4），零依赖。
-//! 用途：Android lp_metadata 的 geometry/header/tables 校验（AOSP liblp 用 SHA256）。
+//! Pure-Rust SHA-256 (FIPS 180-4), with zero dependencies.
+//! Purpose: verification of the geometry/header/tables of Android lp_metadata (AOSP liblp uses SHA256).
 
 const K: [u32; 64] = [
     0x428a_2f98,
@@ -90,7 +90,7 @@ fn small_sigma1(x: u32) -> u32 {
     rotr(x, 17) ^ rotr(x, 19) ^ (x >> 10)
 }
 
-/// 计算 input 的 SHA-256，返回 32 字节摘要。
+/// Compute the SHA-256 of input and return a 32-byte digest.
 pub fn digest(input: &[u8]) -> [u8; 32] {
     let mut h: [u32; 8] = [
         0x6a09_e667,

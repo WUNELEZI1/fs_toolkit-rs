@@ -1,9 +1,9 @@
-//! CRC32C（Castagnoli，反射多项式 0x82F63B78），erofs superblock checksum 用。
+//! CRC32C (Castagnoli, reflected polynomial 0x82F63B78), used by erofs superblock checksum.
 //!
-//! 与标准 CRC32（0xEDB88320）不同，不可混用。初值按调用方传入（erofs 用 `~0`）。
-//! 零依赖、逐位实现（erofs-utils `erofs_crc32c` 同算法）。
+//! Different from standard CRC32 (0xEDB88320), not interchangeable. Initial value passed by caller (erofs uses `~0`).
+//! Zero-dependency, bitwise implementation (same algorithm as erofs-utils `erofs_crc32c`).
 
-/// 更新 CRC32C。`crc` 为当前值（erofs 初值 `u32::MAX`），返回更新后的值。
+/// Update CRC32C. `crc` is the current value (erofs initial `u32::MAX`), returns the updated value.
 pub fn update(mut crc: u32, data: &[u8]) -> u32 {
     for &b in data {
         crc ^= b as u32;
@@ -20,8 +20,8 @@ mod tests {
 
     #[test]
     fn crc32c_known_vector() {
-        // CRC32C("123456789") 标准检查值 = 0xE3069283（含 final xor）。
-        // 本实现（erofs 风格）不做 final xor，故结果为其按位取反。
+        // CRC32C("123456789") standard check value = 0xE3069283 (including final xor).
+        // this implementation (erofs style) does not do the final xor, so the result is its bitwise complement.
         assert_eq!(update(u32::MAX, b"123456789"), !0xE306_9283u32);
     }
 

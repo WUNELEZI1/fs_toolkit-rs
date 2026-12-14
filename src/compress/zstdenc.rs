@@ -1,23 +1,23 @@
-//! Zstandard 压缩写侧（纯 Rust，零依赖）——生成真正的 COMPRESSED block。
+//! Zstandard compression write side (pure Rust, zero dependency) -- generates real COMPRESSED blocks.
 //!
-//! 与现有 `zstd::compress`（仅 RAW/RLE，无压缩率）互补：本模块用
-//! **RLE-mode 序列表**编码一个 LZ77 匹配序列，避免实现完整 FSE/Huffman 熵编码，
-//! 同时产出标准 zstd 流，可被 Python `zstandard` / 任何合规解码器解开。
+//! Complements the existing `zstd::compress` (RAW/RLE only, no compression ratio): this module encodes
+//! an LZ77 match sequence with **RLE-mode sequence tables**, avoiding full FSE/Huffman entropy coding,
+//! while producing a standard zstd stream decodable by Python `zstandard` / any compliant decoder.
 //!
-//! 适用：重复文本、日志、连续相同字节等可压缩数据。不可压缩数据退化为 RAW block
-//! （绝不膨胀成错误数据）。多匹配/高压缩率场景仍留作后续 FSE 编码器的空间。
+//! Suitable for compressible data such as repetitive text, logs, consecutive identical bytes. Incompressible data degrades to RAW blocks
+//! (never inflates into wrong data). Multi-match / high-ratio scenarios are left for a future FSE encoder.
 //!
-//! 格式依据：RFC 8878 / zstd_compression_format.md，与 `zstd_block.rs` 解码器对称。
+//! Format per RFC 8878 / zstd_compression_format.md, symmetric with the `zstd_block.rs` decoder.
 
 use crate::error::{Error, Result};
 
 const ZSTD_MAGIC: u32 = 0xFD2F_B528;
 const MAX_BLOCK: usize = 128 * 1024;
 
-/// 小端序反向位写入器（FSE bitstream 约定：从高位向低位消费）。
+/// Little-endian reverse bit writer (FSE bitstream convention: consumed from high to low bits).
 struct RevBits {
     bytes: Vec<u8>,
-    pos: usize, // 下一个要写的 bit 位置（绝对）
+    pos: usize, // next bit position to write (absolute)
 }
 
 impl RevBits {
@@ -38,7 +38,7 @@ impl RevBits {
         }
     }
 
-    /// 以 LSB-first 在连续位置写入 n 位值。
+    /// Write an n-bit value at consecutive positions, LSB-first.
     fn write(&mut self, v: u32, n: usize) {
         for k in 0..n {
             self.set_bit(self.pos + k, (v >> k) & 1 == 1);
@@ -46,7 +46,7 @@ impl RevBits {
         self.pos += n;
     }
 
-    /// 结束：在当前最高位写一个 end-marker 1。
+    /// Finish: write an end-marker 1 at the current highest bit.
     fn finish(mut self) -> Vec<u8> {
         self.set_bit(self.pos, true);
         self.bytes.resize(self.pos / 8 + 1, 0);
@@ -54,7 +54,7 @@ impl RevBits {
     }
 }
 
-// LL code 表（与 zstd_block::ll_code 对称）。
+// LL code table (symmetric with zstd_block::ll_code).
 const LL_BASE: [u32; 20] = [
     16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768,
     65536,
@@ -103,14 +103,14 @@ fn ml_code(len: usize) -> (u16, u32, usize) {
 }
 
 fn of_code(offset: usize) -> (u16, u32, usize) {
-    // of_val = offset + 3 > 3 → 绝对偏移；code = floor(log2(of_val))。
+    // of_val = offset + 3 > 3 -> absolute offset; code = floor(log2(of_val)).
     let of_val = offset as u32 + 3;
     let c = 31 - of_val.leading_zeros();
     let c = c.min(31) as u16;
     (c, of_val - (1u32 << c), c as usize)
 }
 
-/// RAW literals section 头 + 数据。size_fmt 覆盖 <16 / <2^11 / <2^21。
+/// RAW literals section header + data. size_fmt covers <16 / <2^11 / <2^21.
 fn raw_literals(lits: &[u8]) -> Vec<u8> {
     let n = lits.len();
     let mut out = Vec::with_capacity(n + 4);
@@ -128,8 +128,8 @@ fn raw_literals(lits: &[u8]) -> Vec<u8> {
     out
 }
 
-/// 尝试为 chunk 找一个 LZ77 匹配，返回 (lit_len, offset, match_len)。
-/// lit_len 尽量 <=15 以省 LL 附加位。
+/// Try to find an LZ77 match for a chunk, returning (lit_len, offset, match_len).
+/// lit_len kept <=15 to save LL additional bits.
 fn find_match(data: &[u8]) -> Option<(usize, usize, usize)> {
     let n = data.len();
     if n < 8 {
@@ -148,7 +148,7 @@ fn find_match(data: &[u8]) -> Option<(usize, usize, usize)> {
                 }
             }
             if len >= 4 {
-                // 收益：len - off - 4（粗略），越大越好；lit 小的优先。
+                // gain: len - off - 4 (rough), larger is better; prefer smaller lit.
                 let score = len.saturating_sub(off).saturating_sub(4);
                 let better = match best {
                     None => true,
@@ -163,17 +163,17 @@ fn find_match(data: &[u8]) -> Option<(usize, usize, usize)> {
     best
 }
 
-/// 构造一个 COMPRESSED block 内容（不含 block header）。
+/// Construct a COMPRESSED block content (excluding block header).
 fn compressed_block(chunk: &[u8]) -> Result<Vec<u8>> {
-    let (lit_len, off, mlen) = find_match(chunk).ok_or_else(|| Error::msg("无可用匹配"))?;
-    // 匹配长度必须覆盖到 chunk 末尾（单序列），否则剩余字节无处安放。
+    let (lit_len, off, mlen) = find_match(chunk).ok_or_else(|| Error::msg("no available match"))?;
+    // the match length must cover to the end of the chunk (single sequence), otherwise remaining bytes have nowhere to go.
     if lit_len + mlen != chunk.len() {
-        return Err(Error::msg("单序列未覆盖整块"));
+        return Err(Error::msg("single sequence did not cover the whole block"));
     }
 
     let mut out = raw_literals(&chunk[..lit_len]);
 
-    // Sequences section：nseq=1，三表全部 RLE 模式（mode=01）。
+    // Sequences section: nseq=1, all three tables in RLE mode (mode=01).
     out.push(1); // nseq
     let modes = (1u8 << 6) | (1u8 << 4) | (1u8 << 2); // LL=1, OF=1, ML=1
     out.push(modes);
@@ -184,7 +184,7 @@ fn compressed_block(chunk: &[u8]) -> Result<Vec<u8>> {
     out.push(ofc as u8);
     out.push(mlc as u8);
 
-    // bitstream 消费顺序：of → ml → ll；反向写入顺序：ll → ml → of。
+    // bitstream consumption order: of -> ml -> ll; reverse write order: ll -> ml -> of.
     let mut rb = RevBits::new();
     rb.write(ll_extra, ll_bits);
     rb.write(ml_extra, ml_bits);
@@ -193,7 +193,7 @@ fn compressed_block(chunk: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// 生成标准 zstd 帧（优先 COMPRESSED block，不可压缩数据回退 RAW）。
+/// Generate a standard zstd frame (prefer COMPRESSED block, fall back to RAW for incompressible data).
 pub fn compress(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len() / 2 + 32);
     out.extend_from_slice(&ZSTD_MAGIC.to_le_bytes());

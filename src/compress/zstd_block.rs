@@ -1,48 +1,48 @@
-//! ZSTD COMPRESSED_Block 解码（零依赖）。
+//! ZSTD COMPRESSED_Block decoding (zero dependency).
 //!
-//! 权威格式：RFC 8878 / facebook/zstd doc/zstd_compression_format.md。
-//! 本模块实现 COMPRESSED block 的全部熵解码：
-//! - 反向 bit reader（ANS 位流从尾到头读，多位元素小端）；
-//! - FSE 归一化分布解析 → 解码表构建（含 less-than-1 符号）；
-//! - Huffman 权重解析（直接/FSE 两路）→ 前缀码 → 反向流解码（1/4 流）；
+//! Authoritative format: RFC 8878 / facebook/zstd doc/zstd_compression_format.md.
+//! This module implements all entropy decoding of COMPRESSED blocks:
+//! - reverse bit reader (ANS bitstream read from tail to head, multi-bit elements little-endian);
+//! - FSE normalized distribution parsing -> decode table construction (including less-than-1 symbols);
+//! - Huffman weight parsing (direct/FSE paths) -> prefix codes -> reverse stream decoding (1/4 streams);
 //! - Literals Section（Raw/RLE/Compressed/Treeless）；
-//! - Sequences Section（预定义/RLE/FSE/Repeat 模式 + 起始状态）；
-//! - 序列执行（repeat offsets 1/2/3 + 更新规则）。
+//! - Sequences Section (predefined/RLE/FSE/Repeat modes + starting states);
+//! - sequence execution (repeat offsets 1/2/3 + update rules).
 //!
-//! 与 zstd.rs 的接口：`decompress_compressed_block(block, window, prev_tree, prev_tables,
+//! Interface with zstd.rs: `decompress_compressed_block(block, window, prev_tree, prev_tables,
 //! prev_offsets) -> (output, tree, tables, offsets)`。
 
-//! Huffman 权重解析已按权威 `HUF_readStats_body` + `FSE_decompress` tail 语义修正
-//! （2026-12-12）：FSE 解码以「先解码再判 overflow」终止，不漏尾部 num_bits=0 符号；
-//! 隐含权重写到 `oSize` 而非 `last+1`，避免权重序列中间 0 造成 Huffman 码表错位。
-//! 已用权威 zstd C 逐符号 dump 对齐 + Python zstandard 200/200 偏斜样本对拍验证。
+//! Huffman weight parsing has been corrected per the authoritative `HUF_readStats_body` + `FSE_decompress` tail semantics
+//! (2026-12-12): FSE decoding terminates with "decode first, then check overflow", never missing trailing num_bits=0 symbols;
+//! the implicit weight is written at `oSize` rather than `last+1`, avoiding Huffman code table misalignment from middle zeros.
+//! Verified against authoritative zstd C symbol-by-symbol dumps + 200/200 skewed samples cross-checked with Python zstandard.
 
 use crate::error::{Error, Result};
 
 // ============================================================================
-// 反向 bit reader
+// reverse bit reader
 // ============================================================================
 
-/// 反向 bit reader（FSE/Huffman 位流）。
-/// 维护绝对位位置 `spos`（指向已读到的最高位+1 之后）。每次 read(n) 先退 n 位，
-/// 再从 [spos, spos+n) 按小端读取 n 位。等价于 zstd BIT_readBits 的反向语义。
+/// Reverse bit reader (FSE/Huffman bitstreams).
+/// Maintains an absolute bit position `spos` (pointing just past the highest bit already read + 1). Each read(n) steps back n bits,
+/// then reads n bits from [spos, spos+n) little-endian. Equivalent to zstd BIT_readBits reverse semantics.
 pub(crate) struct BitReader<'a> {
     data: &'a [u8],
-    /// 下一个要读的位位置（bit index，从 data[0] bit0 起）。
+    /// The next bit position to read (bit index, from data[0] bit0).
     spos: usize,
 }
 
 impl<'a> BitReader<'a> {
-    /// 定位到 data 末尾：spos = (末字节起始位) + msb(末字节)。
-    /// 即 end marker 位之后（含 end marker 作为最高已占位）。
+    /// Position at the end of data: spos = (last byte's starting bit) + msb(last byte).
+    /// i.e. just after the end marker bit (including the end marker as the highest occupied bit).
     pub fn new(data: &'a [u8]) -> Result<Self> {
         if data.is_empty() {
-            return Err(Error::msg("zstd bitstream 空"));
+            return Err(Error::msg("zstd bitstream empty"));
         }
         let last = data.len() - 1;
         let b = data[last];
         if b == 0 {
-            return Err(Error::msg("zstd bitstream 末字节为 0（非法）"));
+            return Err(Error::msg("zstd bitstream last byte is 0 (invalid)"));
         }
         let msb = (31 - (b as u32).leading_zeros()) as usize;
         Ok(Self {
@@ -51,7 +51,7 @@ impl<'a> BitReader<'a> {
         })
     }
 
-    /// 读 `n` bit（小端），从高位向低位推进。n 可为 0。
+    /// Read `n` bits (little-endian), advancing from high to low. n may be 0.
     pub fn read_bits(&mut self, n: u8) -> Result<u32> {
         if n == 0 {
             return Ok(0);
@@ -61,7 +61,7 @@ impl<'a> BitReader<'a> {
         }
         let n = n as usize;
         if self.spos < n {
-            // 位流耗尽：ANS 允许尾部零填充。
+            // bitstream exhausted: ANS allows trailing zero padding.
             let have = self.spos;
             let mut v = 0u32;
             if have > 0 {
@@ -88,14 +88,14 @@ impl<'a> BitReader<'a> {
         Ok(((acc >> shift) & ((1u64 << n) - 1)) as u32)
     }
 
-    /// 剩余可用 bit 数（用于 Huffman 尾部溢出检测）。
+    /// Remaining available bits (for Huffman tail overflow detection).
     pub fn remaining(&self) -> usize {
         self.spos
     }
 }
 
 // ============================================================================
-// FSE 解码表
+// FSE decode table
 // ============================================================================
 
 #[derive(Debug, Clone)]
@@ -103,7 +103,7 @@ pub(crate) struct FseRow {
     pub symbol: u16,
     pub num_bits: u8,
     pub baseline: i32,
-    /// 构建期临时标记：该行已被分配（less-than-1 或普通符号）。
+    /// temporary marker during construction: this row has been assigned (less-than-1 or normal symbol).
     pub occupied: bool,
 }
 
@@ -114,8 +114,8 @@ pub(crate) struct FseTable {
 }
 
 impl FseTable {
-    /// 从归一化概率分布构建解码表（zstd FSE_buildDTable 精确算法）。
-    /// `probs`：每符号概率（-1 = less-than-1，0 = 不存在）。
+    /// Build a decode table from a normalized probability distribution (exact zstd FSE_buildDTable algorithm).
+    /// `probs`: probability per symbol (-1 = less-than-1, 0 = absent).
     pub fn build(probs: &[i32], accuracy_log: u8) -> Result<Self> {
         let table_size = 1usize << accuracy_log;
         let mut rows = vec![
@@ -128,7 +128,7 @@ impl FseTable {
             table_size
         ];
         let mut high_threshold = table_size as isize - 1;
-        // 1) less-than-1 符号从表尾倒着分配。
+        // 1) assign less-than-1 symbols backward from the end of the table.
         for (sym, &p) in probs.iter().enumerate() {
             if p == -1 {
                 rows[high_threshold as usize].symbol = sym as u16;
@@ -136,10 +136,10 @@ impl FseTable {
                 high_threshold -= 1;
             }
         }
-        // 2) spread：按符号顺序用 modular 步进铺开，跳过低概率区。
-        // 标准 FSE_buildDTable 无「无 low-prob」特例——highThreshold = tableSize-1 时
-        // while 自然不触发。曾在此处自研「顺序填充再 spread」的快路径，会覆盖错位，
-        // 导致 literals 乱码（长度正确但内容错，属静默错误）。
+        // 2) spread: lay out by symbol order with modular stepping, skipping the low-probability region.
+        // standard FSE_buildDTable has no "no low-prob" special case -- when highThreshold = tableSize-1
+        // the while loop naturally doesn't trigger. An in-house "fill sequentially then spread" fast path once overwrote
+        // positions, producing garbled literals (correct length, wrong bytes -- a silent error).
         let step = ((table_size >> 1) + (table_size >> 3) + 3) as isize;
         let mask = table_size as isize - 1;
         let mut position = 0isize;
@@ -157,11 +157,13 @@ impl FseTable {
             }
         }
         if position != 0 {
-            return Err(Error::msg("zstd FSE spread 未覆盖全表（分布非法）"));
+            return Err(Error::msg(
+                "zstd FSE spread did not cover the whole table (invalid distribution)",
+            ));
         }
-        // 3) 按表位置顺序，symbolNext[symbol]++ 生成 nbBits/newState。
-        // zstd 源码：symbolNext[s] 初始化为 normalizedCounter[s]（-1 记为 1），
-        // 且构建时是 post-increment（先取当前值，再加 1）。
+        // 3) in table-position order, symbolNext[symbol]++ generates nbBits/newState.
+        // zstd source: symbolNext[s] initialized to normalizedCounter[s] (-1 recorded as 1),
+        // and construction uses post-increment (take the current value first, then add 1).
         let mut next_state: Vec<i32> = probs.iter().map(|&p| if p == -1 { 1 } else { p }).collect();
         for r in rows.iter_mut() {
             let sym = r.symbol as usize;
@@ -174,39 +176,39 @@ impl FseTable {
         Ok(Self { accuracy_log, rows })
     }
 
-    /// 从位流读初始状态（读 accuracy_log bit）。
+    /// Read the initial state from the bitstream (read accuracy_log bits).
     pub fn init_state(&self, br: &mut BitReader<'_>) -> Result<usize> {
         Ok(br.read_bits(self.accuracy_log)? as usize)
     }
 
-    /// 仅取当前状态的符号信息（不读 bit，不更新状态）。
+    /// Get only the current state's symbol info (no bit read, no state update).
     pub fn peek(&self, state: usize) -> Result<(u16, u8, i32)> {
         let row = self
             .rows
             .get(state)
-            .ok_or_else(|| Error::msg("zstd FSE state 越界"))?;
+            .ok_or_else(|| Error::msg("zstd FSE state out of bounds"))?;
         Ok((row.symbol, row.num_bits, row.baseline))
     }
 
-    /// 解码一个符号并返回新状态。
+    /// Decode one symbol and return the new state.
     pub fn decode(&self, br: &mut BitReader<'_>, state: usize) -> Result<(u16, usize)> {
         let row = self
             .rows
             .get(state)
-            .ok_or_else(|| Error::msg("zstd FSE state 越界"))?;
+            .ok_or_else(|| Error::msg("zstd FSE state out of bounds"))?;
         let add = br.read_bits(row.num_bits)? as i32;
         let next = (row.baseline + add) as usize;
         if next >= self.rows.len() {
-            return Err(Error::msg("zstd FSE next state 越界"));
+            return Err(Error::msg("zstd FSE next state out of bounds"));
         }
         Ok((row.symbol, next))
     }
 }
 
-/// 正向 bit reader（FSE 分布、Huffman 权重直接存都是正向位流）。
+/// Forward bit reader (FSE distributions, directly stored Huffman weights are forward bitstreams).
 struct FwdBits<'a> {
     data: &'a [u8],
-    /// 全局 bit 位置（从 data[0] 的 bit0 起）。
+    /// global bit position (from data[0] bit0).
     pos: usize,
 }
 impl<'a> FwdBits<'a> {
@@ -221,7 +223,7 @@ impl<'a> FwdBits<'a> {
         for i in 0..n {
             let byte = self.pos / 8;
             if byte >= self.data.len() {
-                return Err(Error::msg("zstd FSE 分布位流截断"));
+                return Err(Error::msg("zstd FSE distribution bitstream truncated"));
             }
             let bit = (self.data[byte] >> (self.pos % 8)) & 1;
             v |= (bit as u32) << i;
@@ -237,19 +239,19 @@ impl<'a> FwdBits<'a> {
     }
 }
 
-/// 解析 FSE 归一化分布（等价 fzstd rfse / zstd FSE_readNCount）。
-/// `max_symbols` = 最大符号数。返回 (probs, 消费字节数, accuracy_log)。
+/// Parse an FSE normalized distribution (equivalent to fzstd rfse / zstd FSE_readNCount).
+/// `max_symbols` = maximum symbol count. Returns (probs, bytes consumed, accuracy_log).
 pub(crate) fn parse_fse_distribution(
     data: &[u8],
     max_symbols: usize,
 ) -> Result<(Vec<i32>, usize, u8)> {
     if data.is_empty() {
-        return Err(Error::msg("zstd FSE 分布为空"));
+        return Err(Error::msg("zstd FSE distribution empty"));
     }
     let accuracy_log = (data[0] & 0x0F) + 5;
-    let mut br = FwdBits::new(data, 4); // 跳过首字节低 4 位的 tableLog
+    let mut br = FwdBits::new(data, 4); // skip the low 4 bits of the first byte (tableLog)
     let mut probs = vec![0i32; max_symbols + 1];
-    let mut remaining: i32 = 1i32 << accuracy_log; // fzstd probs 初值 = sz
+    let mut remaining: i32 = 1i32 << accuracy_log; // fzstd probs initial = sz
     let mut sym = 0usize;
     while sym < 255 && remaining > 0 {
         // fzstd: bits = msb(probs + 1)
@@ -260,26 +262,26 @@ pub(crate) fn parse_fse_distribution(
         let raw = br.read(bits + 1)? as i32;
         let sval = (raw as u32) & msk1fb;
         let count = if (sval as i32) < msv {
-            br.rewind(1); // fzstd: tpos += bits（多读的 1 位退回）
+            br.rewind(1); // fzstd: tpos += bits (step back the extra bit read)
             sval as i32 - 1
         } else {
             let val = if raw > msk1fb as i32 { raw - msv } else { raw };
             val - 1
         };
         if sym >= max_symbols {
-            return Err(Error::msg("zstd FSE 符号越界"));
+            return Err(Error::msg("zstd FSE symbol out of bounds"));
         }
         probs[sym] = count;
         sym += 1;
         if count == -1 {
-            // less-than-1：从表尾计，且 remaining -= 1（fzstd probs += -1）
+            // less-than-1: counted from the table end, and remaining -= 1 (fzstd probs += -1)
             remaining -= 1;
         } else if count == 0 {
             remaining -= 0;
-            // 2-bit repeat 标志：0/1/2 直接加，3 继续读下一个 2-bit
+            // 2-bit repeat flag: 0/1/2 added directly, 3 continues reading the next 2-bit
             loop {
                 if sym >= max_symbols {
-                    return Err(Error::msg("zstd FSE 符号越界"));
+                    return Err(Error::msg("zstd FSE symbol out of bounds"));
                 }
                 let rep = br.read(2)? as usize;
                 sym += rep;
@@ -292,7 +294,7 @@ pub(crate) fn parse_fse_distribution(
         }
     }
     if sym > max_symbols || remaining != 0 {
-        return Err(Error::msg("zstd FSE 分布未归一化"));
+        return Err(Error::msg("zstd FSE distribution not normalized"));
     }
     Ok((probs, br.consumed_bytes(), accuracy_log))
 }
@@ -303,14 +305,14 @@ pub(crate) fn parse_fse_distribution(
 
 #[derive(Debug, Clone)]
 pub(crate) struct HuffmanTable {
-    /// 每符号的 code length（0 = 不存在）与 code（反转存储便于反向读）。
+    /// code length per symbol (0 = absent) and code (stored reversed for reverse reading).
     pub lengths: [u8; 256],
     pub codes: [u32; 256],
     pub max_bits: u8,
 }
 
 impl HuffmanTable {
-    /// 从 weights 构建前缀码（zstd HUF_buildCTable canonical 算法）。
+    /// Build a prefix code from weights (zstd HUF_buildCTable canonical algorithm).
     fn from_weights(weights: &[u8]) -> Result<Self> {
         let mut rank_sum = 0i32;
         for &w in weights {
@@ -322,20 +324,20 @@ impl HuffmanTable {
             }
         }
         if rank_sum <= 0 {
-            return Err(Error::msg("zstd Huffman 权重全 0"));
+            return Err(Error::msg("zstd Huffman weights all zero"));
         }
         let mut total = 1i32;
         while total < rank_sum {
             total <<= 1;
             if total <= 0 {
-                return Err(Error::msg("zstd Huffman 权重溢出"));
+                return Err(Error::msg("zstd Huffman weight overflow"));
             }
         }
         let max_bits = (31 - (total as u32).leading_zeros()) as u8;
         if max_bits > 11 {
-            return Err(Error::msg("zstd Huffman 深度 >11"));
+            return Err(Error::msg("zstd Huffman depth >11"));
         }
-        // 权重补齐校验：total - rank_sum 必须是单个 2^(w-1)。
+        // weight padding check: total - rank_sum must be a single 2^(w-1).
         let last_w = weights.iter().rfind(|&&w| w != 0).copied().unwrap_or(0);
         let _ = last_w;
 
@@ -344,14 +346,14 @@ impl HuffmanTable {
             if w != 0 {
                 let nbits = max_bits as i32 + 1 - w as i32;
                 if nbits <= 0 {
-                    return Err(Error::msg("zstd Huffman 码长非法"));
+                    return Err(Error::msg("zstd Huffman code length invalid"));
                 }
                 lengths[i] = nbits as u8;
             }
         }
-        // zstd：按 Weight **升序**（等价码长降序）、同 weight 按符号升序分配，
-        // 从最长码开始按前缀码升序递增。码长递减，故进位后用**右移**收敛到位宽。
-        // 规范示例：E(4bit)=0000, F=0001, C(3bit)=001, B(2bit)=01, A(1bit)=1。
+        // zstd: assign by Weight **ascending** (equivalent to code length descending), same weight by symbol ascending,
+        // starting from the longest code and incrementing by prefix-code order. Code lengths decrease, so after a carry use a // **right shift** to converge to the bit width.
+        // canonical example: E(4bit)=0000, F=0001, C(3bit)=001, B(2bit)=01, A(1bit)=1.
         let mut order: Vec<usize> = (0..256).filter(|&i| lengths[i] != 0).collect();
         order.sort_by_key(|&i| (weights[i], i));
         let mut codes = [0u32; 256];
@@ -376,11 +378,11 @@ impl HuffmanTable {
         })
     }
 
-    /// 反向位流解码 count 个符号。
+    /// Decode `count` symbols from a reverse bitstream.
     fn decode_stream(&self, data: &[u8], count: usize) -> Result<Vec<u8>> {
         let mut br = BitReader::new(data)?;
         let mut out = Vec::with_capacity(count);
-        // 建 length→symbols 映射。
+        // build length->symbols mapping.
         let mut by_len: Vec<Vec<(u32, u8)>> = vec![Vec::new(); self.max_bits as usize + 1];
         for s in 0..256 {
             let l = self.lengths[s];
@@ -395,48 +397,48 @@ impl HuffmanTable {
             let mut code = 0u32;
             let mut found = None;
             for bucket in by_len.iter().skip(1) {
-                // zstd 前缀码按 MSB-first 读入（规范：先读到的是码的最高位）。
+                // zstd prefix codes are read MSB-first (spec: the first bit read is the code's highest bit).
                 code = (code << 1) | br.read_bits(1)?;
                 if let Some(&(_, sym)) = bucket.iter().find(|&&(c, _)| c == code) {
                     found = Some(sym);
                     break;
                 }
             }
-            out.push(found.ok_or_else(|| Error::msg("zstd Huffman 码无匹配"))?);
+            out.push(found.ok_or_else(|| Error::msg("zstd Huffman code no match"))?);
         }
         Ok(out)
     }
 }
 
-/// 解析 Huffman tree description，返回 (table, 消费字节数)。
-/// `data` 指向 tree description 起点。`data_start` 是 literals section 起点（用于判断相对位置）。
+/// Parse a Huffman tree description, returning (table, bytes consumed).
+/// `data` points to the tree description start. `data_start` is the literals section start (for relative position checks).
 fn parse_huffman_tree(data: &[u8]) -> Result<(HuffmanTable, usize)> {
     if data.is_empty() {
-        return Err(Error::msg("zstd Huffman tree 头缺失"));
+        return Err(Error::msg("zstd Huffman tree header missing"));
     }
     let header = data[0];
     let mut weights = vec![0u8; 256];
     let (consumed, o_size) = if header < 128 {
-        // FSE 压缩的 weights：2 状态共享分布表，压缩长度 = header。
+        // FSE-compressed weights: 2 states share a distribution table, compressed length = header.
         let comp = &data[1..1 + header as usize];
         if comp.len() < header as usize {
-            return Err(Error::msg("zstd Huffman weights FSE 截断"));
+            return Err(Error::msg("zstd Huffman weights FSE truncated"));
         }
-        let (probs, ncount_len, acc_log) = parse_fse_distribution(comp, 12)?; // weight 最大 12
+        let (probs, ncount_len, acc_log) = parse_fse_distribution(comp, 12)?; // weight max 12
         let table = FseTable::build(&probs, acc_log)?;
         let mut br = BitReader::new(&comp[ncount_len..])?;
         let mut s1 = table.init_state(&mut br)?;
         let mut s2 = table.init_state(&mut br)?;
-        // 权威 FSE_decompress 以 64-bit 容器的 bitsConsumed>64 判 overflow。
-        // 等价映射：以「两次初始状态读完之后」的剩余位为基准，累计请求读取位数
-        // spent 超过它即 overflow。
+        // authoritative FSE_decompress judges overflow by bitsConsumed>64 in a 64-bit container.
+        // equivalent mapping: using the remaining bits after "two initial state reads" as the baseline, accumulated requested reads
+        // exceeding it means overflow.
         let total_bits = br.remaining();
         let mut spent = 0usize;
         let mut idx = 0usize;
-        // 复刻 zstd FSE tail 循环：先解码输出符号，再判 overflow；overflow 时补解
-        // 对面状态一个符号再退出。num_bits=0 的符号不消耗位，若用 remaining()==0
-        // 在解码前退出会漏掉尾部 0-bit 符号（实测漏 4 个），隐含权重写错索引 →
-        // Huffman 码表静默错位（长度对、字节错）。
+        // replicate the zstd FSE tail loop: decode an output symbol first, then check overflow; on overflow, decode
+        // one more symbol for the opposite state before exiting. Symbols with num_bits=0 consume no bits; if using remaining()==0
+        // to exit before decoding, trailing 0-bit symbols are missed (4 measured), and the implicit weight is written to the wrong
+        // index -> Huffman code table silently misaligned (correct length, wrong bytes).
         loop {
             let (_, nb1, _) = table.peek(s1)?;
             let (sym1, ns1) = table.decode(&mut br, s1)?;
@@ -476,7 +478,9 @@ fn parse_huffman_tree(data: &[u8]) -> Result<(HuffmanTable, usize)> {
         let n = (header - 127) as usize;
         let bytes = n.div_ceil(2);
         if data.len() < 1 + bytes {
-            return Err(Error::msg("zstd Huffman weights 直接表示截断"));
+            return Err(Error::msg(
+                "zstd Huffman weights direct representation truncated",
+            ));
         }
         for i in 0..n {
             let b = data[1 + i / 2];
@@ -484,27 +488,27 @@ fn parse_huffman_tree(data: &[u8]) -> Result<(HuffmanTable, usize)> {
         }
         (1 + bytes, n)
     };
-    // 权威 HUF_readStats_body：补齐权重写到索引 oSize（FSE/直接解码出的符号数），
-    // 而非「最后一个非零权重之后」。权重序列中间允许 0，写到 last+1 会让真正的
-    // 隐含符号位置让给别的符号 → Huffman 码表错位（长度对、字节错的静默损坏）。
+    // authoritative HUF_readStats_body: padding weights are written at index oSize (the number of symbols decoded by FSE/direct),
+    // NOT "after the last nonzero weight". Middle zeros are allowed in the weight sequence; writing at last+1 gives the real
+    // implicit symbol's position to another symbol -> Huffman code table misaligned (correct length, wrong bytes, silent corruption).
     if o_size >= 256 {
-        return Err(Error::msg("zstd Huffman 权重数溢出"));
+        return Err(Error::msg("zstd Huffman weight count overflow"));
     }
     let mut weight_total = 0i32;
     for &w in &weights[..o_size] {
-        weight_total += (1i32 << w) >> 1; // = 1 << (w-1)，w=0 时为 0
+        weight_total += (1i32 << w) >> 1; // = 1 << (w-1), 0 when w=0
     }
     if weight_total == 0 {
-        return Err(Error::msg("zstd 无 Huffman 权重"));
+        return Err(Error::msg("zstd no Huffman weights"));
     }
     let table_log = (31 - (weight_total as u32).leading_zeros()) as u8 + 1;
     if table_log > 12 {
-        return Err(Error::msg("zstd Huffman tableLog 超界"));
+        return Err(Error::msg("zstd Huffman tableLog out of range"));
     }
     let total = 1i32 << table_log;
     let rest = total - weight_total;
     if rest <= 0 || (rest & (rest - 1)) != 0 {
-        return Err(Error::msg("zstd Huffman 权重总和非 2 的幂"));
+        return Err(Error::msg("zstd Huffman weight sum not a power of two"));
     }
     let last_weight = (31 - (rest as u32).leading_zeros()) as u8 + 1;
     weights[o_size] = last_weight;
@@ -512,17 +516,17 @@ fn parse_huffman_tree(data: &[u8]) -> Result<(HuffmanTable, usize)> {
     Ok((table, consumed))
 }
 
-/// Literals section 解码结果。
+/// Literals section decode result.
 struct Literals {
     data: Vec<u8>,
-    end: usize, // literals section 结束位置（相对 block 起点）
+    end: usize, // literals section end position (relative to block start)
 }
 
-/// 解析并解码 Literals section。
-/// `block` 是 COMPRESSED block 内容（不含 block header）。
+/// Parse and decode the Literals section.
+/// `block` is the COMPRESSED block content (excluding block header).
 fn decode_literals(block: &[u8], prev_tree: Option<&HuffmanTable>) -> Result<Literals> {
     if block.is_empty() {
-        return Err(Error::msg("zstd literals 头缺失"));
+        return Err(Error::msg("zstd literals header missing"));
     }
     let b0 = block[0];
     let ltype = b0 & 0x3;
@@ -534,13 +538,13 @@ fn decode_literals(block: &[u8], prev_tree: Option<&HuffmanTable>) -> Result<Lit
                 0 | 2 => ((b0 >> 3) as usize, 1),
                 1 => {
                     if block.len() < 2 {
-                        return Err(Error::msg("zstd literals 头截断"));
+                        return Err(Error::msg("zstd literals header truncated"));
                     }
                     (((b0 >> 4) as usize) | ((block[1] as usize) << 4), 2)
                 }
                 _ => {
                     if block.len() < 3 {
-                        return Err(Error::msg("zstd literals 头截断"));
+                        return Err(Error::msg("zstd literals header truncated"));
                     }
                     (
                         (b0 >> 4) as usize | (block[1] as usize) << 4 | (block[2] as usize) << 12,
@@ -550,7 +554,7 @@ fn decode_literals(block: &[u8], prev_tree: Option<&HuffmanTable>) -> Result<Lit
             };
             if ltype == 0 {
                 if hdr_len + reg_size > block.len() {
-                    return Err(Error::msg("zstd raw literals 截断"));
+                    return Err(Error::msg("zstd raw literals truncated"));
                 }
                 Ok(Literals {
                     data: block[hdr_len..hdr_len + reg_size].to_vec(),
@@ -558,7 +562,7 @@ fn decode_literals(block: &[u8], prev_tree: Option<&HuffmanTable>) -> Result<Lit
                 })
             } else {
                 if hdr_len + 1 > block.len() {
-                    return Err(Error::msg("zstd RLE literals 缺字节"));
+                    return Err(Error::msg("zstd RLE literals missing byte"));
                 }
                 let b = block[hdr_len];
                 Ok(Literals {
@@ -568,7 +572,7 @@ fn decode_literals(block: &[u8], prev_tree: Option<&HuffmanTable>) -> Result<Lit
             }
         }
         2 | 3 => {
-            // Compressed / Treeless：Regenerated_Size + Compressed_Size + 流数。
+            // Compressed / Treeless: Regenerated_Size + Compressed_Size + number of streams.
             let bits = match size_fmt {
                 0 => 10usize,
                 1 => 10,
@@ -576,14 +580,14 @@ fn decode_literals(block: &[u8], prev_tree: Option<&HuffmanTable>) -> Result<Lit
                 _ => 18,
             };
             let streams = if size_fmt == 0 { 1 } else { 4 };
-            // header 字节数：bits=10 → 3 bytes；bits=14 → 4 bytes；bits=18 → 5 bytes。
+            // header byte count: bits=10 -> 3 bytes; bits=14 -> 4 bytes; bits=18 -> 5 bytes.
             let hdr_len = match size_fmt {
                 0 | 1 => 3,
                 2 => 4,
                 _ => 5,
             };
             let read_field = |off: usize| -> usize {
-                // 从 b0 的高位开始的小端位域。
+                // little-endian bit field starting from the high bits of b0.
                 let mut v = 0usize;
                 for k in 0..bits {
                     let bit_pos = off + k;
@@ -595,15 +599,15 @@ fn decode_literals(block: &[u8], prev_tree: Option<&HuffmanTable>) -> Result<Lit
                 }
                 v
             };
-            // Regenerated_Size 字段起始位：b0 的低 4 位（type2 + size_fmt2）。
+            // Regenerated_Size field start bit: low 4 bits of b0 (type2 + size_fmt2).
             let reg_size = read_field(4);
             let comp_size = read_field(4 + bits);
             let _ = hdr_len;
-            // 规范：Compressed_Size **包含** Huffman Tree Description（当其存在时）
-            // 以及 jump table + 1/4 条流；Total_Streams_Size = Compressed_Size - tree_size。
+            // spec: Compressed_Size **includes** the Huffman Tree Description (when present),
+            // plus the jump table + 1/4 streams; Total_Streams_Size = Compressed_Size - tree_size.
             let section_end = hdr_len + comp_size;
             if section_end > block.len() {
-                return Err(Error::msg("zstd literals 压缩数据截断"));
+                return Err(Error::msg("zstd literals compressed data truncated"));
             }
             let p = hdr_len;
             let (tree, _tree_len, streams_data_start) = if ltype == 2 {
@@ -612,19 +616,20 @@ fn decode_literals(block: &[u8], prev_tree: Option<&HuffmanTable>) -> Result<Lit
             } else {
                 (prev_tree.cloned(), 0, p)
             };
-            let tree =
-                tree.ok_or_else(|| Error::msg("zstd treeless literals 无前序 Huffman 表"))?;
+            let tree = tree.ok_or_else(|| {
+                Error::msg("zstd treeless literals have no preceding Huffman table")
+            })?;
             let mut literals = Vec::with_capacity(reg_size);
             if streams == 1 {
                 let decoded =
                     tree.decode_stream(&block[streams_data_start..section_end], reg_size)?;
                 literals = decoded;
             } else {
-                // 4 流：jump table 紧跟在 Huffman tree description **之后**
-                // （即 streams_data_start），不是 literals header 之后。
+                // 4 streams: the jump table follows immediately **after** the Huffman tree description
+                // (i.e. streams_data_start), not after the literals header.
                 let jt = streams_data_start;
                 if block.len() < jt + 6 {
-                    return Err(Error::msg("zstd jump table 截断"));
+                    return Err(Error::msg("zstd jump table truncated"));
                 }
                 let s1 = u16::from_le_bytes(block[jt..jt + 2].try_into().unwrap()) as usize;
                 let s2 = u16::from_le_bytes(block[jt + 2..jt + 4].try_into().unwrap()) as usize;
@@ -632,12 +637,12 @@ fn decode_literals(block: &[u8], prev_tree: Option<&HuffmanTable>) -> Result<Lit
                 let total = comp_size - (jt - p) - 6;
                 let s4 = total
                     .checked_sub(s1 + s2 + s3)
-                    .ok_or_else(|| Error::msg("zstd jump table 非法"))?;
+                    .ok_or_else(|| Error::msg("zstd jump table invalid"))?;
                 let per = reg_size.div_ceil(4);
                 let mut off = jt + 6;
                 for (si, &sz) in [s1, s2, s3, s4].iter().enumerate() {
                     if off + sz > block.len() {
-                        return Err(Error::msg("zstd Huffman stream 截断"));
+                        return Err(Error::msg("zstd Huffman stream truncated"));
                     }
                     let want = if si == 3 { reg_size - 3 * per } else { per };
                     let decoded = tree.decode_stream(&block[off..off + sz], want)?;
@@ -650,7 +655,7 @@ fn decode_literals(block: &[u8], prev_tree: Option<&HuffmanTable>) -> Result<Lit
                 end: section_end,
             })
         }
-        _ => Err(Error::msg("zstd literals type 非法")),
+        _ => Err(Error::msg("zstd literals type invalid")),
     }
 }
 
@@ -696,20 +701,20 @@ fn default_ll_table() -> FseTable {
         4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1,
         1, 1, -1, -1, -1, -1,
     ];
-    FseTable::build(&P, 6).expect("默认 LL 表")
+    FseTable::build(&P, 6).expect("default LL table")
 }
 fn default_ml_table() -> FseTable {
     const P: [i32; 53] = [
         1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
     ];
-    FseTable::build(&P, 6).expect("默认 ML 表")
+    FseTable::build(&P, 6).expect("default ML table")
 }
 fn default_of_table() -> FseTable {
     const P: [i32; 29] = [
         1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
     ];
-    FseTable::build(&P, 5).expect("默认 OF 表")
+    FseTable::build(&P, 5).expect("default OF table")
 }
 
 #[derive(Clone, Debug)]
@@ -726,21 +731,21 @@ impl SeqTable {
             SeqTable::Rle(_) => Ok(0),
         }
     }
-    /// 取当前 state 的符号，不读 bit。返回 (symbol, next_bits, baseline)。
+    /// Get the current state's symbol without reading bits. Returns (symbol, next_bits, baseline).
     fn peek(&self, state: usize) -> Result<(u16, u8, i32)> {
         match self {
             SeqTable::Predef(t) | SeqTable::Fse(t) => t.peek(state),
             SeqTable::Rle(s) => Ok((*s, 0, 0)),
         }
     }
-    /// 用 next bits 更新状态（读 bit）。
+    /// Update the state with next bits (read bits).
     fn update(&self, br: &mut BitReader<'_>, bits: u8, baseline: i32) -> Result<usize> {
         let add = br.read_bits(bits)? as i32;
         Ok((baseline + add) as usize)
     }
 }
 
-/// Repeat offsets 状态（跨 block 保留）。
+/// Repeat offsets state (preserved across blocks).
 #[derive(Debug, Clone)]
 pub(crate) struct RepeatOffsets(pub [u32; 3]);
 
@@ -750,7 +755,7 @@ impl Default for RepeatOffsets {
     }
 }
 
-/// 序列解码后的 FSE 表（供 Repeat_Mode 跨 block）。
+/// FSE tables after sequence decoding (for Repeat_Mode across blocks).
 #[derive(Clone)]
 pub(crate) struct SeqTables {
     ll: SeqTable,
@@ -763,11 +768,11 @@ pub(crate) struct HuffState {
     pub(crate) tree: Option<HuffmanTable>,
 }
 
-/// COMPRESSED block 完整解码，直接追加到 `history`（整个 frame 的累积输出）。
+/// Full COMPRESSED block decode, appending directly to `history` (the whole frame's accumulated output).
 ///
-/// match offset 可跨 block 边界引用历史窗口（zstd windowSize，通常 128KiB），
-/// 因此必须基于整个 frame 的输出缓冲做 offset 回溯，而非每个 block 独立 Vec。
-/// 返回 (更新的 Huffman 表, 更新的 FSE 表, 更新的 repeat offsets)。
+/// match offsets can reference the history window across block boundaries (zstd windowSize, typically 128 KiB),
+/// so offset lookback must be based on the whole frame's output buffer, not an independent Vec per block.
+/// Returns (updated Huffman table, updated FSE tables, updated repeat offsets).
 pub fn decompress_compressed_block(
     block: &[u8],
     prev_huff: &HuffState,
@@ -779,8 +784,8 @@ pub fn decompress_compressed_block(
     let lits = decode_literals(block, prev_huff.tree.as_ref())?;
     let new_huff = HuffState {
         tree: {
-            // 若本 block 有 Huffman tree（ltype=2），已在 decode_literals 内部生成；
-            // 为跨 block 复用，这里重新解析一次 tree 头部（简单且正确）。
+            // if this block has a Huffman tree (ltype=2), it was already generated inside decode_literals;
+            // for cross-block reuse, re-parse the tree header here (simple and correct).
             parse_huffman_tree_of(block).or_else(|| prev_huff.tree.clone())
         },
     };
@@ -798,14 +803,14 @@ pub fn decompress_compressed_block(
         byte0 as usize
     } else if byte0 < 255 {
         if seq_data.len() < 2 {
-            return Err(Error::msg("zstd seq 数量截断"));
+            return Err(Error::msg("zstd seq count truncated"));
         }
         let n = ((byte0 as usize - 128) << 8) | seq_data[1] as usize;
         p += 2;
         n
     } else {
         if seq_data.len() < 3 {
-            return Err(Error::msg("zstd seq 数量截断"));
+            return Err(Error::msg("zstd seq count truncated"));
         }
         let n = seq_data[1] as usize + ((seq_data[2] as usize) << 8) + 0x7F00;
         p += 3;
@@ -816,12 +821,12 @@ pub fn decompress_compressed_block(
         return Ok((new_huff, clone_default_tables(), prev_offsets));
     }
     if p >= seq_data.len() {
-        return Err(Error::msg("zstd seq 模式字节缺失"));
+        return Err(Error::msg("zstd seq mode byte missing"));
     }
     let modes = seq_data[p];
     p += 1;
     if modes & 0x3 != 0 {
-        return Err(Error::msg("zstd seq 模式 reserved 位置位"));
+        return Err(Error::msg("zstd seq mode reserved bit set"));
     }
     let ll_mode = (modes >> 6) & 0x3;
     let of_mode = (modes >> 4) & 0x3;
@@ -839,7 +844,7 @@ pub fn decompress_compressed_block(
             0 => Ok(SeqTable::Predef(default)),
             1 => {
                 if *p >= data.len() {
-                    return Err(Error::msg("zstd RLE 表缺字节"));
+                    return Err(Error::msg("zstd RLE table missing byte"));
                 }
                 let s = data[*p] as u16;
                 *p += 1;
@@ -853,7 +858,7 @@ pub fn decompress_compressed_block(
             }
             3 => prev
                 .cloned()
-                .ok_or_else(|| Error::msg("zstd Repeat 模式无前序表")),
+                .ok_or_else(|| Error::msg("zstd Repeat mode has no preceding table")),
             _ => unreachable!(),
         }
     }
@@ -878,28 +883,28 @@ pub fn decompress_compressed_block(
     let mut repeats = prev_offsets.0;
     for seq_i in 0..nseq {
         let is_last = seq_i + 1 == nseq;
-        // 1) 取当前 state 的符号（不读 bit）。
+        // 1) get the current state's symbol (no bit read).
         let (ofc, _, _) = of.peek(s_of)?;
         let (mlc, _, _) = ml.peek(s_ml)?;
         let (llc, _, _) = ll.peek(s_ll)?;
-        // 规范：Offset_Value = (1 << offsetCode) + readBits(offsetCode)。offsetCode=0 时为 1（repeat1）。
+        // spec: Offset_Value = (1 << offsetCode) + readBits(offsetCode). 1 when offsetCode=0 (repeat1).
         let of_bits = of_code(ofc);
         let of_base = 1u32 << of_bits;
         let (ml_base, ml_bits) = ml_code(mlc);
         let (ll_base, ll_bits) = ll_code(llc);
 
-        // 2) 读 offset additional bits。
+        // 2) read offset additional bits.
         let of_val = if of_bits == 0 {
-            of_base // 0: repeat code 1（见下）
+            of_base // 0: repeat code 1 (see below)
         } else {
             of_base + br.read_bits(of_bits)?
         };
-        // 3) 读 match length additional bits。
+        // 3) read match length additional bits.
         let ml_len = ml_base + br.read_bits(ml_bits)?;
-        // 4) 读 literals length additional bits。
+        // 4) read literals length additional bits.
         let ll_len = ll_base + br.read_bits(ll_bits)?;
 
-        // 5) 非最后序列更新 FSE 状态。
+        // 5) update FSE state for non-final sequences.
         if !is_last {
             let (_, ll_nb, ll_base_st) = ll.peek(s_ll)?;
             s_ll = ll.update(&mut br, ll_nb, ll_base_st)?;
@@ -909,10 +914,10 @@ pub fn decompress_compressed_block(
             s_of = of.update(&mut br, of_nb, of_base_st)?;
         }
 
-        // literals 拷贝。
+        // copy literals.
         if lit_pos + ll_len as usize > lits.data.len() {
             return Err(Error::msg(format!(
-                "zstd literals 越界: lit_pos={} ll_len={} lits_len={} llc={} ll_base={} ll_bits={} ofc={} mlc={} ml_len={}",
+                "zstd literals out of bounds: lit_pos={} ll_len={} lits_len={} llc={} ll_base={} ll_bits={} ofc={} mlc={} ml_len={}",
                 lit_pos,
                 ll_len,
                 lits.data.len(),
@@ -927,7 +932,7 @@ pub fn decompress_compressed_block(
         history.extend_from_slice(&lits.data[lit_pos..lit_pos + ll_len as usize]);
         lit_pos += ll_len as usize;
 
-        // offset 解析 + repeat offsets 更新（严格按 zstd 规范 / fzstd 实现）。
+        // offset parsing + repeat offsets update (strictly per zstd spec / fzstd implementation).
         let off_val = of_val;
         let (offset, new_repeats) = if off_val > 3 {
             let o = off_val - 3;
@@ -937,7 +942,7 @@ pub fn decompress_compressed_block(
             r[0] = o;
             (o, r)
         } else {
-            // idx = off - (ll != 0)。ll=0 时 repeat 码偏移一位。
+            // idx = off - (ll != 0). With ll=0 the repeat code shifts by one.
             let idx = (off_val as i32 - if ll_len != 0 { 1 } else { 0 }) as usize;
             if idx == 0 {
                 (repeats[0], repeats)
@@ -945,11 +950,11 @@ pub fn decompress_compressed_block(
                 let o = if idx == 3 {
                     repeats[0]
                         .checked_sub(1)
-                        .ok_or_else(|| Error::msg("zstd repeat offset 非法"))?
+                        .ok_or_else(|| Error::msg("zstd repeat offset invalid"))?
                 } else {
                     *repeats
                         .get(idx)
-                        .ok_or_else(|| Error::msg("zstd repeat idx 越界"))?
+                        .ok_or_else(|| Error::msg("zstd repeat idx out of bounds"))?
                 };
                 let mut r = repeats;
                 if idx > 1 {
@@ -961,11 +966,11 @@ pub fn decompress_compressed_block(
             }
         };
         repeats = new_repeats;
-        // match 拷贝（逐字节，支持重叠）；offset 回溯基于整个 frame 的 history。
+        // copy match (byte by byte, supports overlap); offset lookback is based on the whole frame's history.
         let off = offset as usize;
         if off == 0 || off > history.len() {
             return Err(Error::msg(format!(
-                "zstd match offset 越界: off={off} history.len={} seq={seq_i}",
+                "zstd match offset out of bounds: off={off} history.len={} seq={seq_i}",
                 history.len()
             )));
         }
@@ -974,7 +979,7 @@ pub fn decompress_compressed_block(
             history.push(b);
         }
     }
-    // 剩余 literals 追加。
+    // append remaining literals.
     history.extend_from_slice(&lits.data[lit_pos..]);
     Ok((new_huff, new_tables, RepeatOffsets(repeats)))
 }
@@ -987,7 +992,7 @@ fn clone_default_tables() -> SeqTables {
     }
 }
 
-/// 从 block 头判断本 block 是否带 Huffman tree，若有则解析并返回。
+/// Determine from the block header whether this block carries a Huffman tree, and if so parse and return it.
 fn parse_huffman_tree_of(block: &[u8]) -> Option<HuffmanTable> {
     if block.is_empty() {
         return None;
@@ -1014,7 +1019,7 @@ mod tests {
     #[test]
     fn default_ll_table_matches_spec() {
         let t = default_ll_table();
-        // 规范 Appendix A 抽样
+        // spec Appendix A sampling
         let expect = [
             (0, 0, 4, 0),
             (1, 0, 4, 16),

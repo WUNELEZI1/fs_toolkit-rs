@@ -1,9 +1,9 @@
-//! fstool — FsToolkit-rs 统一 CLI。零依赖，纯 std 参数解析。
+//! fstool — FsToolkit-rs unified CLI. Zero dependencies, pure std argument parsing.
 //!
-//! 命令：
+//! Commands:
 //! ```text
-//!   fstool detect <image>                    自动探测镜像类型
-//!   fstool <ext4|f2fs|erofs> info <image>    FS 信息
+//!   fstool detect <image>                    auto-detect image type
+//!   fstool <ext4|f2fs|erofs> info <image>    FS information
 //!   fstool <ext4|f2fs|erofs> list <image> [path]
 //!   fstool <ext4|f2fs|erofs> read <image> <path> [-o <file>]
 //!   fstool <ext4|f2fs|erofs> extract <image> [-d <dir>]
@@ -29,29 +29,29 @@ use fs_toolkit::io::FileImage;
 use fs_toolkit::traits::{FsEraser, FsReader, FsWriter, Node};
 
 const HELP: &str = "\
-FsToolkit-rs — 零依赖自研文件系统工具链
+FsToolkit-rs - zero-dependency self-developed filesystem toolchain
 
-用法:
-  fstool detect <image>                       自动探测镜像类型
-  fstool <ext4|f2fs|erofs> info <image>       文件系统信息
-  fstool <ext4|f2fs|erofs> list <image> [p]   列目录（p 为根相对路径）
-  fstool <ext4|f2fs|erofs> read <image> <p> [-o <file>]  读文件内容
-  fstool <ext4|f2fs|erofs> extract <image> [-d <dir>]    全量提取到目录
-  fstool ext4 build <src-dir> <manifest> <out.img> <size>  打包（清单 TSV）
-  fstool <ext4|f2fs> format <out.img> <size>   格式化出空镜像
-  fstool sparse info|unpack <file> [-o <file>] sparse 信息/展开
-  fstool gpt dump <image>                     列出 GPT 分区
-  fstool super info <super.img>               列出 super 逻辑分区
-  fstool boot info <boot.img>                 boot/recovery 头 + ramdisk 信息
-  fstool boot unpack <boot.img> [-d <dir>]    解包 kernel/ramdisk/dtb/dtbo + manifest
-  fstool boot repack <dir> -o <out.img>       从解包目录重新打包 boot 镜像
-  fstool vboot info <vendor_boot.img>          vendor_boot v3/v4 头 + ramdisk 表
-  fstool vboot unpack <vendor_boot.img> [-d <dir>]  解包 vendor_ramdisk/dtb/bootconfig
-  fstool vboot repack <dir> -o <out.img>      从解包目录重新打包 vendor_boot
-  fstool payload info <payload.bin>           OTA payload 头 + 分区清单
-  fstool payload list <payload.bin>           列出 payload 内分区
-  fstool payload extract <p.bin|ota.zip> -p <part> -o <file>  提取分区镜像
-  fstool payload apply <p.bin> -p <part> [--old <old.img>] -o <file>  应用增量 op
+Usage:
+  fstool detect <image>                       auto-detect image type
+  fstool <ext4|f2fs|erofs> info <image>       filesystem information
+  fstool <ext4|f2fs|erofs> list <image> [p]   list directory (p is root-relative path)
+  fstool <ext4|f2fs|erofs> read <image> <p> [-o <file>]  read file contents
+  fstool <ext4|f2fs|erofs> extract <image> [-d <dir>]    extract everything to a directory
+  fstool ext4 build <src-dir> <manifest> <out.img> <size>  pack (manifest TSV)
+  fstool <ext4|f2fs> format <out.img> <size>   format out an empty image
+  fstool sparse info|unpack <file> [-o <file>] sparse info/expand
+  fstool gpt dump <image>                     list GPT partitions
+  fstool super info <super.img>               list super logical partitions
+  fstool boot info <boot.img>                 boot/recovery header + ramdisk info
+  fstool boot unpack <boot.img> [-d <dir>]    unpack kernel/ramdisk/dtb/dtbo + manifest
+  fstool boot repack <dir> -o <out.img>       repack boot image from unpacked directory
+  fstool vboot info <vendor_boot.img>         vendor_boot v3/v4 header + ramdisk table
+  fstool vboot unpack <vendor_boot.img> [-d <dir>]  unpack vendor_ramdisk/dtb/bootconfig
+  fstool vboot repack <dir> -o <out.img>      repack vendor_boot from unpacked directory
+  fstool payload info <payload.bin>           OTA payload header + partition list
+  fstool payload list <payload.bin>           list partitions inside payload
+  fstool payload extract <p.bin|ota.zip> -p <part> -o <file>  extract a partition image
+  fstool payload apply <p.bin> -p <part> [--old <old.img>] -o <file>  apply an incremental op
 ";
 
 fn main() {
@@ -78,17 +78,19 @@ fn dispatch(args: &[String]) -> Result<()> {
         "boot" => cmd_boot(&args[1..]),
         "vboot" | "vendor_boot" => cmd_vboot(&args[1..]),
         "payload" => cmd_payload(&args[1..]),
-        other => Err(Error::msg(format!("未知命令: {other}（见 fstool help）"))),
+        other => Err(Error::msg(format!(
+            "unknown command: {other} (see fstool help)"
+        ))),
     }
 }
 
-/// 通过文件头 magic 探测镜像类型。
+/// Detect image type via file header magic.
 fn detect_kind(path: &Path) -> Result<&'static str> {
     use fs_toolkit::io::RandomRead;
     let mut f = FileImage::open(path)?;
-    // 先按总长度拒绝短文件，避免底层 read_at 的短读错误掩盖「无法识别」语义。
+    // reject short files by total length first, so a low-level short-read error does not mask the "unrecognized" semantics.
     if f.size() < 8 {
-        return Err(Error::msg("无法识别镜像类型（文件过小）"));
+        return Err(Error::msg("Unrecognized image type (file too small)"));
     }
     let head = f.read_at(0, 8)?;
     if head.len() == 8 && &head == b"ANDROID!" {
@@ -106,10 +108,10 @@ fn detect_kind(path: &Path) -> Result<&'static str> {
     {
         return Ok("sparse");
     }
-    // 小于 superblock 起始偏移 + 最小头部的文件不可能是 ext4/f2fs/erofs：
-    // 避免把「无法识别」误报成底层短读错误。
+    // a file smaller than the superblock start offset + minimum header cannot be ext4/f2fs/erofs:
+    // avoid misreporting "unrecognized" as a low-level short-read error.
     if f.size() < 1024 + 58 {
-        return Err(Error::msg("无法识别镜像类型（文件过小）"));
+        return Err(Error::msg("Unrecognized image type (file too small)"));
     }
     let sb = f.read_at(1024, 1024)?;
     if sb.len() >= 58 && u16::from_le_bytes([sb[56], sb[57]]) == 0xEF53 {
@@ -124,13 +126,15 @@ fn detect_kind(path: &Path) -> Result<&'static str> {
             return Ok("erofs");
         }
     }
-    Err(Error::msg("无法识别镜像类型（非 ext4/f2fs/erofs/sparse）"))
+    Err(Error::msg(
+        "Unrecognized image type (not ext4/f2fs/erofs/sparse)",
+    ))
 }
 
 fn cmd_detect(a: &[String]) -> Result<()> {
     let path = a
         .first()
-        .ok_or_else(|| Error::msg("用法: fstool detect <image>"))?;
+        .ok_or_else(|| Error::msg("Usage: fstool detect <image>"))?;
     println!("{}", detect_kind(Path::new(path))?);
     Ok(())
 }
@@ -138,17 +142,17 @@ fn cmd_detect(a: &[String]) -> Result<()> {
 fn cmd_fs(kind: &str, a: &[String]) -> Result<()> {
     use fs_toolkit::io::RandomRead;
     use fs_toolkit::traits::EntryKind;
-    let sub = a.first().ok_or_else(|| Error::msg("缺少子命令"))?;
+    let sub = a.first().ok_or_else(|| Error::msg("missing subcommand"))?;
     if sub == "format" {
         let out = a
             .get(1)
-            .ok_or_else(|| Error::msg("用法: fstool <fs> format <out.img> <size>"))?;
-        let size = parse_size(a.get(2).ok_or_else(|| Error::msg("缺少 size"))?)?;
+            .ok_or_else(|| Error::msg("Usage: fstool <fs> format <out.img> <size>"))?;
+        let size = parse_size(a.get(2).ok_or_else(|| Error::msg("missing size"))?)?;
         let mut f = File::create(out)?;
         match kind {
             "ext4" => Ext4Writer.build(&[], size, &mut f)?,
             "f2fs" => F2fsEraser.format(size, &mut f)?,
-            _ => return Err(Error::msg(format!("{kind} 暂不支持 format"))),
+            _ => return Err(Error::msg(format!("{kind} does not support format"))),
         }
         println!("OK: formatted {kind} image {out} ({size} bytes)");
         return Ok(());
@@ -157,12 +161,12 @@ fn cmd_fs(kind: &str, a: &[String]) -> Result<()> {
         return cmd_ext4_build(&a[1..]);
     }
 
-    let image = a.get(1).ok_or_else(|| Error::msg("缺少镜像路径"))?;
+    let image = a.get(1).ok_or_else(|| Error::msg("missing image path"))?;
     let mut io = FileImage::open(image)?;
 
     match sub.as_str() {
         "info" => {
-            // 先做完所有可能失败的操作，避免输出半截信息后再报错。
+            // finish all operations that may fail first, to avoid printing partial info before erroring.
             let detected = detect_kind(Path::new(image))?;
             let size = io.size();
             let count = with_reader(kind, &mut io, |r| Ok(r.walk()?.len()))?;
@@ -198,7 +202,7 @@ fn cmd_fs(kind: &str, a: &[String]) -> Result<()> {
         "read" => {
             let path = a
                 .get(2)
-                .ok_or_else(|| Error::msg("用法: ... read <image> <path> [-o file]"))?;
+                .ok_or_else(|| Error::msg("Usage: ... read <image> <path> [-o file]"))?;
             let data = with_reader(kind, &mut io, |r| r.read(path))?;
             match parse_opt(a, "-o") {
                 Some(p) => {
@@ -211,16 +215,16 @@ fn cmd_fs(kind: &str, a: &[String]) -> Result<()> {
             }
         }
         "nid" => {
-            // 调试用：按 nid 读取 inode 数据（packed inode 等无路径节点）。仅 erofs 支持。
+            // for debugging: read inode data by nid (nodes without a path such as packed inodes). erofs only.
             if kind != "erofs" {
-                return Err(Error::msg("nid 仅支持 erofs"));
+                return Err(Error::msg("nid is only supported for erofs"));
             }
             let nid_s = a
                 .get(2)
-                .ok_or_else(|| Error::msg("用法: ... nid <image> <nid> [-o file]"))?;
+                .ok_or_else(|| Error::msg("Usage: ... nid <image> <nid> [-o file]"))?;
             let nid: u64 = nid_s
                 .parse()
-                .map_err(|_| Error::msg(format!("非法 nid: {nid_s}")))?;
+                .map_err(|_| Error::msg(format!("invalid nid: {nid_s}")))?;
             let data = fs_toolkit::fs::erofs::ErofsReader::open(&mut io)?.read_nid(nid)?;
             match parse_opt(a, "-o") {
                 Some(p) => {
@@ -256,7 +260,7 @@ fn cmd_fs(kind: &str, a: &[String]) -> Result<()> {
             }
             println!("OK: extracted {files} files ({bytes} bytes) to {dir}");
         }
-        other => return Err(Error::msg(format!("未知子命令: {other}"))),
+        other => return Err(Error::msg(format!("unknown subcommand: {other}"))),
     }
     Ok(())
 }
@@ -270,24 +274,26 @@ fn with_reader<R>(
         "ext4" => f(&mut fs_toolkit::fs::ext4::Ext4Reader::open(io)?),
         "erofs" => f(&mut fs_toolkit::fs::erofs::ErofsReader::open(io)?),
         "f2fs" => f(&mut fs_toolkit::fs::f2fs::F2fsReader::open(io)?),
-        _ => Err(Error::msg(format!("不支持的 FS: {kind}"))),
+        _ => Err(Error::msg(format!("unsupported FS: {kind}"))),
     }
 }
 
 fn cmd_ext4_build(a: &[String]) -> Result<()> {
     let src = a.first().ok_or_else(|| {
-        Error::msg("用法: fstool ext4 build <src-dir> <manifest> <out.img> <size>")
+        Error::msg("Usage: fstool ext4 build <src-dir> <manifest> <out.img> <size>")
     })?;
-    let manifest = a.get(1).ok_or_else(|| Error::msg("缺少 manifest"))?;
-    let out = a.get(2).ok_or_else(|| Error::msg("缺少 out.img"))?;
-    let size = parse_size(a.get(3).ok_or_else(|| Error::msg("缺少 size"))?)?;
+    let manifest = a.get(1).ok_or_else(|| Error::msg("missing manifest"))?;
+    let out = a.get(2).ok_or_else(|| Error::msg("missing out.img"))?;
+    let size = parse_size(a.get(3).ok_or_else(|| Error::msg("missing size"))?)?;
 
     let mtext = fs::read_to_string(manifest)?;
     let mut nodes: Vec<Node> = Vec::new();
     for line in mtext.lines().filter(|l| !l.is_empty()) {
         let p: Vec<&str> = line.split('\t').collect();
         if p.len() < 8 {
-            return Err(Error::msg(format!("清单行字段不足: {line}")));
+            return Err(Error::msg(format!(
+                "manifest line has too few fields: {line}"
+            )));
         }
         let (rel, ty, uid, gid, mode, target) = (
             p[0],
@@ -319,8 +325,8 @@ fn cmd_ext4_build(a: &[String]) -> Result<()> {
 fn cmd_sparse(a: &[String]) -> Result<()> {
     let sub = a
         .first()
-        .ok_or_else(|| Error::msg("用法: fstool sparse info|unpack <file>"))?;
-    let path = a.get(1).ok_or_else(|| Error::msg("缺少文件路径"))?;
+        .ok_or_else(|| Error::msg("Usage: fstool sparse info|unpack <file>"))?;
+    let path = a.get(1).ok_or_else(|| Error::msg("missing file path"))?;
     let data = fs::read(path)?;
     let img = SparseImage::parse(&data).map_err(|e| Error::msg(e.to_string()))?;
     match sub.as_str() {
@@ -344,16 +350,16 @@ fn cmd_sparse(a: &[String]) -> Result<()> {
             }
             println!("OK: unpacked {total} bytes to {out}");
         }
-        other => return Err(Error::msg(format!("未知 sparse 子命令: {other}"))),
+        other => return Err(Error::msg(format!("unknown sparse subcommand: {other}"))),
     }
     Ok(())
 }
 
 fn cmd_gpt(a: &[String]) -> Result<()> {
     if a.first().map(|s| s.as_str()) != Some("dump") {
-        return Err(Error::msg("用法: fstool gpt dump <image>"));
+        return Err(Error::msg("Usage: fstool gpt dump <image>"));
     }
-    let path = a.get(1).ok_or_else(|| Error::msg("缺少镜像路径"))?;
+    let path = a.get(1).ok_or_else(|| Error::msg("missing image path"))?;
     let table = gpt::parse(&fs::read(path)?)?;
     println!("sector_size: {}", table.sector_size);
     println!("partitions:  {}", table.entries.len());
@@ -371,9 +377,9 @@ fn cmd_gpt(a: &[String]) -> Result<()> {
 
 fn cmd_super(a: &[String]) -> Result<()> {
     if a.first().map(|s| s.as_str()) != Some("info") {
-        return Err(Error::msg("用法: fstool super info <super.img>"));
+        return Err(Error::msg("Usage: fstool super info <super.img>"));
     }
-    let path = a.get(1).ok_or_else(|| Error::msg("缺少 super.img"))?;
+    let path = a.get(1).ok_or_else(|| Error::msg("missing super.img"))?;
     let mut io = FileImage::open(path)?;
     let (parts, extents, _) = superimg::parse(&mut io)?;
     println!("partitions: {}", parts.len());
@@ -423,7 +429,7 @@ fn cmd_boot(a: &[String]) -> Result<()> {
     if sub == "unpack" {
         let path = a
             .get(1)
-            .ok_or_else(|| Error::msg("用法: fstool boot unpack <boot.img> [-d <dir>]"))?;
+            .ok_or_else(|| Error::msg("Usage: fstool boot unpack <boot.img> [-d <dir>]"))?;
         let dir = parse_opt(a, "-d").unwrap_or_else(|| format!("{path}.unpacked"));
         let mut io = FileImage::open(path)?;
         let h = fs_toolkit::image::bootimg::unpack(&mut io, Path::new(&dir))?;
@@ -433,16 +439,18 @@ fn cmd_boot(a: &[String]) -> Result<()> {
     if sub == "repack" {
         let dir = a
             .get(1)
-            .ok_or_else(|| Error::msg("用法: fstool boot repack <dir> -o <out.img>"))?;
-        let out = parse_opt(a, "-o").ok_or_else(|| Error::msg("repack 需要 -o <out.img>"))?;
+            .ok_or_else(|| Error::msg("Usage: fstool boot repack <dir> -o <out.img>"))?;
+        let out = parse_opt(a, "-o").ok_or_else(|| Error::msg("repack requires -o <out.img>"))?;
         fs_toolkit::image::bootimg::repack(Path::new(dir), Path::new(&out))?;
         println!("OK: repacked {dir} -> {out}");
         return Ok(());
     }
     if sub != "info" {
-        return Err(Error::msg("用法: fstool boot <info|unpack|repack> ..."));
+        return Err(Error::msg("Usage: fstool boot <info|unpack|repack> ..."));
     }
-    let path = a.get(1).ok_or_else(|| Error::msg("缺少 boot.img 路径"))?;
+    let path = a
+        .get(1)
+        .ok_or_else(|| Error::msg("missing boot.img path"))?;
     let mut io = FileImage::open(path)?;
     let h = fs_toolkit::image::bootimg::open(&mut io)?;
     println!("image:        {path}");
@@ -502,7 +510,7 @@ fn cmd_vboot(a: &[String]) -> Result<()> {
     if sub == "unpack" {
         let path = a
             .get(1)
-            .ok_or_else(|| Error::msg("用法: fstool vboot unpack <vendor_boot.img> [-d <dir>]"))?;
+            .ok_or_else(|| Error::msg("Usage: fstool vboot unpack <vendor_boot.img> [-d <dir>]"))?;
         let dir = parse_opt(a, "-d").unwrap_or_else(|| format!("{path}.unpacked"));
         let mut io = FileImage::open(path)?;
         let h = fs_toolkit::image::vboot::unpack(&mut io, Path::new(&dir))?;
@@ -512,18 +520,18 @@ fn cmd_vboot(a: &[String]) -> Result<()> {
     if sub == "repack" {
         let dir = a
             .get(1)
-            .ok_or_else(|| Error::msg("用法: fstool vboot repack <dir> -o <out.img>"))?;
-        let out = parse_opt(a, "-o").ok_or_else(|| Error::msg("repack 需要 -o <out.img>"))?;
+            .ok_or_else(|| Error::msg("Usage: fstool vboot repack <dir> -o <out.img>"))?;
+        let out = parse_opt(a, "-o").ok_or_else(|| Error::msg("repack requires -o <out.img>"))?;
         fs_toolkit::image::vboot::repack(Path::new(dir), Path::new(&out))?;
         println!("OK: repacked {dir} -> {out}");
         return Ok(());
     }
     if sub != "info" {
-        return Err(Error::msg("用法: fstool vboot <info|unpack|repack> ..."));
+        return Err(Error::msg("Usage: fstool vboot <info|unpack|repack> ..."));
     }
     let path = a
         .get(1)
-        .ok_or_else(|| Error::msg("缺少 vendor_boot.img 路径"))?;
+        .ok_or_else(|| Error::msg("missing vendor_boot.img path"))?;
     let mut io = FileImage::open(path)?;
     let h = fs_toolkit::image::vboot::open(&mut io)?;
     println!("image:         {path}");
@@ -564,7 +572,7 @@ fn cmd_vboot(a: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// payload 数据源：裸 payload.bin 用文件随机读；OTA zip 内 payload.bin 解压到内存。
+/// payload data source: a raw payload.bin uses file random read; payload.bin inside an OTA zip is decompressed into memory.
 enum PayloadIo {
     File(FileImage),
     Mem(fs_toolkit::io::MemImage<Vec<u8>>),
@@ -590,14 +598,14 @@ fn cmd_payload(a: &[String]) -> Result<()> {
     let sub = a.first().map(|s| s.as_str()).unwrap_or("");
     let path = a.get(1).ok_or_else(|| {
         Error::msg(
-            "用法: fstool payload <info|list|extract> <payload.bin|ota.zip> [-p part] [-o file]",
+            "Usage: fstool payload <info|list|extract> <payload.bin|ota.zip> [-p part] [-o file]",
         )
     })?;
     let mut f = FileImage::open(path)?;
     let head = f.read_at(0, 4)?;
     let is_zip = head.len() >= 2 && &head[0..2] == b"PK";
     let mut io = if is_zip {
-        println!("input:        OTA zip (提取 payload.bin)");
+        println!("input:        OTA zip (extract payload.bin)");
         let bytes = payload_from_zip(&mut f)?;
         PayloadIo::Mem(fs_toolkit::io::MemImage::new(bytes))
     } else {
@@ -634,12 +642,12 @@ fn cmd_payload(a: &[String]) -> Result<()> {
                 .iter()
                 .position(|s| s == "-p")
                 .and_then(|i| a.get(i + 1))
-                .ok_or_else(|| Error::msg("extract 需要 -p <分区名>"))?;
+                .ok_or_else(|| Error::msg("extract requires -p <partition name>"))?;
             let out = a
                 .iter()
                 .position(|s| s == "-o")
                 .and_then(|i| a.get(i + 1))
-                .ok_or_else(|| Error::msg("extract 需要 -o <输出文件>"))?;
+                .ok_or_else(|| Error::msg("extract requires -o <output file>"))?;
             let data = p.extract(&mut io, part)?;
             std::fs::write(out, &data)?;
             println!("extracted {part} -> {out} ({} bytes)", data.len());
@@ -649,12 +657,12 @@ fn cmd_payload(a: &[String]) -> Result<()> {
                 .iter()
                 .position(|s| s == "-p")
                 .and_then(|i| a.get(i + 1))
-                .ok_or_else(|| Error::msg("apply 需要 -p <分区名>"))?;
+                .ok_or_else(|| Error::msg("apply requires -p <partition name>"))?;
             let out = a
                 .iter()
                 .position(|s| s == "-o")
                 .and_then(|i| a.get(i + 1))
-                .ok_or_else(|| Error::msg("apply 需要 -o <输出文件>"))?;
+                .ok_or_else(|| Error::msg("apply requires -o <output file>"))?;
             let old = match parse_opt(a, "--old") {
                 Some(pth) => Some(fs::read(&pth)?),
                 None => None,
@@ -663,7 +671,7 @@ fn cmd_payload(a: &[String]) -> Result<()> {
             std::fs::write(out, &data)?;
             println!("applied {part} -> {out} ({} bytes)", data.len());
         }
-        other => return Err(Error::msg(format!("未知 payload 子命令 {other}"))),
+        other => return Err(Error::msg(format!("unknown payload subcommand {other}"))),
     }
     Ok(())
 }

@@ -1,20 +1,20 @@
-//! f2fs 写侧：从 Node 树构建 f2fs 镜像（与 [`super::reader::F2fsReader`] 字节级对齐）。
+//! f2fs write side: build an f2fs image from a Node tree (byte-level aligned with [`super::reader::F2fsReader`]).
 //!
-//! 基于 format.rs 的最小布局扩展为动态节点树：
-//! - 结构区固定：SB(2B) + CP(2 seg) + SIT(2 seg) + NAT(2 seg) + SSA(1 seg)，主区域从第 4096 块开始。
-//! - node block 与 data block 分入不同 main segment，保证 SSA footer 的 NODE/DATA 类型单一。
-//! - checkpoint 携带 6 个 current summary block（3 node + 3 data），cp_pack_total=8。
-//! - SIT valid_map 使用 f2fs 的 MSB-first 位序；dentry_bitmap 使用 little-endian 位序。
-//! - NAT：nid → node 物理块（9B entry，单块 455 项），主备各写一份。
-//! - 目录数据块：bitmap(27B) + 214×dentry(11B) + filenames(214×8B)，含 "."/".."；
-//!   长文件名占用连续 filename slot，不另开 i_addr 块。
-//! - 块映射：i_addr 前 923 直接块 + i_nid[0..4] 的 direct/indirect/double-indirect
-//!   node block，支持大文件（5MiB 直接节点、12MiB 间接节点均验证通过）。
-//! - 限制：节点总数 ≤ 453（单 NAT block，含保留 nid 1/2）；超出返回明确错误。
-//! - 外部验证：f2fs-tools `fsck.f2fs` 全项 Ok（含 Unreachable nat / SIT bitmap /
+//! Extends format.rs's minimal layout into a dynamic node tree:
+//! - structure area fixed: SB(2B) + CP(2 seg) + SIT(2 seg) + NAT(2 seg) + SSA(1 seg), main area starts at block 4096.
+//! - node blocks and data blocks go into different main segments, keeping the SSA footer's NODE/DATA type uniform.
+//! - checkpoint carries 6 current summary blocks (3 node + 3 data), cp_pack_total=8.
+//! - SIT valid_map uses f2fs's MSB-first bit order; dentry_bitmap uses little-endian bit order.
+//! - NAT: nid -> node physical block (9B entry, 455 per block), one main copy and one backup.
+//! - directory data block: bitmap(27B) + 214xdentry(11B) + filenames(214x8B), including "."/"..";
+//!   long filenames occupy consecutive filename slots, no extra i_addr blocks.
+//! - block mapping: i_addr's first 923 direct blocks + i_nid[0..4]'s direct/indirect/double-indirect
+//!   node blocks, supporting large files (5MiB direct nodes, 12MiB indirect nodes both verified).
+//! - limitation: total nodes <= 453 (a single NAT block, including reserved nids 1/2); exceeding returns a clear error.
+//! - external verification: f2fs-tools `fsck.f2fs` all items Ok (including Unreachable nat / SIT bitmap /
 //!   valid block/node/inode count / i_blocks / other corrupted bugs）。
 //!
-//! 与 format.rs 共用同样的 superblock/checkpoint 结构，保证 f2fs 工具/内核可识别。
+//! uses the same superblock/checkpoint structures as format.rs, ensuring f2fs tools/kernel can recognize it.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -40,7 +40,7 @@ const SEG_NAT: u32 = 2;
 const SEG_SSA: u32 = 1;
 const VOLUME_LABEL: &[u8] = b"fs-toolkit";
 
-// superblock 偏移
+// superblock offsets
 const SB_OFFSET: usize = 1024;
 const SB_MAGIC: usize = 0x000;
 const SB_MAJOR_VER: usize = 0x004;
@@ -72,7 +72,7 @@ const SB_VOLUME_NAME: usize = 0x07C;
 const SB_FEATURE: usize = 0x884;
 const SB_CRC: usize = 0xBFC;
 
-// checkpoint 偏移
+// checkpoint offsets
 const CP_VERSION: usize = 0x000;
 const CP_USER_BLOCK_COUNT: usize = 0x008;
 const CP_VALID_BLOCK_COUNT: usize = 0x010;
@@ -92,7 +92,7 @@ const CP_SIT_VER_BITMAP_BYTESIZE: usize = 0x09C;
 const CP_NAT_VER_BITMAP_BYTESIZE: usize = 0x0A0;
 const CP_CHECKSUM_OFFSET: usize = 0x0A4;
 
-// inode 字段
+// inode fields
 const INODE_I_MODE: usize = 0x000;
 const INODE_I_ADVISE: usize = 0x002;
 const INODE_I_INLINE: usize = 0x003;
@@ -121,7 +121,7 @@ const DENTRY_ENTRY_SIZE: usize = 11;
 const INODE_ADDRS: usize = 923;
 const NODE_ADDRS: usize = 1018;
 
-// f2fs dentry file_type 使用 include/f2fs_fs.h 的 FILE_TYPE 枚举：
+// f2fs dentry file_type uses the FILE_TYPE enum from include/f2fs_fs.h:
 // UNKNOWN=0, REG=1, DIR=2, CHR=3, BLK=4, FIFO=5, SOCK=6, SYMLINK=7。
 const FILE_TYPE_DIR: u8 = 2;
 const FILE_TYPE_FILE: u8 = 1;
@@ -130,7 +130,7 @@ const FILE_TYPE_SYMLINK: u8 = 7;
 const CURSEG_WARM_DATA: u8 = 1;
 const CURSEG_HOT_NODE: u8 = 3;
 
-/// f2fs 镜像构建器。
+/// f2fs image builder.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct F2fsWriter;
 
@@ -156,7 +156,7 @@ impl FsWriter for F2fsWriter {
         let need = plan.image_size();
         if need > total_size {
             return Err(Error::msg(format!(
-                "f2fs 内容需 {need} 字节，超过分区 {total_size} 字节"
+                "f2fs contents need {need} bytes, exceeding partition {total_size} bytes"
             )));
         }
         let mut w = Sink::new(out);
@@ -198,7 +198,7 @@ struct ExtraNode {
     node_blk: u32,
     owner: usize,
     kind: ExtraNodeKind,
-    /// Direct: 文件内 data block 序号；Indirect: direct node nid；DoubleIndirect: indirect node nid。
+    /// Direct: data block index within a file; Indirect: a direct node's nid; DoubleIndirect: an indirect node's nid.
     values: Vec<u32>,
 }
 
@@ -222,7 +222,7 @@ struct Plan {
     node_used: u32,
     data_used: u32,
     data_summaries: Vec<DataSummary>,
-    // 元数据块地址
+    // metadata block addresses
     cp_blkaddr: u32,
     sit_blkaddr: u32,
     nat_blkaddr: u32,
@@ -231,19 +231,19 @@ struct Plan {
 }
 
 impl Plan {
-    // 索引循环用于在同一迭代中修改 list[idx] 的多个字段（data_blks/i_nids）
-    // 并向 extra_nodes 追加、递增 next_nid；iter_mut 会与后续 list[owner] 的
-    // 可变借用冲突，故索引访问是刻意选择。
+    // the index loop is used to modify multiple fields of list[idx] in one iteration (data_blks/i_nids)
+    // and to append to extra_nodes and increment next_nid; iter_mut would conflict with the subsequent
+    // mutable borrow of list[owner], so indexed access is a deliberate choice.
     #[allow(clippy::needless_range_loop)]
     fn build(nodes: &[Node]) -> Result<Self> {
-        // 固定结构区布局
+        // fixed structure area layout
         let cp_blkaddr = BLOCKS_PER_SEG;
         let sit_blkaddr = cp_blkaddr + 2 * BLOCKS_PER_SEG;
         let nat_blkaddr = sit_blkaddr + 2 * BLOCKS_PER_SEG;
         let ssa_blkaddr = nat_blkaddr + 2 * BLOCKS_PER_SEG;
         let main_blkaddr = ssa_blkaddr + BLOCKS_PER_SEG;
 
-        // 1) 目录集合（根 + 隐式父 + 显式目录）
+        // 1) directory set (root + implicit parents + explicit directories)
         let mut dirs = std::collections::BTreeSet::new();
         dirs.insert(String::new());
         for n in nodes {
@@ -256,7 +256,7 @@ impl Plan {
             }
         }
 
-        // 2) 建节点列表：root 固定 nid=3，其余从 4 递增
+        // 2) build the node list: root fixed nid=3, others incrementing from 4
         let mut list: Vec<PNode> = Vec::new();
         let mut index: BTreeMap<String, usize> = BTreeMap::new();
         // root
@@ -318,7 +318,7 @@ impl Plan {
             let data = match &n.content {
                 Content::Inline(v) => v.clone(),
                 Content::HostFile(path) => std::fs::read(path)
-                    .map_err(|e| Error::msg(format!("f2fs: 读取 {:?} 失败: {e}", path)))?,
+                    .map_err(|e| Error::msg(format!("f2fs: failed to read {:?}: {e}", path)))?,
                 Content::None if n.entry.kind == EntryKind::Symlink => n
                     .entry
                     .symlink_target
@@ -350,7 +350,7 @@ impl Plan {
             next_nid += 1;
         }
 
-        // 3) 父子关系（按名字排序，dentry 需有序）
+        // 3) parent-child relations (sorted by name, dentry must be ordered)
         let names: Vec<String> = list.iter().map(|p| p.name.clone()).collect();
         for i in 0..list.len() {
             if list[i].path.is_empty() {
@@ -370,7 +370,7 @@ impl Plan {
         }
         for i in 0..list.len() {
             if list[i].kind != EntryKind::Dir {
-                continue; // 普通文件/symlink 的 nlink 保持为 1
+                continue; // regular files/symlinks keep nlink at 1
             }
             let subs = list[i]
                 .children
@@ -380,12 +380,12 @@ impl Plan {
             list[i].nlink = 2 + subs as u32;
         }
 
-        // 4) 建立文件块映射。inode 内 923 个直接地址，其后走 i_nid[0..4]：
-        //    direct(2) / indirect(2) / double-indirect(1)，与 f2fs-tools 官方布局一致。
+        // 4) build file block mappings. 923 direct addresses in the inode, then i_nid[0..4]:
+        //    direct(2) / indirect(2) / double-indirect(1), consistent with the official f2fs-tools layout.
         let mut extra_nodes: Vec<ExtraNode> = Vec::new();
         for idx in 0..list.len() {
             if list[idx].kind == EntryKind::Dir {
-                list[idx].data_blks.push(0); // 目录 dentry block 后面分配物理地址
+                list[idx].data_blks.push(0); // physical address allocated after the directory dentry block
                 continue;
             }
             let nblocks = list[idx].data.len().div_ceil(BLOCK_SIZE);
@@ -492,15 +492,15 @@ impl Plan {
 
         if list.len() + extra_nodes.len() > NAT_ENTRY_PER_BLOCK as usize - 2 {
             return Err(Error::msg(format!(
-                "f2fs 节点总数 {} 超过单 NAT block 可用上限 {}（含保留 nid 1/2）",
+                "f2fs node count {} exceeds the single NAT block usable limit {} (including reserved nids 1/2)",
                 list.len() + extra_nodes.len(),
                 NAT_ENTRY_PER_BLOCK - 2
             )));
         }
 
-        // 5) 块分配。SSA footer 以 segment 区分 node/data，二者必须落在不同 main segment。
+        // 5) block allocation. The SSA footer distinguishes node/data by segment; they must be in different main segments.
         let node_count = (list.len() + extra_nodes.len()) as u32;
-        let node_segments = node_count / BLOCKS_PER_SEG + 1; // 末尾保留空闲块给 curseg
+        let node_segments = node_count / BLOCKS_PER_SEG + 1; // reserve free blocks at the end for curseg
         let node_blkaddr = main_blkaddr;
         let mut next_node = node_blkaddr;
         for p in &mut list {
@@ -539,7 +539,7 @@ impl Plan {
             }
             let _ = idx;
         }
-        // Direct node 中的值已从「文件内块序号」改写为物理块地址。
+        // values in Direct nodes have been rewritten from "block index within file" to physical block addresses.
         for e in &mut extra_nodes {
             if e.kind != ExtraNodeKind::Direct {
                 continue;
@@ -557,11 +557,11 @@ impl Plan {
         }
 
         let data_used = next_data - data_blkaddr;
-        let data_segments = data_used / BLOCKS_PER_SEG + 1; // 末尾保留空闲块给 curseg
+        let data_segments = data_used / BLOCKS_PER_SEG + 1; // reserve free blocks at the end for curseg
         let seg_main = node_segments + data_segments;
         if seg_main > BLOCKS_PER_SEG {
             return Err(Error::msg(format!(
-                "f2fs 主区需 {seg_main} 个 segment，超过单 SSA 区上限 {BLOCKS_PER_SEG}"
+                "f2fs main area needs {seg_main} segments, exceeding the single SSA area limit {BLOCKS_PER_SEG}"
             )));
         }
         let segment_count = SEG_CKPT + SEG_SIT + SEG_NAT + SEG_SSA + seg_main;
@@ -592,12 +592,12 @@ impl Plan {
         self.image_blocks as u64 * BLOCK_SIZE as u64
     }
 
-    /// 全部 node block 数（inode + 间接节点），按物理分配顺序排列。
+    /// total number of node blocks (inode + indirect nodes), in physical allocation order.
     fn node_count(&self) -> usize {
         self.nodes.len() + self.extra_nodes.len()
     }
 
-    /// 第 idx 个 node block 的 nid（idx 按物理分配顺序）。
+    /// the nid of the idx-th node block (idx in physical allocation order).
     fn node_nid(&self, idx: usize) -> u32 {
         if idx < self.nodes.len() {
             self.nodes[idx].nid
@@ -606,7 +606,7 @@ impl Plan {
         }
     }
 
-    /// 第 idx 个 node block 的 footer ino：inode 自身即 nid，间接节点指向 owner inode。
+    /// the footer ino of the idx-th node block: an inode is its own nid, an indirect node points to the owner inode.
     fn node_ino(&self, idx: usize) -> u32 {
         if idx < self.nodes.len() {
             self.nodes[idx].nid
@@ -616,7 +616,7 @@ impl Plan {
         }
     }
 
-    /// 第 idx 个 node block 的物理块地址。
+    /// the physical block address of the idx-th node block.
     fn node_blk(&self, idx: usize) -> u32 {
         if idx < self.nodes.len() {
             self.nodes[idx].node_blk
@@ -627,9 +627,9 @@ impl Plan {
 
     fn emit(&self, w: &mut Sink<'_>) -> Result<()> {
         let total_blocks = self.image_blocks;
-        let seg0_blkaddr = self.cp_blkaddr; // fsck 要求 segment0_blkaddr == cp_blkaddr
+        let seg0_blkaddr = self.cp_blkaddr; // fsck requires segment0_blkaddr == cp_blkaddr
 
-        // superblock 主副本 + 备份
+        // superblock main copy + backup
         for &off in &[SB_OFFSET, BLOCK_SIZE + SB_OFFSET] {
             let mut sb = vec![0u8; 0x1000];
             put_u32(&mut sb, SB_MAGIC, F2FS_MAGIC);
@@ -640,7 +640,7 @@ impl Plan {
             put_u8(&mut sb, SB_LOG_BLOCKSIZE, 12);
             put_u8(&mut sb, SB_LOG_BLOCKS_PER_SEG, 9);
             put_u8(&mut sb, SB_SEGS_PER_SEC, 1);
-            put_u32(&mut sb, SB_SECS_PER_ZONE, 1); // segs_per_zone = segs_per_sec * secs_per_zone，不能为 0
+            put_u32(&mut sb, SB_SECS_PER_ZONE, 1); // segs_per_zone = segs_per_sec * secs_per_zone, must not be 0
             put_u64(&mut sb, SB_BLOCK_COUNT, total_blocks as u64);
             put_u32(&mut sb, SB_SECTION_COUNT, self.segment_count);
             put_u32(&mut sb, SB_SEGMENT_COUNT, self.segment_count);
@@ -659,12 +659,12 @@ impl Plan {
             put_u32(&mut sb, SB_NODE_INO, 1);
             put_u32(&mut sb, SB_META_INO, 2);
             sb[SB_VOLUME_NAME..SB_VOLUME_NAME + VOLUME_LABEL.len()].copy_from_slice(VOLUME_LABEL);
-            put_u32(&mut sb, SB_FEATURE, 0); // 最小特性集，与 format.rs 一致
-            put_u32(&mut sb, SB_CRC, 0); // checksum 省略（reader 不校验）
+            put_u32(&mut sb, SB_FEATURE, 0); // minimal feature set, consistent with format.rs
+            put_u32(&mut sb, SB_CRC, 0); // checksum omitted (reader doesn't verify)
             w.write_at(off as u64, &sb)?;
         }
 
-        // checkpoint 主副本 + 备份
+        // checkpoint main copy + backup
         let sit_ver_bytes = (SEG_SIT * BLOCKS_PER_SEG).div_ceil(8);
         let nat_ver_bytes = (SEG_NAT * BLOCKS_PER_SEG).div_ceil(8);
         let node_curseg = self.node_segments - 1;
@@ -672,11 +672,11 @@ impl Plan {
         let data_curseg = self.node_segments + self.data_segments - 1;
         let data_blkoff = self.data_used - (data_curseg - self.node_segments) * BLOCKS_PER_SEG;
 
-        // checkpoint 内需要携带 6 个 current summary block：3 node + 3 data。
+        // the checkpoint needs to carry 6 current summary blocks: 3 node + 3 data.
         let set_summary = |block: &mut [u8], idx: usize, nid: u32, ofs: u16| {
             let off = idx * SUMMARY_SIZE;
             put_u32(block, off, nid);
-            block[off + 4] = 0; // version，与 NAT version 一致
+            block[off + 4] = 0; // version, consistent with NAT version
             put_u16(block, off + 5, ofs);
         };
         let seal_summary = |block: &mut [u8], entry_type: u8| {
@@ -745,7 +745,7 @@ impl Plan {
             put_u32(&mut c, CP_SIT_VER_BITMAP_BYTESIZE, sit_ver_bytes);
             put_u32(&mut c, CP_NAT_VER_BITMAP_BYTESIZE, nat_ver_bytes);
             // checkpoint CRC：offset@0xFFC，CRC32(poly 0xEDB88320, init=F2FS_SUPER_MAGIC,
-            // 范围 cp[0..0xFFC])，无 final xor（f2fs_cal_crc32 语义）。
+            // range cp[0..0xFFC]), no final xor (f2fs_cal_crc32 semantics).
             let crc_off = BLOCK_SIZE - 4;
             put_u32(&mut c, CP_CHECKSUM_OFFSET, crc_off as u32);
             let crc = f2fs_crc32(F2FS_MAGIC, &c[..crc_off]);
@@ -760,12 +760,12 @@ impl Plan {
             w.write_at((cp + 7) as u64 * BLOCK_SIZE as u64, &c)?;
         }
 
-        // SIT：segment 从 cp_blkaddr 开始计数（SB 所在的前 512 块不计入 segment_count）。
-        // SIT 区只描述 main area segment，索引从 0 开始，不含 CP/SIT/NAT/SSA 元数据段。
+        // SIT: segments count from cp_blkaddr (the first 512 blocks holding the SB aren't counted in segment_count).
+        // the SIT area describes only main-area segments, indexed from 0, excluding CP/SIT/NAT/SSA metadata segments.
         let sit_blocks = self.seg_main.div_ceil(SIT_ENTRY_PER_BLOCK);
         let mut sit = vec![0u8; sit_blocks as usize * BLOCK_SIZE];
         let mut set_sit = |seg: u32, vblocks: u16, seg_type: u8, bits: &[usize]| {
-            let blk = seg / SIT_ENTRY_PER_BLOCK; // 相对 SIT 区起始块，不是绝对块号
+            let blk = seg / SIT_ENTRY_PER_BLOCK; // relative to the SIT area's start block, not the absolute block number
             let idx = (seg % SIT_ENTRY_PER_BLOCK) as usize;
             let off = blk as usize * BLOCK_SIZE + idx * SIT_ENTRY_SIZE;
             if off + SIT_ENTRY_SIZE > sit.len() {
@@ -775,8 +775,8 @@ impl Plan {
             sit[off..off + 2].copy_from_slice(&vbits.to_le_bytes());
             for &bit in bits {
                 if bit < SIT_VBLOCK_MAP_SIZE * 8 {
-                    // f2fs SIT valid_map 使用 f2fs_test_bit 的 MSB-first 位序，
-                    // 与 dentry_bitmap 的 little-endian 位序不同。
+                    // f2fs SIT valid_map uses f2fs_test_bit's MSB-first bit order,
+                    // different from dentry_bitmap's little-endian bit order.
                     sit[off + 2 + bit / 8] |= 1 << (7 - (bit % 8));
                 }
             }
@@ -802,20 +802,20 @@ impl Plan {
             w.write_at(blk as u64 * BLOCK_SIZE as u64, &sit)?;
         }
 
-        // NAT：nid → node 物理块。SEG_NAT=2 表示主备各 1 segment，
-        // 每个 NAT segment 512 block；本实现限制单 NAT block，故只写第一块的两份副本。
+        // NAT: nid -> node physical block. SEG_NAT=2 means one segment each for main and backup,
+        // each NAT segment has 512 blocks; this implementation limits to one NAT block, so only the first block's two copies are written.
         let mut nat = vec![0u8; SEG_NAT as usize * BLOCK_SIZE];
         for i in 0..self.node_count() {
             let nid = self.node_nid(i);
             let off = nid as usize * 9;
             if off + 9 > nat.len() {
-                return Err(Error::msg(format!("NAT 越界: nid {nid}")));
+                return Err(Error::msg(format!("NAT out of bounds: nid {nid}")));
             }
-            nat[off] = 0; // version：与 SSA summary / node footer 的 cp_ver 一致
+            nat[off] = 0; // version: consistent with SSA summary / node footer's cp_ver
             nat[off + 1..off + 5].copy_from_slice(&self.node_ino(i).to_le_bytes());
             nat[off + 5..off + 9].copy_from_slice(&self.node_blk(i).to_le_bytes());
         }
-        // node inode(nid=1) 与 meta inode(nid=2) 是 f2fs 保留项，fsck 要求其 NAT 有效。
+        // node inode(nid=1) and meta inode(nid=2) are f2fs reserved entries, fsck requires their NAT to be valid.
         for &special in &[1u32, 2u32] {
             let off = special as usize * 9;
             nat[off] = 0;
@@ -826,8 +826,8 @@ impl Plan {
             w.write_at(blk as u64 * BLOCK_SIZE as u64, &nat)?;
         }
 
-        // SSA：每个 main segment 一个 summary block；footer 标明 node/data 类型。
-        // 必须在 node/data block 之前写，Sink 是顺序输出，不支持回写。
+        // SSA: one summary block per main segment; the footer marks the node/data type.
+        // must be written before node/data blocks, Sink is sequential output, no write-back.
         let mut ssa = vec![0u8; self.seg_main as usize * BLOCK_SIZE];
         for s in 0..self.node_segments {
             let start = s as usize * BLOCK_SIZE;
@@ -865,8 +865,8 @@ impl Plan {
             put_u32(&mut node, INODE_I_GID, p.gid);
             put_u32(&mut node, INODE_I_LINKS, p.nlink);
             put_u64(&mut node, INODE_I_SIZE, p.size);
-            // f2fs-tools 的 fsck 将 i_blocks 与 blk_cnt 直接比较（单位 4KiB block）：
-            // blk_cnt = inode node block(1) + 数据块 + 该 inode 的间接 node block 数。
+            // f2fs-tools' fsck compares i_blocks directly with blk_cnt (in units of 4KiB blocks):
+            // blk_cnt = inode node block(1) + data blocks + that inode's indirect node block count.
             let extra = self
                 .extra_nodes
                 .iter()
@@ -878,9 +878,9 @@ impl Plan {
                 (p.data_blks.len() + 1 + extra) as u64,
             );
             put_u32(&mut node, INODE_I_GENERATION, 1);
-            put_u32(&mut node, INODE_I_PINO, p.parent_nid); // fsck 用 i_pino 校验父子关系
+            put_u32(&mut node, INODE_I_PINO, p.parent_nid); // fsck uses i_pino to verify parent-child relations
             node[INODE_I_DIR_LEVEL] = 0;
-            // 前 923 个数据块地址直接存 inode；超过部分走 i_nid 间接节点。
+            // the first 923 data block addresses are stored directly in the inode; the excess goes through i_nid indirect nodes.
             for (i, &blk) in p.data_blks.iter().enumerate().take(INODE_ADDRS) {
                 put_u32(&mut node, INODE_I_ADDR + i * 4, blk);
             }
@@ -895,9 +895,9 @@ impl Plan {
             w.write_at(p.node_blk as u64 * BLOCK_SIZE as u64, &node)?;
         }
 
-        // 间接 node blocks（direct / indirect / double-indirect）。
-        // direct node 的 addr 数组在 build 中已改写为物理块地址；
-        // indirect/double-indirect 的 nid 数组存子 node 的 nid。
+        // indirect node blocks (direct / indirect / double-indirect).
+        // direct node's addr array was rewritten to physical block addresses in build;
+        // indirect/double-indirect's nid arrays store the child nodes' nids.
         for e in &self.extra_nodes {
             let mut node = vec![0u8; BLOCK_SIZE];
             for (i, &v) in e.values.iter().enumerate().take(NODE_ADDRS) {
@@ -914,10 +914,10 @@ impl Plan {
         // data blocks
         for p in &self.nodes {
             if p.kind == EntryKind::Dir {
-                // 目录数据块：bitmap + dentry + filenames（含 "."/".."）
+                // directory data block: bitmap + dentry + filenames (including "."/"..")
                 let mut d = vec![0u8; BLOCK_SIZE];
                 let mut slots: Vec<(u32, &[u8], u8)> = Vec::new();
-                // "." 与 ".."（f2fs 惯例显式存在）
+                // "." and ".." (explicitly present per f2fs convention)
                 slots.push((p.nid, b".", FILE_TYPE_DIR));
                 slots.push((p.parent_nid, b"..", FILE_TYPE_DIR));
                 for &c in &p.children {
@@ -936,7 +936,7 @@ impl Plan {
                     .sum();
                 if total_slots > DENTRY_SLOTS {
                     return Err(Error::msg(format!(
-                        "目录 {} 的 dentry slot 数 {} 超过 f2fs 单块上限 {DENTRY_SLOTS}",
+                        "directory {} has {} dentry slots, exceeding the f2fs single-block limit {DENTRY_SLOTS}",
                         p.path, total_slots
                     )));
                 }
@@ -951,7 +951,7 @@ impl Plan {
                     put_u32(&mut d, eoff + 4, nid);
                     put_u16(&mut d, eoff + 8, name.len() as u16);
                     d[eoff + 10] = ftype_val;
-                    // f2fs 长文件名占用连续的 filename slot，不是额外 i_addr 块。
+                    // f2fs long filenames occupy consecutive filename slots, not extra i_addr blocks.
                     let noff = DENTRY_FILENAMES + slot * 8;
                     d[noff..noff + name.len()].copy_from_slice(name);
                     slot += nslots;
@@ -970,8 +970,8 @@ impl Plan {
             }
         }
 
-        // SB 的 block_count 是补齐后的整 segment；文件也必须补到同样长度，
-        // 否则 fsck 会把尾部缺失当作截断镜像并触发额外修复。
+        // the SB's block_count is the padded whole segment; files must also be padded to the same length,
+        // otherwise fsck would treat the missing tail as a truncated image and trigger extra repair.
         w.write_at(total_blocks as u64 * BLOCK_SIZE as u64, &[])?;
         Ok(())
     }
@@ -990,8 +990,8 @@ fn ftype(kind: EntryKind) -> u8 {
     }
 }
 
-/// f2fs 文件名 hash（与 format.rs 一致）
-/// f2fs CRC32：反射多项式 0xEDB88320，初值由调用方给（checkpoint 用 F2FS_MAGIC），无 final xor。
+/// f2fs filename hash (consistent with format.rs)
+/// f2fs CRC32: reflected polynomial 0xEDB88320, initial value given by the caller (checkpoint uses F2FS_MAGIC), no final xor.
 fn f2fs_crc32(mut crc: u32, data: &[u8]) -> u32 {
     for &b in data {
         crc ^= b as u32;
@@ -1003,7 +1003,7 @@ fn f2fs_crc32(mut crc: u32, data: &[u8]) -> u32 {
 }
 
 fn hash_filename(name: &[u8]) -> u32 {
-    // f2fs 官方：对 "." 与 ".." 特判为 0
+    // f2fs official: special-case "." and ".." to 0
     if name.len() <= 2 && name[0] == b'.' && (name.len() == 1 || name[1] == b'.') {
         return 0;
     }
@@ -1096,13 +1096,13 @@ impl<'a> Sink<'a> {
             let n = gap.min(zeros.len() as u64) as usize;
             self.out
                 .write_all(&zeros[..n])
-                .map_err(|e| Error::msg(format!("f2fs 补零失败: {e}")))?;
+                .map_err(|e| Error::msg(format!("f2fs zero-fill failed: {e}")))?;
             gap -= n as u64;
         }
         self.pos = off.max(self.pos);
         self.out
             .write_all(data)
-            .map_err(|e| Error::msg(format!("f2fs 写失败: {e}")))?;
+            .map_err(|e| Error::msg(format!("f2fs write failed: {e}")))?;
         self.pos += data.len() as u64;
         Ok(())
     }
@@ -1132,7 +1132,7 @@ mod tests {
         assert_eq!(
             entries.len(),
             4,
-            "条目: {:?}",
+            "entries: {:?}",
             entries.iter().map(|e| &e.path).collect::<Vec<_>>()
         );
         assert_eq!(r.read("system/build.prop").unwrap(), b"ro.build=1\n");
@@ -1143,17 +1143,20 @@ mod tests {
 
     #[test]
     fn f2fs_writer_large_file_direct_node() {
-        // 5MiB > 923 直接块(≈3.78MiB)，触发 direct node 映射。
+        // 5MiB > 923 direct blocks (~3.78MiB), triggering direct node mapping.
         let big = vec![0x5Au8; 5 * 1024 * 1024 + 123];
         let nodes = vec![Node::dir("d"), Node::file("d/big.bin", big.clone())];
         let mut w = F2fsWriter::new();
         let img = w.build_vec(&nodes).unwrap();
         let plan = Plan::build(&nodes).unwrap();
-        assert!(!plan.extra_nodes.is_empty(), "应生成 direct node");
+        assert!(
+            !plan.extra_nodes.is_empty(),
+            "should generate a direct node"
+        );
         assert_eq!(plan.extra_nodes[0].kind, ExtraNodeKind::Direct);
         assert!(plan.next_nid > plan.nodes.len() as u32 + 3);
-        // 磁盘布局：i_nid[0] 指向 direct node；i_blocks 计入间接块；
-        // NAT 主备均覆盖该 indirect nid（fsck unreachable 全 Ok 的关键）。
+        // on-disk layout: i_nid[0] points to the direct node; i_blocks counts the indirect block;
+        // NAT main and backup both cover that indirect nid (key to fsck unreachable being all Ok).
         let big_nid = plan.nodes.iter().find(|p| p.name == "big.bin").unwrap().nid;
         let ino_blk = plan
             .nodes
@@ -1167,7 +1170,7 @@ mod tests {
                 .try_into()
                 .unwrap(),
         );
-        assert_ne!(nid0, 0, "i_nid[0] 应指向 direct node");
+        assert_ne!(nid0, 0, "i_nid[0] should point to the direct node");
         let ndata = (big.len().div_ceil(BLOCK_SIZE) + 1 + plan.extra_nodes.len()) as u64;
         assert_eq!(
             u64::from_le_bytes(
@@ -1176,7 +1179,7 @@ mod tests {
                     .unwrap()
             ),
             ndata,
-            "i_blocks 应计入间接 node"
+            "i_blocks should count the indirect node"
         );
         let nat = &img[plan.nat_blkaddr as usize * BLOCK_SIZE..];
         assert_ne!(
@@ -1186,7 +1189,7 @@ mod tests {
                     .unwrap()
             ),
             0,
-            "NAT 应覆盖 direct node"
+            "NAT should cover the direct node"
         );
         let mut mem = MemImage::new(&img);
         let mut r = F2fsReader::open(&mut mem).unwrap();
@@ -1195,7 +1198,7 @@ mod tests {
 
     #[test]
     fn f2fs_writer_huge_file_indirect_node() {
-        // > 923 + 2×1018 = 2959 块(≈11.5MiB)，触发 indirect node 映射。
+        // > 923 + 2x1018 = 2959 blocks (~11.5MiB), triggering indirect node mapping.
         let big = vec![0xC3u8; 12 * 1024 * 1024 + 777];
         let nodes = vec![Node::file("huge.bin", big.clone())];
         let mut w = F2fsWriter::new();
@@ -1205,7 +1208,7 @@ mod tests {
             plan.extra_nodes
                 .iter()
                 .any(|e| e.kind == ExtraNodeKind::Indirect),
-            "应生成 indirect node"
+            "should generate an indirect node"
         );
         let mut mem = MemImage::new(&img);
         let mut r = F2fsReader::open(&mut mem).unwrap();
@@ -1225,7 +1228,7 @@ mod tests {
 
     #[test]
     fn f2fs_writer_on_disk_spec() {
-        // 固化曾被官方 fsck 判错的布局点：cp pack、SIT 位序/类型、SSA footer、symlink ftype。
+        // fix layout points once judged wrong by the official fsck: cp pack, SIT bit order/type, SSA footer, symlink ftype.
         let nodes = vec![
             Node::dir("system"),
             Node::file("system/build.prop", b"ro.build=1\n".to_vec()),
@@ -1243,7 +1246,7 @@ mod tests {
         let vbits = u16::from_le_bytes(sit[0..2].try_into().unwrap());
         assert_eq!(vbits & 0x03FF, 4);
         assert_eq!((vbits >> 10) & 7, CURSEG_HOT_NODE as u16);
-        assert_eq!(sit[2], 0b1111_0000); // MSB-first: 已分配 block 0..3
+        assert_eq!(sit[2], 0b1111_0000); // MSB-first: blocks 0..3 allocated
 
         let ssa_node = &img[3584 * BLOCK_SIZE..3585 * BLOCK_SIZE];
         let ssa_data = &img[3585 * BLOCK_SIZE..3586 * BLOCK_SIZE];
@@ -1269,6 +1272,6 @@ mod tests {
             }
             slot += name_len.div_ceil(8);
         }
-        assert!(found, "root dentry 中未找到 init");
+        assert!(found, "init not found in root dentry");
     }
 }

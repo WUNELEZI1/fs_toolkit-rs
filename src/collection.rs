@@ -1,19 +1,19 @@
-//! 统一文件系统能力集合（facade）——供外部项目零耦合调用的唯一入口。
+//! Unified filesystem capability facade -- the single zero-coupling entry point for external projects.
 //!
-//! # 设计目标
+//! # Design goals
 //!
-//! 外部项目（如 mtkclient-rs 及后续项目）只需依赖本 crate 的 [`FsCollection`]：
-//! - **bytes 边界**：所有方法 `&[u8]` 进、owned 数据出，不暴露内部 superblock /
-//!   extent / inode 结构，也不要求调用方理解 `RandomRead` 抽象。
-//! - **稳定错误码**：错误通过 [`ErrorKind`] 结构化分类，消息仅供人类阅读。
-//! - **能力清单**：[`FsCollection::capabilities`] 返回稳定的 token 列表，调用方
-//!   可据此做能力探测与降级，而无需字符串匹配错误消息。
-//! - **零第三方依赖**：与 crate 其余部分一致。
+//! External projects (such as mtkclient-rs and later ones) only need to depend on this crate's [`FsCollection`]:
+//! - **bytes boundary**: all methods take `&[u8]` in and return owned data out, exposing no internal superblock /
+//!   extent / inode structures, and requiring no understanding of the `RandomRead` abstraction.
+//! - **stable error codes**: errors are classified structurally via [`ErrorKind`]; messages are for humans only.
+//! - **capability list**: [`FsCollection::capabilities`] returns a stable token list, so callers
+//!   can probe capabilities and degrade without string-matching error messages.
+//! - **zero third-party dependencies**: consistent with the rest of the crate.
 //!
-//! 这里不实现任何密码学：fscrypt 的 AES/HKDF/CTS/XTS 由调用方负责，
-//! 本集合只把磁盘原始字节（raw name / context / data units）原样交出。
+//! No cryptography is implemented here: fscrypt AES/HKDF/CTS/XTS is the caller's responsibility;
+//! this collection only hands out raw on-disk bytes (raw name / context / data units) as-is.
 //!
-//! # 例
+//! # Example
 //!
 //! ```no_run
 //! use fs_toolkit::collection::FsCollection;
@@ -34,7 +34,7 @@ use crate::image::{bootimg, gpt, payload, sparse, superimg, vboot};
 use crate::io::{MemImage, RandomRead};
 use crate::traits::{DataUnit, EntryKind, FsReader};
 
-/// 压缩 codec 的稳定 token（bytes 边界，与具体 crate 内部类型解耦）。
+/// Stable token for a compression codec (bytes boundary, decoupled from concrete crate-internal types).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompressionCodec {
     Lz4Frame,
@@ -70,7 +70,7 @@ impl CompressionCodec {
     }
 }
 
-/// 稳定能力 token（跨版本不变，供能力探测/降级）。
+/// Stable capability token (unchanged across versions, for capability probing/degradation).
 pub const CAPABILITIES: &[&str] = &[
     "detect",
     "list_dir",
@@ -99,11 +99,11 @@ pub const CAPABILITIES: &[&str] = &[
     "parse_fscrypt_context",
 ];
 
-/// bytes 边界的目录项 DTO：不暴露内部 `Entry` 的 BTreeMap 等实现细节。
+/// Bytes-boundary directory entry DTO: does not expose implementation details such as the internal `Entry` BTreeMap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectionEntry {
     pub name: String,
-    /// `d_name` 原始字节（fscrypt CTS 密文输入，绝不 lossy）。
+    /// `d_name` raw bytes (input to fscrypt CTS ciphertext, never lossy).
     pub name_raw: Vec<u8>,
     pub path: String,
     pub is_dir: bool,
@@ -128,7 +128,7 @@ impl From<crate::traits::Entry> for CollectionEntry {
     }
 }
 
-/// 序列化为紧凑 JSON（bytes 边界的可移植出口，无需 serde）。
+/// Serialize to compact JSON (portable export at the bytes boundary, no serde needed).
 impl CollectionEntry {
     pub fn to_json_bytes(&self) -> Vec<u8> {
         let mut s = String::from("{");
@@ -148,7 +148,7 @@ impl CollectionEntry {
     }
 }
 
-/// 统一文件系统能力集合。零大小句柄，所有能力为实例方法。
+/// Unified filesystem capability collection. Zero-sized handle; all capabilities are instance methods.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FsCollection;
 
@@ -157,7 +157,7 @@ impl FsCollection {
         Self
     }
 
-    /// 稳定能力清单。
+    /// Stable capability list.
     pub fn capabilities(&self) -> &'static [&'static str] {
         CAPABILITIES
     }
@@ -166,15 +166,15 @@ impl FsCollection {
         MemImage::new(bytes)
     }
 
-    // ── 探测 ────────────────────────────────────────────────────────────────
+    // ── detection ──────────────────────────────────────────────────────────────
 
-    /// 探测镜像类型；无法识别返回 `FsKind::Unknown`，不报错。
+    /// Detect image type; return `FsKind::Unknown` if unrecognized, without erroring.
     pub fn detect(&self, bytes: &[u8]) -> FsKind {
         let mut io = Self::image(bytes);
         api::detect(&mut io).unwrap_or(FsKind::Unknown)
     }
 
-    // ── 只读 FS 能力 ────────────────────────────────────────────────────────
+    // ── read-only FS capabilities ──────────────────────────────────────────────
 
     pub fn list_dir(&self, bytes: &[u8], path: &str) -> Result<Vec<CollectionEntry>> {
         let mut io = Self::image(bytes);
@@ -210,7 +210,7 @@ impl FsCollection {
         img.xattr(&mut io, path, name)
     }
 
-    // ── by-inode 能力（绕过 fscrypt 密文路径）────────────────────────────────
+    // ── by-inode capabilities (bypassing fscrypt ciphertext paths) ─────────────
 
     fn with_by_inode<T>(
         &self,
@@ -224,7 +224,7 @@ impl FsCollection {
             FsKind::F2fs => f(&mut crate::fs::f2fs::F2fsReader::open(&mut io)?),
             FsKind::Erofs => f(&mut crate::fs::erofs::ErofsReader::open(&mut io)?),
             FsKind::Sparse | FsKind::Unknown => Err(Error::kind(
-                "by-inode 需要线性文件系统镜像（非 sparse / unknown）",
+                "by-inode requires a linear filesystem image (not sparse / unknown)",
                 ErrorKind::Unsupported,
             )),
         }
@@ -254,10 +254,10 @@ impl FsCollection {
         self.with_by_inode(bytes, |r| r.read_inode_data_units(inode))
     }
 
-    // ── 写侧 ────────────────────────────────────────────────────────────────
+    // ── write side ──────────────────────────────────────────────────────────────
 
-    /// 以基线镜像 + overlay spec 构建新镜像（read-modify-rebuild）。
-    /// spec 格式见 [`overlay_from_bytes`]。总大小取基线镜像长度。
+    /// Build a new image from a baseline image + overlay spec (read-modify-rebuild).
+    /// See [`overlay_from_bytes`] for the spec format. Total size is taken from the baseline image length.
     pub fn build_fs_image(&self, seed: &[u8], spec: &[u8]) -> Result<Vec<u8>> {
         let mut io = Self::image(seed);
         let img = FsImage::detect(&mut io)?;
@@ -268,42 +268,48 @@ impl FsCollection {
         Ok(out)
     }
 
-    /// 格式化一个全零镜像（占位：由 specific FsWriter 的 build 完成实际布局）。
+    /// Format an all-zero image (placeholder: actual layout done by the concrete FsWriter's build).
     ///
-    /// 真正的格式化需要写入 superblock 等结构，调用方应构造空 `Node` 树后
-    /// 用 `build_fs_image` 走 writer。这里显式返回 Unsupported，绝不产出错误镜像。
+    /// Real formatting needs to write structures such as the superblock; the caller should build an empty `Node` tree
+    /// and go through `build_fs_image` to the writer. Here we explicitly return Unsupported, never producing a bogus image.
     pub fn format_fs_image(&self, _kind: FsKind, _total_size: u64) -> Result<Vec<u8>> {
         Err(Error::kind(
-            "format_fs_image 需经 writer 构造空节点树实现",
+            "format_fs_image must be implemented by building an empty node tree via the writer",
             ErrorKind::Unsupported,
         ))
     }
 
-    // ── 镜像 / 容器层 ────────────────────────────────────────────────────────
+    // ── image / container layer ────────────────────────────────────────────────
 
-    /// 展开 Android sparse 镜像为线性镜像。DONT_CARE 填零，FILL 按 4 字节 LE 模式重复。
+    /// Expand an Android sparse image into a linear image. DONT_CARE is zero-filled, FILL repeats a 4-byte LE pattern.
     pub fn expand_sparse(&self, bytes: &[u8]) -> Result<Vec<u8>> {
         let sp = sparse::SparseImage::parse(bytes).map_err(|e| Error::msg(e.to_string()))?;
-        // 有 CRC chunk 时必须先校验：否则被截断/位翻转的 sparse 镜像会静默展开成错误数据。
+        // a CRC chunk must be verified first: otherwise a truncated/bit-flipped sparse image would silently expand into wrong data.
         sp.verify_crc()
-            .map_err(|e| Error::kind(format!("sparse CRC 校验失败: {e}"), ErrorKind::Crc))?;
+            .map_err(|e| Error::kind(format!("sparse CRC check failed: {e}"), ErrorKind::Crc))?;
         let total =
-            usize::try_from(sp.expanded_size()).map_err(|_| Error::msg("sparse 大小溢出"))?;
+            usize::try_from(sp.expanded_size()).map_err(|_| Error::msg("sparse size overflow"))?;
         let mut out = vec![0u8; total];
         let mut pos = 0usize;
         for chunk in sp.chunks() {
             match chunk {
                 sparse::SparseChunk::Raw(data) => {
                     if pos + data.len() > total {
-                        return Err(Error::kind("sparse RAW chunk 越界", ErrorKind::Length));
+                        return Err(Error::kind(
+                            "sparse RAW chunk out of bounds",
+                            ErrorKind::Length,
+                        ));
                     }
                     out[pos..pos + data.len()].copy_from_slice(data);
                     pos += data.len();
                 }
                 sparse::SparseChunk::Fill { value, bytes } => {
-                    let n = usize::try_from(bytes).map_err(|_| Error::msg("FILL 大小溢出"))?;
+                    let n = usize::try_from(bytes).map_err(|_| Error::msg("FILL size overflow"))?;
                     if pos + n > total {
-                        return Err(Error::kind("sparse FILL chunk 越界", ErrorKind::Length));
+                        return Err(Error::kind(
+                            "sparse FILL chunk out of bounds",
+                            ErrorKind::Length,
+                        ));
                     }
                     let w = value.to_le_bytes();
                     for slot in out[pos..pos + n].chunks_mut(4) {
@@ -313,14 +319,15 @@ impl FsCollection {
                     pos += n;
                 }
                 sparse::SparseChunk::DontCare(bytes) => {
-                    let n = usize::try_from(bytes).map_err(|_| Error::msg("DONT_CARE 大小溢出"))?;
+                    let n = usize::try_from(bytes)
+                        .map_err(|_| Error::msg("DONT_CARE size overflow"))?;
                     if pos + n > total {
                         return Err(Error::kind(
-                            "sparse DONT_CARE chunk 越界",
+                            "sparse DONT_CARE chunk out of bounds",
                             ErrorKind::Length,
                         ));
                     }
-                    pos += n; // out 已全零
+                    pos += n; // out is already all-zero
                 }
                 sparse::SparseChunk::Crc(_) => {}
             }
@@ -372,14 +379,17 @@ impl FsCollection {
         Ok(superimg::build_super(spec, total_size)?.0)
     }
 
-    // ── 压缩 / 密码学辅助 ────────────────────────────────────────────────────
+    // ── compression / crypto helpers ───────────────────────────────────────────
 
-    /// 按稳定 codec token 压缩。支持 `lz4` / `gzip` / `deflate` / `xz` / `bzip2` / `zstd`。
+    /// Compress by a stable codec token. Supports `lz4` / `gzip` / `deflate` / `xz` / `bzip2` / `zstd`.
     ///
-    /// token 与 [`CompressionCodec`] 一致；未知 token 返回 `ErrorKind::Unsupported`。
+    /// Tokens match [`CompressionCodec`]; unknown tokens return `ErrorKind::Unsupported`.
     pub fn compress(&self, codec: &str, bytes: &[u8]) -> Result<Vec<u8>> {
         let c = CompressionCodec::from_token(codec).ok_or_else(|| {
-            Error::kind(format!("未知压缩 codec: {codec}"), ErrorKind::Unsupported)
+            Error::kind(
+                format!("unknown compression codec: {codec}"),
+                ErrorKind::Unsupported,
+            )
         })?;
         match c {
             CompressionCodec::Lz4Frame => Ok(compress::lz4_frame_compress(bytes)),
@@ -391,12 +401,12 @@ impl FsCollection {
         }
     }
 
-    /// 解压（自动按 magic 识别），bytes 边界。
+    /// Decompress (auto-detected by magic), bytes boundary.
     pub fn decompress(&self, bytes: &[u8]) -> Result<Vec<u8>> {
         compress::decompress_auto(bytes)
     }
 
-    /// 解析 fscrypt context 为 JSON bytes（只解析不解密）。
+    /// Parse an fscrypt context into JSON bytes (parse only, no decryption).
     pub fn parse_fscrypt_context(&self, bytes: &[u8]) -> Result<Vec<u8>> {
         let c = fscrypt_policy::parse_context(bytes)?;
         let mut s = String::from("{");
@@ -413,7 +423,7 @@ impl FsCollection {
         Ok(s.into_bytes())
     }
 
-    /// PKCS#1 v1.5 / SHA-256 验签（X.509 DER 证书 → SPKI → modulus/exponent）。
+    /// PKCS#1 v1.5 / SHA-256 signature verification (X.509 DER cert -> SPKI -> modulus/exponent).
     pub fn verify_signature(&self, data: &[u8], sig: &[u8], cert: &[u8]) -> Result<()> {
         let spki = rsa::extract_spki_from_cert(cert)?;
         let (modulus, exponent) = rsa::parse_rsa_public_key_der(&spki)?;
@@ -421,16 +431,16 @@ impl FsCollection {
     }
 }
 
-/// 把稳定的覆盖规格字节解析为 `Overlay`。
+/// Parse a stable overlay spec byte stream into an `Overlay`.
 ///
-/// 格式：UTF-8 文本，每行一个操作：
-/// - `PUT <path> <hex>`：新增/替换文件内容（hex 编码）
-/// - `DELETE <path>`：删除
-/// - `MKDIR <path>`：创建目录
-/// - 空行与 `#` 起始行忽略。
+/// Format: UTF-8 text, one operation per line:
+/// - `PUT <path> <hex>`: add/replace file contents (hex encoded)
+/// - `DELETE <path>`: delete
+/// - `MKDIR <path>`: create directory
+/// - blank lines and lines starting with `#` are ignored.
 pub fn overlay_from_bytes(spec: &[u8]) -> Result<Overlay> {
     let text = std::str::from_utf8(spec)
-        .map_err(|_| Error::kind("overlay spec 非 UTF-8", ErrorKind::Invalid))?;
+        .map_err(|_| Error::kind("overlay spec is not UTF-8", ErrorKind::Invalid))?;
     let mut ov = Overlay::new();
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -441,7 +451,7 @@ pub fn overlay_from_bytes(spec: &[u8]) -> Result<Overlay> {
         let op = parts.next().unwrap_or("");
         let path = parts.next().ok_or_else(|| {
             Error::kind(
-                format!("overlay spec 第 {} 行缺路径", i + 1),
+                format!("overlay spec line {} missing path", i + 1),
                 ErrorKind::Invalid,
             )
         })?;
@@ -449,13 +459,13 @@ pub fn overlay_from_bytes(spec: &[u8]) -> Result<Overlay> {
             "PUT" => {
                 let hex_s = parts.next().ok_or_else(|| {
                     Error::kind(
-                        format!("overlay spec 第 {} 行缺 hex", i + 1),
+                        format!("overlay spec line {} missing hex", i + 1),
                         ErrorKind::Invalid,
                     )
                 })?;
                 let data = unhex(hex_s).ok_or_else(|| {
                     Error::kind(
-                        format!("overlay spec 第 {} 行 hex 非法", i + 1),
+                        format!("overlay spec line {} invalid hex", i + 1),
                         ErrorKind::Invalid,
                     )
                 })?;
@@ -469,7 +479,7 @@ pub fn overlay_from_bytes(spec: &[u8]) -> Result<Overlay> {
             }
             other => {
                 return Err(Error::kind(
-                    format!("overlay spec 未知操作: {other}"),
+                    format!("overlay spec unknown operation: {other}"),
                     ErrorKind::Invalid,
                 ));
             }
@@ -478,7 +488,7 @@ pub fn overlay_from_bytes(spec: &[u8]) -> Result<Overlay> {
     Ok(ov)
 }
 
-/// vendor_boot 头 → 紧凑 JSON bytes。
+/// vendor_boot header -> compact JSON bytes.
 fn vendor_boot_to_json(h: &vboot::VendorBootHeader) -> Vec<u8> {
     let parts = |p: &vboot::Part| format!("{{\"offset\":{},\"size\":{}}}", p.offset, p.size);
     let mut s = String::from("{");
@@ -627,19 +637,26 @@ mod tests {
 
     #[test]
     fn expand_sparse_detects_corrupted_payload() {
-        // 回归：带 CRC chunk 的 sparse 镜像被篡改后必须拒绝，不能静默展开成错误数据。
+        // regression: a tampered sparse image with a CRC chunk must be rejected, not silently expanded into wrong data.
         use crate::image::sparse::SparseImage;
-        let raw = b"0123456789ABCDEF".repeat(64); // 1024 字节，非全零非均匀 → RAW chunk
+        let raw = b"0123456789ABCDEF".repeat(64); // 1024 bytes, non-zero and non-uniform -> RAW chunk
         let mut sparse = Vec::new();
         SparseImage::write(&raw, 4096, &mut sparse).unwrap();
 
         let c = FsCollection::new();
         let expanded = c.expand_sparse(&sparse).unwrap();
-        assert_eq!(&expanded[..raw.len()], &raw[..], "合法 sparse 应正确展开");
+        assert_eq!(
+            &expanded[..raw.len()],
+            &raw[..],
+            "valid sparse should expand correctly"
+        );
 
-        // 篡改一个数据字节（sparse 头 28 字节 + chunk 头 12 字节之后是 RAW 数据）。
+        // tamper with one data byte (after the 28-byte sparse header + 12-byte chunk header comes RAW data).
         let mut bad = sparse.clone();
         bad[40] ^= 0xFF;
-        assert!(c.expand_sparse(&bad).is_err(), "CRC 不符必须被拒");
+        assert!(
+            c.expand_sparse(&bad).is_err(),
+            "CRC mismatch must be rejected"
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! 文件系统层：ext4 / f2fs / erofs。
+//! filesystem layer: ext4 / f2fs / erofs.
 
 pub mod erofs;
 pub mod ext4;

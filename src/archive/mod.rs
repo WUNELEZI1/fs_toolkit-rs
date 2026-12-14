@@ -1,4 +1,4 @@
-//! 归档层：cpio newc（boot/recovery ramdisk）、ZIP（OTA payload 容器）。
+//! Archive layer: cpio newc (boot/recovery ramdisk), ZIP (OTA payload container).
 
 pub mod cpio;
 pub mod zip;

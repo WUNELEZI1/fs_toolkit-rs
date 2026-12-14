@@ -1,6 +1,6 @@
-//! 高层 API 端到端测试：用底层 writer 造镜像 → FsImage 探测/读取 → Overlay 改写 →
-//! commit 重建 → 重新读取验证「增删改 + xattr」全部生效。
-//! 验证「改写闭环」定位真正可用。
+//! High-level API end-to-end test: build an image with the low-level writer -> FsImage detect/read -> Overlay modification ->
+//! commit rebuild -> reread to verify that add/delete/modify + xattr all took effect.
+//! Verify that the "modification loop" is genuinely usable.
 
 use fs_toolkit::api::{AttrPatch, FsImage, FsKind, Overlay};
 use fs_toolkit::fs::erofs::ErofsWriter;
@@ -67,13 +67,13 @@ fn commit_applies_put_delete_attr_and_keeps_rest() {
     let api = FsImage::detect(&mut io).unwrap();
 
     let mut ov = Overlay::new();
-    // 替换已有文件
+    // Replace an existing file
     ov.put("build.prop", b"ro.build=modified\n".to_vec());
-    // 新增文件（深层路径，自动建父目录）
+    // Add a new file (deep path, parent directories created automatically)
     ov.put("app/data/new.bin", vec![0x7F; 4096]);
-    // 删除文件
+    // Delete a file
     ov.delete("remove.txt");
-    // 改属性：uid + selinux
+    // Modify attributes: uid + selinux
     ov.attr(
         "build.prop",
         AttrPatch {
@@ -87,7 +87,7 @@ fn commit_applies_put_delete_attr_and_keeps_rest() {
     api.commit(&mut io, &ov, SIZE, &mut out).unwrap();
     assert_eq!(out.len() as u64, SIZE);
 
-    // 重新探测新镜像并逐项验证
+    // Re-probe the new image and verify each item
     let mut new_io = MemImage::new(&out);
     let new_api = FsImage::detect(&mut new_io).unwrap();
     assert_eq!(new_api.kind, FsKind::Ext4);
@@ -102,10 +102,10 @@ fn commit_applies_put_delete_attr_and_keeps_rest() {
     );
     assert_eq!(new_api.read(&mut new_io, "keep.txt").unwrap(), b"keep-me");
 
-    // 被删文件不应存在
+    // The deleted file should not exist
     assert!(new_api.read(&mut new_io, "remove.txt").is_err());
 
-    // xattr 改写生效
+    // xattr modification took effect
     let sel = new_api
         .xattr(&mut new_io, "build.prop", xattr::SELINUX)
         .unwrap()

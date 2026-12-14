@@ -1,12 +1,12 @@
-//! 一次性验证：解析真机 MIUI OTA zip 内的元数据与证书。
-//! 用法：cargo run --example verify_real_ota -- <metadata> <otacert.pem>
+//! One-off verification: parse metadata and certificate from a real device MIUI OTA zip.
+//! Usage: cargo run --example verify_real_ota -- <metadata> <otacert.pem>
 use fs_toolkit::crypto::rsa::{extract_spki_from_cert, parse_rsa_public_key_der};
 use std::io::Write;
 
 fn pem_to_der(pem: &str) -> Vec<u8> {
     let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
     let mut out = Vec::new();
-    // base64 手写解码（验证用，不引入依赖）
+    // hand-written base64 decode (for verification, no external dependency)
     let tbl = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut acc = 0u32;
     let mut bits = 0;

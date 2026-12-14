@@ -1,85 +1,90 @@
-//! 纯 Rust xz 容器解析 + LZMA2 解压，零外部依赖。
+//! Pure Rust xz container parsing + LZMA2 decompression, zero external dependencies.
 //!
-//! xz 流：12 字节流头 → 若干 Block → Index → 12 字节流尾。
-//! Block 头含过滤器链，boot ramdisk 只用 LZMA2（filter id 0x21）。
-//! LZMA2 chunk：0x00 结束；0x01/0x02 未压缩块；0x80..=0xFF LZMA 压缩块。
+//! xz stream: 12-byte stream header -> several Blocks -> Index -> 12-byte stream footer.
+//! Block header contains the filter chain; boot ramdisk uses only LZMA2 (filter id 0x21).
+//! LZMA2 chunk: 0x00 ends; 0x01/0x02 uncompressed blocks; 0x80..=0xFF LZMA compressed blocks.
 //!
-//! 当前实现：完整解析 xz 容器与 LZMA2 未压缩块；LZMA 压缩块由
-//! `lzma2_lzma_chunk` 解码（见同文件 LZMA 解码器）。
+//! Current implementation: fully parses the xz container and LZMA2 uncompressed blocks; LZMA compressed blocks are
+//! decoded by `lzma2_lzma_chunk` (see the LZMA decoder in the same file).
 
 use crate::error::{Error, Result};
 
 const STREAM_MAGIC: &[u8; 6] = &[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00];
 const FOOTER_MAGIC: &[u8; 2] = b"YZ";
 
-/// 解压 xz 流，返回拼接后的全部 block 数据。
+/// Decompress an xz stream, returning all concatenated block data.
 pub fn decompress(data: &[u8]) -> Result<Vec<u8>> {
     if data.len() < 24 {
-        return Err(Error::msg("xz: 数据过短"));
+        return Err(Error::msg("xz: data too short"));
     }
     if &data[0..6] != STREAM_MAGIC {
-        return Err(Error::msg("xz: 流头 magic 错误"));
+        return Err(Error::msg("xz: stream header bad magic"));
     }
-    // 流标志 CRC 校验（flags 2 字节的 CRC32）
+    // stream flags CRC verification (CRC32 of the 2 flag bytes)
     let flags = &data[6..8];
     let want_flag_crc = u32::from_le_bytes(data[8..12].try_into().unwrap());
     let mut fc = crate::image::sparse::Crc32::new();
     fc.feed(flags);
     if fc.finalize() != want_flag_crc {
-        return Err(Error::msg("xz: 流头标志 CRC 错误"));
+        return Err(Error::msg("xz: stream header flags CRC error"));
     }
     let check_type = flags[1] & 0x0F;
 
     let mut pos = 12usize;
     let mut out = Vec::new();
-    // 逐 block 解析，直到遇到 Index（首字节 0x00）。
+    // parse blocks one by one until Index (first byte 0x00).
     while pos < data.len() {
         if data[pos] == 0x00 {
-            break; // Index 开始
+            break; // Index begins
         }
         let (filters, hdr_end) = parse_block_header(data, pos)?;
         pos = hdr_end;
 
-        let mut dict_size = 1u32 << 23; // 默认 8 MiB；由 LZMA2 props 覆盖
+        let mut dict_size = 1u32 << 23; // default 8 MiB; overridden by LZMA2 props
         for f in &filters {
             if f.id == 0x21 {
                 dict_size = lzma2_dict_size(f.props.first().copied().unwrap_or(22));
             } else {
-                return Err(Error::msg(format!("xz: 不支持的过滤器 id 0x{:X}", f.id)));
+                return Err(Error::msg(format!(
+                    "xz: unsupported filter id 0x{:X}",
+                    f.id
+                )));
             }
         }
         if filters.is_empty() {
-            return Err(Error::msg("xz: block 无过滤器"));
+            return Err(Error::msg("xz: block has no filter"));
         }
 
-        // 压缩数据直到 padding/check；由 block header 中的 size 字段或 Index 决定边界。
-        // xz 未压缩块 simplest path：逐 LZMA2 chunk 解析直到 0x00 结束标记。
+        // compressed data up to padding/check; the boundary is decided by the size field in the block header or the Index.
+        // xz uncompressed block simplest path: parse LZMA2 chunks one by one until the 0x00 end marker.
         let (decoded, consumed) = lzma2_decompress(&data[pos..], dict_size)?;
         out.extend_from_slice(&decoded);
         pos += consumed;
 
-        // block padding 到 4 字节对齐 + check 字段
+        // block padded to 4-byte alignment + check field
         pos = align4(pos);
         pos += check_size(check_type);
         if pos > data.len() {
-            return Err(Error::msg("xz: block 越界"));
+            return Err(Error::msg("xz: block out of bounds"));
         }
     }
-    // 流尾 footer 校验（12 字节）：magic "YZ" + 流标志 + backward size + CRC32。
-    // 不校验会让被截断/损坏的 xz 流被当作正常解压结果静默返回。
+    // stream footer verification (12 bytes): magic "YZ" + stream flags + backward size + CRC32.
+    // not verifying would let a truncated/corrupt xz stream be silently returned as a normal decompression result.
     if data.len() < 12 || &data[data.len() - 2..] != FOOTER_MAGIC {
-        return Err(Error::msg("xz: 流尾 footer magic 缺失或不匹配"));
+        return Err(Error::msg("xz: stream footer magic missing or mismatched"));
     }
     let footer_flags = &data[data.len() - 4..data.len() - 2];
     if footer_flags != flags {
-        return Err(Error::msg("xz: footer 流标志与流头不一致"));
+        return Err(Error::msg(
+            "xz: footer stream flags inconsistent with stream header",
+        ));
     }
-    // footer CRC32 覆盖 backward_size(4) + stream_flags(2) 共 6 字节。
+    // footer CRC32 covers backward_size(4) + stream_flags(2), 6 bytes total.
     let want_crc = u32::from_le_bytes(data[data.len() - 12..data.len() - 8].try_into().unwrap());
     let mut fc = crate::image::sparse::Crc32::new();
     fc.feed(&data[data.len() - 8..data.len() - 2]);
     if fc.finalize() != want_crc {
-        return Err(Error::msg("xz: footer CRC32 校验失败"));
+        return Err(Error::msg("xz: footer CRC32 check failed"));
     }
     Ok(out)
 }
@@ -90,17 +95,17 @@ struct Filter {
     props: Vec<u8>,
 }
 
-/// 解析 Block Header，返回 (过滤器列表, 头结束偏移)。
+/// Parse the Block Header, returning (filter list, header end offset).
 fn parse_block_header(data: &[u8], pos: usize) -> Result<(Vec<Filter>, usize)> {
     let hsize = ((data[pos] as usize) + 1) * 4;
     if pos + hsize > data.len() {
-        return Err(Error::msg("xz: block header 越界"));
+        return Err(Error::msg("xz: block header out of bounds"));
     }
     let hdr = &data[pos..pos + hsize];
     let flags = hdr[1];
     let nfilters = (flags & 0x03) as usize + 1;
     let mut p = 2usize;
-    // 可选 size 字段（本实现不使用，跳过）
+    // optional size field (not used by this implementation, skipped)
     if flags & 0x40 != 0 {
         p = skip_varint(hdr, p)?;
     }
@@ -115,7 +120,7 @@ fn parse_block_header(data: &[u8], pos: usize) -> Result<(Vec<Filter>, usize)> {
         p = np2;
         let end = p + psize as usize;
         if end > hsize - 4 {
-            return Err(Error::msg("xz: filter props 越界"));
+            return Err(Error::msg("xz: filter props out of bounds"));
         }
         filters.push(Filter {
             id,
@@ -123,7 +128,7 @@ fn parse_block_header(data: &[u8], pos: usize) -> Result<(Vec<Filter>, usize)> {
         });
         p = end;
     }
-    // 头部末尾 4 字节 CRC32 之前是 padding（本实现不校验 header CRC）。
+    // the 4 bytes at the end of the header before CRC32 are padding (this implementation does not verify header CRC).
     Ok((filters, pos + hsize))
 }
 
@@ -131,7 +136,9 @@ fn read_varint(data: &[u8], mut p: usize) -> Result<(u32, usize)> {
     let mut v = 0u32;
     let mut shift = 0;
     loop {
-        let b = *data.get(p).ok_or_else(|| Error::msg("xz: varint 截断"))?;
+        let b = *data
+            .get(p)
+            .ok_or_else(|| Error::msg("xz: varint truncated"))?;
         p += 1;
         v |= ((b & 0x7F) as u32) << shift;
         if b & 0x80 == 0 {
@@ -139,7 +146,7 @@ fn read_varint(data: &[u8], mut p: usize) -> Result<(u32, usize)> {
         }
         shift += 7;
         if shift >= 28 {
-            return Err(Error::msg("xz: varint 溢出"));
+            return Err(Error::msg("xz: varint overflow"));
         }
     }
 }
@@ -162,7 +169,7 @@ fn check_size(check_type: u8) -> usize {
     }
 }
 
-/// LZMA2 props 字节 → 字典大小。
+/// LZMA2 props byte -> dictionary size.
 fn lzma2_dict_size(prop: u8) -> u32 {
     if prop >= 40 {
         return 0xFFFF_FFFF;
@@ -170,36 +177,36 @@ fn lzma2_dict_size(prop: u8) -> u32 {
     (2 | (prop & 1) as u32) << (prop / 2 + 11)
 }
 
-/// 解码 LZMA2 数据（到 0x00 结束标记），返回 (输出, 消耗字节数)。
+/// Decode LZMA2 data (up to the 0x00 end marker), returning (output, bytes consumed).
 ///
-/// LZMA2 chunk 语义（AOSP/xz 规范）：
-/// - 0x00：结束；0x01：未压缩块；0x02：未压缩块 + 字典重置；
-/// - 0x80..=0xFF：LZMA 压缩块，其中 `(ctrl >> 5) & 3` 为 reset 模式：
-///   0=延续、1=重置状态、2=重置状态+属性、3=再重置字典。
+/// LZMA2 chunk semantics (AOSP/xz spec):
+/// - 0x00: end; 0x01: uncompressed block; 0x02: uncompressed block + dictionary reset;
+/// - 0x80..=0xFF: LZMA compressed block, where `(ctrl >> 5) & 3` is the reset mode:
+///   0=continue, 1=reset state, 2=reset state+properties, 3=reset dictionary again.
 ///
-/// 概率状态跨 chunk 延续（除非重置）；字典重置在本实现中不清空历史输出，
-/// 因为编码器在重置后不会生成指向重置前数据的 match，保留历史不影响正确性。
+/// probability state continues across chunks (unless reset); dictionary reset in this implementation does not clear the history output,
+/// because the encoder after a reset will not generate matches pointing to pre-reset data; keeping history does not affect correctness.
 fn lzma2_decompress(data: &[u8], _dict_size: u32) -> Result<(Vec<u8>, usize)> {
     use crate::compress::lzma::LzmaState;
 
     let mut pos = 0usize;
     let mut out = Vec::new();
-    // 默认属性 lc=3 lp=0 pb=2；首个压缩块通常带 props reset 覆盖它。
+    // default properties lc=3 lp=0 pb=2; the first compressed block usually overrides this with a props reset.
     let mut state = LzmaState::new(3, 0, 2)?;
 
     loop {
         let ctrl = *data
             .get(pos)
-            .ok_or_else(|| Error::msg("xz: LZMA2 数据缺结束标记"))?;
+            .ok_or_else(|| Error::msg("xz: LZMA2 data missing end marker"))?;
         pos += 1;
         if ctrl == 0x00 {
             break;
         }
         if ctrl == 0x01 || ctrl == 0x02 {
-            // 未压缩块：2 字节大端 (size-1)
+            // uncompressed block: 2-byte big-endian (size-1)
             let n = u16::from_be_bytes(
                 data.get(pos..pos + 2)
-                    .ok_or_else(|| Error::msg("xz: LZMA2 未压缩块长度截断"))?
+                    .ok_or_else(|| Error::msg("xz: LZMA2 uncompressed block length truncated"))?
                     .try_into()
                     .unwrap(),
             ) as usize
@@ -207,56 +214,58 @@ fn lzma2_decompress(data: &[u8], _dict_size: u32) -> Result<(Vec<u8>, usize)> {
             pos += 2;
             let end = pos
                 .checked_add(n)
-                .ok_or_else(|| Error::msg("xz: 长度溢出"))?;
+                .ok_or_else(|| Error::msg("xz: length overflow"))?;
             if end > data.len() {
-                return Err(Error::msg("xz: LZMA2 未压缩块越界"));
+                return Err(Error::msg("xz: LZMA2 uncompressed block out of bounds"));
             }
             out.extend_from_slice(&data[pos..end]);
             pos = end;
             continue;
         }
         if ctrl < 0x80 {
-            return Err(Error::msg(format!("xz: 非法 LZMA2 控制字节 0x{ctrl:02X}")));
+            return Err(Error::msg(format!(
+                "xz: invalid LZMA2 control byte 0x{ctrl:02X}"
+            )));
         }
 
         let reset_mode = (ctrl >> 5) & 0x3;
         let size_lo = u16::from_be_bytes(
             data.get(pos..pos + 2)
-                .ok_or_else(|| Error::msg("xz: LZMA2 大小字段截断"))?
+                .ok_or_else(|| Error::msg("xz: LZMA2 size field truncated"))?
                 .try_into()
                 .unwrap(),
         ) as usize;
-        // unpacked_size = ((ctrl & 0x1F) << 16 | size_lo) + 1（+1 作用于整个拼接值）。
+        // unpacked_size = ((ctrl & 0x1F) << 16 | size_lo) + 1 (the +1 applies to the whole concatenated value).
         let unpacked_size = ((((ctrl & 0x1F) as usize) << 16) | size_lo) + 1;
         pos += 2;
 
-        // 字段顺序（LZMA2 规范）：ctrl → unpacked_size(2) → packed_size(2)
-        // → props 字节（仅 reset_mode>=2）→ 压缩数据。
+        // field order (LZMA2 spec): ctrl -> unpacked_size(2) -> packed_size(2)
+        // -> props byte (only reset_mode>=2) -> compressed data.
         let csize = u16::from_be_bytes(
             data.get(pos..pos + 2)
-                .ok_or_else(|| Error::msg("xz: LZMA2 压缩块长度截断"))?
+                .ok_or_else(|| Error::msg("xz: LZMA2 compressed block length truncated"))?
                 .try_into()
                 .unwrap(),
         ) as usize
             + 1;
         pos += 2;
 
-        // reset_mode>=1 重置概率状态；>=2 附带新属性字节（位于 packed_size 之后）。
+        // reset_mode>=1 resets probability state; >=2 also carries a new property byte (after packed_size).
         if reset_mode >= 1 {
             let (lc, lp, pb) = if reset_mode >= 2 {
                 let props = *data
                     .get(pos)
-                    .ok_or_else(|| Error::msg("xz: LZMA2 props 截断"))?
+                    .ok_or_else(|| Error::msg("xz: LZMA2 props truncated"))?
                     as u32;
                 pos += 1;
                 if props >= 9 * 5 * 5 {
-                    return Err(Error::msg("xz: LZMA2 props 非法"));
+                    return Err(Error::msg("xz: LZMA2 props invalid"));
                 }
                 let lc = props % 9;
                 let lp = (props / 9) % 5;
                 let pb = props / (9 * 5);
                 if lc + lp > 4 {
-                    return Err(Error::msg(format!("xz: LZMA2 lc+lp 非法 ({lc}+{lp})")));
+                    return Err(Error::msg(format!("xz: LZMA2 lc+lp invalid ({lc}+{lp})")));
                 }
                 (lc, lp, pb)
             } else {
@@ -267,25 +276,25 @@ fn lzma2_decompress(data: &[u8], _dict_size: u32) -> Result<(Vec<u8>, usize)> {
 
         let cend = pos
             .checked_add(csize)
-            .ok_or_else(|| Error::msg("xz: 长度溢出"))?;
+            .ok_or_else(|| Error::msg("xz: length overflow"))?;
         if cend > data.len() {
-            return Err(Error::msg("xz: LZMA2 压缩块越界"));
+            return Err(Error::msg("xz: LZMA2 compressed block out of bounds"));
         }
 
         let target = out
             .len()
             .checked_add(unpacked_size)
-            .ok_or_else(|| Error::msg("xz: 解压目标长度溢出"))?;
+            .ok_or_else(|| Error::msg("xz: decompression target length overflow"))?;
         state.decode(&data[pos..cend], target, &mut out)?;
         pos = cend;
     }
     Ok((out, pos))
 }
 
-/// xz 容器压缩（LZMA2 filter + CRC32 check）。供 boot xz ramdisk 重打包使用。
+/// xz container compression (LZMA2 filter + CRC32 check). For boot xz ramdisk repacking.
 ///
-/// 输出为单个 Block 的完整 xz 流（stream header → block → index → footer），
-/// 任何标准 xz 实现（xz -d / Python lzma / 7z）均可解。
+/// Output is a complete xz stream with a single Block (stream header -> block -> index -> footer),
+/// decodable by any standard xz implementation (xz -d / Python lzma / 7z).
 pub fn compress(data: &[u8]) -> Result<Vec<u8>> {
     use crate::compress::lzma::LzmaEncoder;
 
@@ -298,17 +307,17 @@ pub fn compress(data: &[u8]) -> Result<Vec<u8>> {
     out.extend_from_slice(&flags);
     out.extend_from_slice(&crc32(&flags).to_le_bytes());
 
-    // --- block header（size 字节 + flags/filter/props + CRC32）---
-    let dict_prop: u8 = 22; // 8 MiB 字典
+    // --- block header (size byte + flags/filter/props + CRC32) ---
+    let dict_prop: u8 = 22; // 8 MiB dictionary
     let mut bh = Vec::with_capacity(8);
-    bh.push(0x00); // block flags：1 filter，无 size 字段
+    bh.push(0x00); // block flags: 1 filter, no size field
     bh.push(0x21); // filter id = LZMA2
     bh.push(0x01); // props size = 1
     bh.push(dict_prop);
     while (bh.len() + 1) % 4 != 0 {
         bh.push(0x00);
     }
-    // 总大小 = size 字节(1) + 内容 + CRC32(4)，且必须是 4 的倍数
+    // total size = size byte(1) + content + CRC32(4), and must be a multiple of 4
     let hsize = bh.len() + 1 + 4;
     let mut hdr = Vec::with_capacity(hsize);
     hdr.push((hsize / 4 - 1) as u8);
@@ -324,19 +333,19 @@ pub fn compress(data: &[u8]) -> Result<Vec<u8>> {
     for chunk in data.chunks(CHUNK) {
         let mut enc = LzmaEncoder::new(3, 0, 2)?;
         let packed = enc.compress_block(chunk, prev_byte)?;
-        // LZMA2 的 packed_size 字段是 u16（最大 65536）；超限或压不动时回退未压缩块。
+        // LZMA2's packed_size field is u16 (max 65536); fall back to an uncompressed block when over the limit or not compressible.
         if packed.len() > 0x1_0000 || packed.len() >= chunk.len() {
-            let ctrl = if first { 0x01 } else { 0x02 }; // 0x01 兼字典重置
+            let ctrl = if first { 0x01 } else { 0x02 }; // 0x01 also performs a dictionary reset
             out.push(ctrl);
             let n = chunk.len() - 1;
             out.extend_from_slice(&(n as u16).to_be_bytes());
             out.extend_from_slice(chunk);
         } else {
             let unpacked_minus1 = chunk.len() - 1;
-            // ctrl bit7=1(LZMA)；bit5=state reset；bit6=新 props。
-            // 首个 chunk 还需字典重置（reset mode 3 = 0xE0，此时 prev 字节恒视为 0）；
-            // 后续 chunk 用 mode 2（0xC0，不重置字典），prev 字节沿用上一 chunk 末字节，
-            // 与 liblzma 的历史视图一致——否则 literal context 会错位。
+            // ctrl bit7=1 (LZMA); bit5=state reset; bit6=new props.
+            // the first chunk also needs a dictionary reset (reset mode 3 = 0xE0, where the prev byte is always treated as 0);
+            // later chunks use mode 2 (0xC0, no dictionary reset), prev byte carries the previous chunk's last byte,
+            // consistent with liblzma's history view -- otherwise literal context would be misaligned.
             let reset_bits: u8 = if first { 0x60 } else { 0x40 };
             let ctrl = 0x80u8 | reset_bits | (((unpacked_minus1 >> 16) & 0x1F) as u8);
             out.push(ctrl);
@@ -348,23 +357,23 @@ pub fn compress(data: &[u8]) -> Result<Vec<u8>> {
         first = false;
         prev_byte = chunk[chunk.len() - 1];
     }
-    out.push(0x00); // LZMA2 结束标记
+    out.push(0x00); // LZMA2 end marker
     let compressed_len = out.len() - data_start;
 
-    // block padding 到 4 字节对齐（不计入 unpadded size）
+    // block padding to 4-byte alignment (not counted in unpadded size)
     while out.len() % 4 != 0 {
         out.push(0x00);
     }
-    // check：CRC32(原始数据)
+    // check: CRC32(original data)
     out.extend_from_slice(&crc32(data).to_le_bytes());
 
-    // index 记录的 Unpadded_Size = block header + 压缩数据 + check（不含 padding）
+    // index records Unpadded_Size = block header + compressed data + check (excluding padding)
     let unpadded_block_len = hsize + compressed_len + 4;
 
     // --- index ---
     let index_start = out.len();
     out.push(0x00); // index indicator
-    push_varint(&mut out, 1); // 记录数
+    push_varint(&mut out, 1); // record count
     push_varint(&mut out, unpadded_block_len as u32);
     push_varint(&mut out, data.len() as u32);
     while out.len() % 4 != 0 {
@@ -374,7 +383,7 @@ pub fn compress(data: &[u8]) -> Result<Vec<u8>> {
     out.extend_from_slice(&crc32(&out[index_start..]).to_le_bytes());
 
     // --- footer ---
-    // CRC32 覆盖 Backward Size(4) + Stream Flags(2) 共 6 字节（xz spec 5.2.1.2）。
+    // CRC32 covers Backward Size(4) + Stream Flags(2), 6 bytes total (xz spec 5.2.1.2).
     let backward_size = (index_len / 4 - 1) as u32;
     let mut ftr = Vec::with_capacity(6);
     ftr.extend_from_slice(&backward_size.to_le_bytes());
@@ -417,7 +426,7 @@ mod tests {
 
     #[test]
     fn lzma2_uncompressed_chunk() {
-        // 未压缩块：ctrl=0x01, size-1=4(BE), "abcd", 结束 0x00
+        // uncompressed block: ctrl=0x01, size-1=4(BE), "abcd", end 0x00
         let mut data = vec![0x01];
         data.extend_from_slice(&3u16.to_be_bytes());
         data.extend_from_slice(b"abcd");
@@ -429,8 +438,8 @@ mod tests {
 
     #[test]
     fn xz_container_uncompressed() {
-        // 用容器手工构造一个 xz 流（无压缩 LZMA2 块）。
-        // 流头：magic + flags(check type=0x01 CRC32) + CRC32(flags)
+        // hand-build an xz stream (with a non-compressed LZMA2 block).
+        // stream header: magic + flags(check type=0x01 CRC32) + CRC32(flags)
         let flags: [u8; 2] = [0x00, 0x01];
         let mut fc = crate::image::sparse::Crc32::new();
         fc.feed(&flags);
@@ -439,34 +448,34 @@ mod tests {
         stream.extend_from_slice(&flags);
         stream.extend_from_slice(&fc.finalize().to_le_bytes());
 
-        // Block header: hsize=12 → 首字节 (12/4-1)=2；flags=0x01（1 filter）；
-        // flags=0x00（1 filter）；filter: id=0x21(varint), props_size=1, props=0x16(dict 8MiB)；padding；CRC32 占位。
+        // Block header: hsize=12 -> first byte (12/4-1)=2; flags=0x01 (1 filter);
+        // flags=0x00 (1 filter); filter: id=0x21(varint), props_size=1, props=0x16(dict 8MiB); padding; CRC32 placeholder.
         let mut bh = vec![0x02, 0x00, 0x21, 0x01, 0x16, 0x00];
-        bh.extend_from_slice(&0u32.to_le_bytes()); // header CRC 占位（本实现不校验）
-        debug_assert_eq!(bh.len(), 10); // 需要 12
+        bh.extend_from_slice(&0u32.to_le_bytes()); // header CRC placeholder (not verified by this implementation)
+        debug_assert_eq!(bh.len(), 10); // need 12
         bh.resize(12, 0);
         stream.extend_from_slice(&bh);
 
-        stream.push(0x01); // LZMA2 未压缩块
+        stream.push(0x01); // LZMA2 uncompressed block
         stream.extend_from_slice(&3u16.to_be_bytes());
         stream.extend_from_slice(b"abcd");
-        stream.push(0x00); // LZMA2 结束
-        // block padding 到 4 + CRC32 check(4)
+        stream.push(0x00); // LZMA2 end
+        // block padding to 4 + CRC32 check(4)
         while stream.len() % 4 != 0 {
             stream.push(0);
         }
         stream.extend_from_slice(&0u32.to_le_bytes());
-        // Index + footer 被刻意省略：footer 校验开启后，缺 footer 的流必须被拒绝，
-        // 不能静默当作正常解压结果返回（静默错误）。真实合法流由
-        // xz_real_lzma2_compressed / xz_compress_roundtrip_short 覆盖。
+        // Index + footer are deliberately omitted: once footer verification is on, a stream missing the footer must be rejected,
+        // not silently returned as a normal decompression result (silent error). Real valid streams are covered by
+        // xz_real_lzma2_compressed / xz_compress_roundtrip_short.
         assert!(
             decompress(&stream).is_err(),
-            "缺 footer 的非法 xz 流应被拒绝"
+            "invalid xz stream missing footer should be rejected"
         );
     }
 
     /// Python lzma.compress(..., FORMAT_XZ, CHECK_CRC32, FILTER_LZMA2 preset=6|EXTREME)。
-    /// 覆盖真实 LZMA 压缩块（dynamic 概率、match、rep）。
+    /// Cover a real LZMA compressed block (dynamic probabilities, matches, reps).
     #[test]
     fn xz_real_lzma2_compressed() {
         let xz: &[u8] = &[
@@ -493,12 +502,12 @@ mod tests {
         assert_eq!(&xz[xz.len() - 2..], b"YZ");
         let out = decompress(&xz).unwrap();
         assert_eq!(out, data);
-        assert!(xz.len() < data.len(), "重复文本应压缩");
+        assert!(xz.len() < data.len(), "repetitive text should compress");
     }
 
     #[test]
     fn xz_compress_roundtrip_multichunk() {
-        // > 64 KiB 触发多 LZMA2 chunk。
+        // > 64 KiB triggers multiple LZMA2 chunks.
         let mut data = Vec::new();
         for i in 0..6000 {
             data.extend_from_slice(format!("line {i}: cpio entry payload text\n").as_bytes());
@@ -509,7 +518,7 @@ mod tests {
 
     #[test]
     fn xz_compress_roundtrip_incompressible() {
-        // 高熵数据 → 部分 chunk 回退未压缩块，仍需正确往返。
+        // high-entropy data -> some chunks fall back to uncompressed blocks, still round-trip correctly.
         let data: Vec<u8> = (0..200_000u64)
             .map(|i| (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8)
             .collect();

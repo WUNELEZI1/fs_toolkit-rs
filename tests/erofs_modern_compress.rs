@@ -1,6 +1,6 @@
-//! erofs layout 3 现代压缩回归：使用 erofs-utils mkfs.erofs -zdeflate 生成的真实镜像。
-//! fixture 来源：mkfs.erofs 1.9.4-g7e52cbff，`-zdeflate -C4096`，
-//! 含 inline 目录、普通文件、单 pcluster deflate 压缩文件（14523B → 4096B）。
+//! erofs layout 3 modern compression regression: real image generated with erofs-utils mkfs.erofs -zdeflate.
+//! Fixture source: mkfs.erofs 1.9.4-g7e52cbff, `-zdeflate -C4096`,
+//! containing inline directories, regular files, and a single-pcluster deflate-compressed file (14523B -> 4096B).
 
 use fs_toolkit::fs::erofs::ErofsReader;
 use fs_toolkit::io::MemImage;

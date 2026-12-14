@@ -1,15 +1,15 @@
-//! Android vendor_boot 镜像解析、解包与打包（v3/v4），零外部依赖。
+//! Android vendor_boot image parsing, unpacking, and packing (v3/v4), with zero external dependencies.
 //!
-//! 参考 AOSP `system/tools/mkbootimg/include/bootimg/bootimg.h`：
+//! Reference: AOSP `system/tools/mkbootimg/include/bootimg/bootimg.h`:
 //! - magic `"VNDRBOOT"`，`header_version`@8、`page_size`@12、
-//!   `vendor_ramdisk_size`@24、`cmdline`@28（2048 字节）、`tags_addr`@2076、
+//!   `vendor_ramdisk_size`@24, `cmdline`@28 (2048 bytes), `tags_addr`@2076,
 //!   `name`@2080、`header_size`@2096、`dtb_size`@2100、`dtb_addr`@2104。
-//! - v4 追加 `vendor_ramdisk_table_size`@2112、`entry_num`@2116、
+//! - v4 adds `vendor_ramdisk_table_size`@2112, `entry_num`@2116,
 //!   `entry_size`@2120、`bootconfig_size`@2124。
-//! - 布局：header（补齐 page_size）→ vendor_ramdisk → dtb →（v4）table →
-//!   （v4）bootconfig，逐段按页对齐。
+//! - Layout: header (padded to page_size) -> vendor_ramdisk -> dtb -> (v4) table ->
+//!   (v4) bootconfig, with each section page-aligned.
 //!
-//! vendor_ramdisk 表项（v4，108 字节）：size/offset/type/`name[32]`/`board_id[16]`。
+//! vendor_ramdisk table entry (v4, 108 bytes): size/offset/type/`name[32]`/`board_id[16]`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -25,7 +25,7 @@ const V3_HEADER_SIZE: u32 = 2112;
 const V4_HEADER_SIZE: u32 = 2128;
 const TABLE_ENTRY_SIZE: u32 = 108;
 
-/// vendor_ramdisk 表项类型（AOSP `vendor_ramdisk_table_entry_v4`）。
+/// vendor_ramdisk table entry type (AOSP `vendor_ramdisk_table_entry_v4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RamdiskType {
     None,
@@ -67,7 +67,7 @@ impl RamdiskType {
     }
 }
 
-/// 一个 vendor_ramdisk 片段。
+/// A vendor_ramdisk fragment.
 #[derive(Debug, Clone)]
 pub struct RamdiskEntry {
     pub size: u32,
@@ -80,7 +80,7 @@ pub struct RamdiskEntry {
 impl RamdiskEntry {
     fn parse(buf: &[u8]) -> Result<Self> {
         if buf.len() < TABLE_ENTRY_SIZE as usize {
-            return Err(Error::msg("vendor_ramdisk_table_entry 短读"));
+            return Err(Error::msg("short read of vendor_ramdisk_table_entry"));
         }
         let rd32 = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().expect("len=4"));
         let mut board_id = [0u32; 16];
@@ -110,14 +110,14 @@ impl RamdiskEntry {
     }
 }
 
-/// 一个分区在镜像内的位置。
+/// a partition's location within the image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Part {
     pub offset: u64,
     pub size: u64,
 }
 
-/// vendor_boot header 解析结果。
+/// The parsed vendor_boot header.
 #[derive(Debug, Clone)]
 pub struct VendorBootHeader {
     pub version: u32,
@@ -152,33 +152,33 @@ fn cstr(b: &[u8]) -> String {
 fn rd32(buf: &[u8], off: usize) -> Result<u32> {
     buf.get(off..off + 4)
         .map(|s| u32::from_le_bytes(s.try_into().expect("len=4")))
-        .ok_or_else(|| Error::msg(format!("vendor_boot header 越界 @{off}")))
+        .ok_or_else(|| Error::msg(format!("vendor_boot header out of bounds @{off}")))
 }
 
 fn rd64(buf: &[u8], off: usize) -> Result<u64> {
     buf.get(off..off + 8)
         .map(|s| u64::from_le_bytes(s.try_into().expect("len=8")))
-        .ok_or_else(|| Error::msg(format!("vendor_boot header 越界 @{off}")))
+        .ok_or_else(|| Error::msg(format!("vendor_boot header out of bounds @{off}")))
 }
 
-/// 解析 vendor_boot 头（至少 2128 字节）。
+/// Parse the vendor_boot header (at least 2128 bytes).
 pub fn parse_header(buf: &[u8]) -> Result<VendorBootHeader> {
     if buf.len() < V3_HEADER_SIZE as usize {
-        return Err(Error::msg("vendor_boot 头小于 2112 字节"));
+        return Err(Error::msg("vendor_boot header is smaller than 2112 bytes"));
     }
     if &buf[0..8] != VENDOR_BOOT_MAGIC {
         return Err(Error::msg(format!(
-            "vendor_boot magic 错误: {:02X?}",
+            "wrong vendor_boot magic: {:02X?}",
             &buf[0..8]
         )));
     }
     let version = rd32(buf, 8)?;
     if !(3..=4).contains(&version) {
-        return Err(Error::msg(format!("未知 vendor_boot 版本 {version}")));
+        return Err(Error::msg(format!("unknown vendor_boot version {version}")));
     }
     let page_size = rd32(buf, 12)?;
     if page_size == 0 || !page_size.is_power_of_two() {
-        return Err(Error::msg(format!("非法 page_size: {page_size}")));
+        return Err(Error::msg(format!("invalid page_size: {page_size}")));
     }
     let ps = page_size as u64;
     let vendor_ramdisk_size = rd32(buf, 24)? as u64;
@@ -191,7 +191,9 @@ pub fn parse_header(buf: &[u8]) -> Result<VendorBootHeader> {
 
     let (table, bootconfig, table_entry_num, table_entry_size) = if version == 4 {
         if buf.len() < V4_HEADER_SIZE as usize {
-            return Err(Error::msg("vendor_boot v4 头小于 2128 字节"));
+            return Err(Error::msg(
+                "vendor_boot v4 header is smaller than 2128 bytes",
+            ));
         }
         let table_size = rd32(buf, 2112)? as u64;
         let num = rd32(buf, 2116)?;
@@ -241,7 +243,7 @@ pub fn parse_header(buf: &[u8]) -> Result<VendorBootHeader> {
     })
 }
 
-/// 打开 vendor_boot 镜像。
+/// Open a vendor_boot image.
 pub fn open<R: RandomRead + ?Sized>(io: &mut R) -> Result<VendorBootHeader> {
     let head = io.read_at(0, 4096)?;
     parse_header(&head)
@@ -260,11 +262,11 @@ fn part_of(h: &VendorBootHeader, name: &str) -> Result<Part> {
         "dtb" => h.dtb,
         "vendor_ramdisk_table" => h.table,
         "bootconfig" => h.bootconfig,
-        _ => return Err(Error::msg(format!("未知 vendor_boot 分区: {name}"))),
+        _ => return Err(Error::msg(format!("unknown vendor_boot partition: {name}"))),
     })
 }
 
-/// 按名取原始分区字节。
+/// Get raw partition bytes by name.
 pub fn part<R: RandomRead + ?Sized>(
     io: &mut R,
     h: &VendorBootHeader,
@@ -277,7 +279,7 @@ pub fn part<R: RandomRead + ?Sized>(
     io.read_at(p.offset, p.size)
 }
 
-/// 解析 v4 的 vendor_ramdisk 表。
+/// Parse the v4 vendor_ramdisk table.
 pub fn ramdisk_table<R: RandomRead + ?Sized>(
     io: &mut R,
     h: &VendorBootHeader,
@@ -295,7 +297,7 @@ pub fn ramdisk_table<R: RandomRead + ?Sized>(
     for i in 0..h.table_entry_num as usize {
         let start = i * esz;
         if start + esz > raw.len() {
-            return Err(Error::msg("vendor_ramdisk 表项越界"));
+            return Err(Error::msg("vendor_ramdisk table entry out of bounds"));
         }
         out.push(RamdiskEntry::parse(&raw[start..start + esz])?);
     }
@@ -304,7 +306,7 @@ pub fn ramdisk_table<R: RandomRead + ?Sized>(
 
 const MANIFEST: &str = "vendor_boot.manifest";
 
-/// 解包 vendor_boot 到目录：各分区原始字节 + manifest；v4 另按表项拆出片段。
+/// Unpack vendor_boot into a directory: raw bytes of each partition + manifest; for v4, also split out fragments per table entry.
 pub fn unpack<R: RandomRead + ?Sized>(io: &mut R, dir: &Path) -> Result<VendorBootHeader> {
     let h = open(io)?;
     fs::create_dir_all(dir)?;
@@ -362,7 +364,7 @@ pub fn unpack<R: RandomRead + ?Sized>(io: &mut R, dir: &Path) -> Result<VendorBo
 
 fn read_manifest(path: &Path) -> Result<BTreeMap<String, String>> {
     let text = fs::read_to_string(path)
-        .map_err(|e| Error::msg(format!("读取 {}: {e}", path.display())))?;
+        .map_err(|e| Error::msg(format!("failed to read {}: {e}", path.display())))?;
     let mut m = BTreeMap::new();
     for line in text.lines() {
         if line.is_empty() {
@@ -379,7 +381,7 @@ fn mget<T: std::str::FromStr>(m: &BTreeMap<String, String>, key: &str, default: 
     match m.get(key) {
         Some(v) if !v.is_empty() => v
             .parse::<T>()
-            .map_err(|_| Error::msg(format!("manifest 字段 {key} 非法: {v}"))),
+            .map_err(|_| Error::msg(format!("manifest field {key} invalid: {v}"))),
         _ => Ok(default),
     }
 }
@@ -388,16 +390,18 @@ fn read_opt(path: &PathBuf) -> Vec<u8> {
     fs::read(path).unwrap_or_default()
 }
 
-/// 从解包目录重新打包 vendor_boot。
+/// Repack vendor_boot from an unpacked directory.
 pub fn repack(dir: &Path, out_path: &Path) -> Result<()> {
     let m = read_manifest(&dir.join(MANIFEST))?;
     let version = mget::<u32>(&m, "version", 4)?;
     if !(3..=4).contains(&version) {
-        return Err(Error::msg(format!("不支持的 vendor_boot 版本 {version}")));
+        return Err(Error::msg(format!(
+            "unsupported vendor_boot version {version}"
+        )));
     }
     let page_size = mget::<u32>(&m, "page_size", 4096)?;
     if page_size == 0 || !page_size.is_power_of_two() {
-        return Err(Error::msg(format!("非法 page_size: {page_size}")));
+        return Err(Error::msg(format!("invalid page_size: {page_size}")));
     }
     let vendor_ramdisk = read_opt(&dir.join("vendor_ramdisk"));
     let dtb = read_opt(&dir.join("dtb"));

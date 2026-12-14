@@ -1,8 +1,8 @@
-//! 密码学层：零依赖验签（RSA PKCS#1 v1.5 SHA-256）+ fscrypt policy context 解析。
-//! 用于 OTA payload metadata 签名验证；SHA256 摘要来自 crate::image::sha256。
+//! Cryptography layer: zero-dependency signature verification (RSA PKCS#1 v1.5 SHA-256) + fscrypt policy context parsing.
+//! For OTA payload metadata signature verification; SHA256 digests come from crate::image::sha256.
 //!
-//! **边界**：`fscrypt_policy` 只解析 policy context 字节，**不做** AES / HKDF /
-//! CTS / XTS —— 那些由调用方（mtkclient-rs）用成熟 crate 完成。
+//! **Boundary**: `fscrypt_policy` only parses policy context bytes, it does **not** do AES / HKDF /
+//! CTS / XTS -- those are done by the caller (mtkclient-rs) with mature crates.
 
 pub mod fscrypt_policy;
 pub mod rsa;

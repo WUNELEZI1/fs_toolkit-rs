@@ -1,13 +1,13 @@
-//! f2fs 只读解析器（checkpoint 双副本选择 / NAT / node / inode / dentry）。
+//! f2fs read-only parser (dual-copy checkpoint selection / NAT / node / inode / dentry).
 //!
-//! on-disk 对齐 Linux f2fs_fs.h 与 fastboot-rs 最小生成器：
+//! on-disk aligned with Linux f2fs_fs.h and the fastboot-rs minimal generator:
 //! - superblock @ 1024，magic 0xF2F52010
-//! - cp_blkaddr 处两份 checkpoint（间隔 1 segment），取 checkpoint_ver 大者
-//! - NAT：每块 455 项，每项 9B（version@0, ino@1, blkaddr@5）：ino → node 块地址
-//! - node block：inode 在块首（i_mode@0, i_size@0x10, i_addr@0x168），footer 在 0xFE8
-//! - 目录数据块：dentry bitmap(27B) + entries(214×11B) + filenames(214×8B)
+//! - two checkpoints at cp_blkaddr (one segment apart), pick the one with the larger checkpoint_ver
+//! - NAT: 455 entries per block, 9B each (version@0, ino@1, blkaddr@5): ino -> node block address
+//! - node block: inode at the block start (i_mode@0, i_size@0x10, i_addr@0x168), footer at 0xFE8
+//! - directory data block: dentry bitmap(27B) + entries(214x11B) + filenames(214x8B)
 //!
-//! 零依赖、随机读。写侧（原地分配/GC）极复杂，本 reader 提供稳定的只读能力。
+//! zero-dependency, random access. The write side (in-place allocation/GC) is very complex; this reader provides stable read-only capability.
 
 use std::collections::BTreeMap;
 
@@ -22,7 +22,7 @@ const BLOCKS_PER_SEG: u32 = 512;
 const NAT_ENTRY_PER_BLOCK: u32 = 455;
 const NAT_ENTRY_SIZE: usize = 9;
 
-// superblock 字段偏移（相对 SB_OFFSET）
+// superblock field offsets (relative to SB_OFFSET)
 const SB_CP_BLKADDR: usize = 0x04C;
 const SB_NAT_BLKADDR: usize = 0x054;
 const SB_MAIN_BLKADDR: usize = 0x05C;
@@ -31,7 +31,7 @@ const SB_ROOT_INO: usize = 0x060;
 // checkpoint
 const CP_VERSION: usize = 0x000;
 
-// inode 字段
+// inode fields
 const INODE_I_MODE: usize = 0x000;
 const INODE_I_UID: usize = 0x004;
 const INODE_I_GID: usize = 0x008;
@@ -50,7 +50,7 @@ const DENTRY_SLOTS: usize = 214;
 const DENTRY_ENTRY_SIZE: usize = 11;
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // main_blkaddr 预留
+#[allow(dead_code)] // main_blkaddr reserved
 struct Superblock {
     cp_blkaddr: u64,
     nat_blkaddr: u64,
@@ -59,7 +59,7 @@ struct Superblock {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // block 预留
+#[allow(dead_code)] // block reserved
 struct Inode {
     nid: u32,
     mode: u16,
@@ -71,7 +71,7 @@ struct Inode {
     block: u64,
 }
 
-/// f2fs 只读读取器。
+/// f2fs read-only reader.
 pub struct F2fsReader<'a> {
     io: &'a mut dyn RandomRead,
     sb: Superblock,
@@ -86,11 +86,11 @@ impl<'a> F2fsReader<'a> {
     fn read_super(io: &mut dyn RandomRead) -> Result<Superblock> {
         let d = io.read_at(SUPER_OFFSET, 0x100)?;
         if d.len() < 0x64 {
-            return Err(Error::msg("f2fs superblock 短读"));
+            return Err(Error::msg("f2fs superblock short read"));
         }
         let magic = u32::from_le_bytes(d[0..4].try_into().unwrap());
         if magic != F2FS_MAGIC {
-            return Err(Error::msg(format!("f2fs magic 不匹配: 0x{magic:08X}")));
+            return Err(Error::msg(format!("f2fs magic mismatch: 0x{magic:08X}")));
         }
         let cp = u32::from_le_bytes(d[SB_CP_BLKADDR..SB_CP_BLKADDR + 4].try_into().unwrap()) as u64;
         let nat =
@@ -110,8 +110,8 @@ impl<'a> F2fsReader<'a> {
         self.io.read_at(blk * BLOCK_SIZE, BLOCK_SIZE)
     }
 
-    /// checkpoint 双副本选择：cp_blkaddr 与 cp_blkaddr+512，取 version 大者。
-    #[allow(dead_code)] // 预留：写侧恢复需要；只读路径不改状态
+    /// dual-copy checkpoint selection: cp_blkaddr and cp_blkaddr+512, pick the one with the larger version.
+    #[allow(dead_code)] // reserved: needed by the write side's recovery; the read-only path doesn't change state
     fn active_checkpoint(&mut self) -> Result<Vec<u8>> {
         let a = self.read_block(self.sb.cp_blkaddr)?;
         let b = self.read_block(self.sb.cp_blkaddr + BLOCKS_PER_SEG as u64)?;
@@ -128,40 +128,40 @@ impl<'a> F2fsReader<'a> {
         Ok(if vb > va { b } else { a })
     }
 
-    /// NAT 查询：nid → node 物理块地址。
+    /// NAT lookup: nid -> node physical block address.
     fn nat_lookup(&mut self, nid: u32) -> Result<u64> {
         let idx = nid as usize;
         let blk = self.sb.nat_blkaddr + (idx / NAT_ENTRY_PER_BLOCK as usize) as u64;
         let off = (idx % NAT_ENTRY_PER_BLOCK as usize) * NAT_ENTRY_SIZE;
         let d = self.read_block(blk)?;
         if off + NAT_ENTRY_SIZE > d.len() {
-            return Err(Error::msg("NAT entry 越界"));
+            return Err(Error::msg("NAT entry out of bounds"));
         }
         let ino = u32::from_le_bytes(d[off + 1..off + 5].try_into().unwrap());
         let blkaddr = u32::from_le_bytes(d[off + 5..off + 9].try_into().unwrap());
-        // NAT ino 对 inode node = 自身 nid；对 indirect/direct node = owner inode nid。
-        // 仅拒绝空项，不做 ino==nid 的强校验（间接节点不满足该等式）。
+        // a NAT ino is the inode node's own nid; for indirect/direct nodes it's the owner inode's nid.
+        // only reject empty entries, no strong ino==nid check (indirect nodes don't satisfy that equality).
         if ino == 0 {
-            return Err(Error::msg(format!("nid {nid} NAT ino 为空")));
+            return Err(Error::msg(format!("nid {nid} NAT ino is empty")));
         }
         if blkaddr == 0 || blkaddr == u32::MAX {
-            return Err(Error::msg(format!("nid {nid} 无有效块地址")));
+            return Err(Error::msg(format!("nid {nid} has no valid block address")));
         }
         Ok(blkaddr as u64)
     }
 
-    /// 读 inode（node block）。
+    /// Read an inode (node block).
     fn read_inode(&mut self, nid: u32) -> Result<Inode> {
         let blk = self.nat_lookup(nid)?;
         let d = self.read_block(blk)?;
         if d.len() < BLOCK_SIZE as usize {
-            return Err(Error::msg("node block 短读"));
+            return Err(Error::msg("node block short read"));
         }
         let mode = u16::from_le_bytes([d[INODE_I_MODE], d[INODE_I_MODE + 1]]);
         let uid = u32::from_le_bytes(d[INODE_I_UID..INODE_I_UID + 4].try_into().unwrap());
         let gid = u32::from_le_bytes(d[INODE_I_GID..INODE_I_GID + 4].try_into().unwrap());
         let size = u64::from_le_bytes(d[INODE_I_SIZE..INODE_I_SIZE + 8].try_into().unwrap());
-        // i_addr 直接块数组：0x168 起共 DEF_ADDRS_PER_INODE(923) 个。
+        // i_addr direct block array: DEF_ADDRS_PER_INODE(923) entries starting at 0x168.
         let mut addrs = Vec::new();
         for i in 0..INODE_ADDRS {
             let off = INODE_I_ADDR + i * 4;
@@ -189,12 +189,12 @@ impl<'a> F2fsReader<'a> {
         })
     }
 
-    /// 读一个间接 node block 的 addr/nid 数组（块首开始，footer 在 0xFE8）。
+    /// Read an indirect node block's addr/nid array (starting at the block start, footer at 0xFE8).
     fn read_node_addrs(&mut self, nid: u32) -> Result<Vec<u32>> {
         let blk = self.nat_lookup(nid)?;
         let d = self.read_block(blk)?;
         if d.len() < NODE_FOOTER {
-            return Err(Error::msg("间接 node block 短读"));
+            return Err(Error::msg("indirect node block short read"));
         }
         let mut out = Vec::with_capacity(NODE_ADDRS);
         for i in 0..NODE_ADDRS {
@@ -207,15 +207,15 @@ impl<'a> F2fsReader<'a> {
         Ok(out)
     }
 
-    /// 按 f2fs 规则把 inode 的地址树展开为数据块序列，直到覆盖 need 个块。
-    /// 923 直接块 → i_nid[0..2] direct → i_nid[2..4] indirect → i_nid[4] double-indirect。
+    /// Expand an inode's address tree into a data block sequence per f2fs rules, until need blocks are covered.
+    /// 923 direct blocks -> i_nid[0..2] direct -> i_nid[2..4] indirect -> i_nid[4] double-indirect.
     fn collect_addrs(&mut self, inode: &Inode, need: usize) -> Result<Vec<u32>> {
         let mut out = inode.addrs.clone();
         if out.len() >= need {
             out.truncate(need);
             return Ok(out);
         }
-        // direct node：每个最多 NODE_ADDRS 个数据块地址。
+        // direct node: each holds up to NODE_ADDRS data block addresses.
         for &nid in &inode.i_nids[0..2] {
             if nid == 0 || nid == u32::MAX || out.len() >= need {
                 continue;
@@ -227,7 +227,7 @@ impl<'a> F2fsReader<'a> {
                 }
             }
         }
-        // indirect node：每个含 NODE_ADDRS 个 direct node 的 nid。
+        // indirect node: each holds the nids of NODE_ADDRS direct nodes.
         if out.len() < need {
             for &nid in &inode.i_nids[2..4] {
                 if nid == 0 || nid == u32::MAX || out.len() >= need {
@@ -246,7 +246,7 @@ impl<'a> F2fsReader<'a> {
                 }
             }
         }
-        // double-indirect node：含 NODE_ADDRS 个 indirect node 的 nid。
+        // double-indirect node: holds the nids of NODE_ADDRS indirect nodes.
         if out.len() < need {
             let nid = inode.i_nids[4];
             if nid != 0 && nid != u32::MAX {
@@ -276,15 +276,15 @@ impl<'a> F2fsReader<'a> {
         inode.mode & 0xF000 == 0x4000
     }
 
-    #[allow(dead_code)] // 预留：symlink 路径解析
+    #[allow(dead_code)] // reserved: symlink path resolution
     fn is_symlink(inode: &Inode) -> bool {
         inode.mode & 0xF000 == 0xA000
     }
 
-    /// 读 inode 数据（按 i_addr 直接块，截断到 size）。
+    /// Read inode data (by i_addr direct blocks, truncated to size).
     fn read_file_data(&mut self, inode: &Inode) -> Result<Vec<u8>> {
         if inode.size == 0 || Self::is_dir(inode) {
-            // 目录数据由 read_dir_data 处理
+            // directory data is handled by read_dir_data
             if Self::is_dir(inode) {
                 return self.read_dir_data(inode);
             }
@@ -309,13 +309,13 @@ impl<'a> F2fsReader<'a> {
             .addrs
             .first()
             .copied()
-            .ok_or_else(|| Error::msg("目录无数据块"))?;
+            .ok_or_else(|| Error::msg("directory has no data block"))?;
         self.read_block(blk as u64)
     }
 
     fn parse_dentry(&mut self, data: &[u8], _inode: &Inode) -> Result<Vec<(Vec<u8>, u32, u8)>> {
         if data.len() < DENTRY_FILENAMES + DENTRY_SLOTS * 8 {
-            return Err(Error::msg("目录数据块过短"));
+            return Err(Error::msg("directory data block too short"));
         }
         let bitmap = &data[DENTRY_BITMAP..DENTRY_BITMAP + 27];
         let mut out = Vec::new();
@@ -340,10 +340,10 @@ impl<'a> F2fsReader<'a> {
                 slot += 1;
                 continue;
             }
-            // 保留原始字节：fscrypt 加密目录下文件名是任意二进制。
+            // preserve raw bytes: in an fscrypt encrypted directory filenames are arbitrary binary.
             let name = data[noff..noff + name_len].to_vec();
             out.push((name, ino, ftype));
-            // 长文件名的后续 filename slot 属于同一 dentry，不作为独立条目解析。
+            // subsequent filename slots of a long filename belong to the same dentry, not parsed as independent entries.
             slot += nslots;
         }
         Ok(out)
@@ -366,7 +366,7 @@ impl<'a> F2fsReader<'a> {
         e.gid = inode.gid;
         e.size = inode.size;
         e.inode = inode.nid as u64;
-        e.xattrs = BTreeMap::new(); // f2fs xattr 需独立 xattr node，本 reader 暂不解析
+        e.xattrs = BTreeMap::new(); // f2fs xattrs need a separate xattr node, not parsed by this reader yet
         if kind == EntryKind::Symlink {
             let target = self.read_file_data(inode)?;
             e.symlink_target = Some(String::from_utf8_lossy(&target).into_owned());
@@ -383,7 +383,7 @@ impl<'a> F2fsReader<'a> {
             let found = entries
                 .iter()
                 .find(|(n, _, _)| n.as_slice() == seg.as_bytes())
-                .ok_or_else(|| Error::msg(format!("f2fs 路径未找到: {path} ({seg})")))?;
+                .ok_or_else(|| Error::msg(format!("f2fs path not found: {path} ({seg})")))?;
             current = found.1;
         }
         Ok(current)
@@ -393,12 +393,12 @@ impl<'a> F2fsReader<'a> {
         let nid = self.resolve_nid(path)?;
         let inode = self.read_inode(nid)?;
         if !Self::is_dir(&inode) {
-            return Err(Error::msg(format!("不是目录: {path}")));
+            return Err(Error::msg(format!("not a directory: {path}")));
         }
         let data = self.read_dir_data(&inode)?;
         let entries = self.parse_dentry(&data, &inode)?;
         let mut out = Vec::new();
-        // 跳过 "." 和 ".."
+        // skip "." and ".."
         for (raw, child_nid, _) in entries {
             if raw.as_slice() == b"." || raw.as_slice() == b".." {
                 continue;
@@ -443,7 +443,7 @@ impl FsReader for F2fsReader<'_> {
         let nid = self.resolve_nid(path)?;
         let inode = self.read_inode(nid)?;
         if Self::is_dir(&inode) {
-            return Err(Error::msg(format!("是目录: {path}")));
+            return Err(Error::msg(format!("is a directory: {path}")));
         }
         self.read_file_data(&inode)
     }
@@ -454,7 +454,7 @@ impl FsReader for F2fsReader<'_> {
         self.entry_from_inode(name, path, &inode)
     }
     fn xattr(&mut self, _path: &str, _name: &str) -> Result<Option<Vec<u8>>> {
-        // f2fs xattr 存于独立 xattr node（i_xattr_nid），本 reader 暂不解析，返回 None
+        // f2fs xattrs are stored in a separate xattr node (i_xattr_nid), not parsed by this reader yet, returns None
         Ok(None)
     }
     fn kind(&self) -> &'static str {
@@ -470,7 +470,7 @@ mod tests {
 
     #[test]
     fn f2fs_read_super_and_root() {
-        // 用自研生成器造样本：仅含根目录（. 与 ..）
+        // build a sample with the in-house generator: only the root directory (. and ..)
         let img = create_minimal_f2fs(128 * 1024 * 1024);
         let mut mem = MemImage::new(&img);
         let r = F2fsReader::open(&mut mem).expect("open f2fs");

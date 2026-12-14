@@ -1,22 +1,22 @@
-//! Android / ChromeOS OTA `payload.bin` 解析与分区提取，零第三方依赖。
+//! Android / ChromeOS OTA `payload.bin` parsing and partition extraction, with zero third-party dependencies.
 //!
-//! 权威格式来源：AOSP `system/update_engine/update_metadata.proto`（`CrAU`）。
-//! 本模块实现「读」侧：
-//! - 自研 protobuf wire decoder（varint / fixed64 / length-delimited / fixed32）。
-//! - 解析 header（magic/version/manifest_size/signature_size）与 DeltaArchiveManifest。
-//! - 从 blobs 区按 InstallOperation 提取分区镜像（REPLACE/REPLACE_XZ/REPLACE_BZ/ZERO）。
-//! - 可选 SHA256 校验（复用 crate::image::sha256）。
+//! Authoritative format source: AOSP `system/update_engine/update_metadata.proto` (`CrAU`).
+//! This module implements the "read" side:
+//! - An in-house protobuf wire decoder (varint / fixed64 / length-delimited / fixed32).
+//! - Parse the header (magic/version/manifest_size/signature_size) and DeltaArchiveManifest.
+//! - Extract partition images from the blobs area per InstallOperation (REPLACE/REPLACE_XZ/REPLACE_BZ/ZERO).
+//! - Optional SHA256 verification (reusing crate::image::sha256).
 //!
-//! 不依赖 google/protobuf runtime，不整包驻留内存：调用方持有 `RandomRead`，
-//! 仅 manifest（通常 < 1MiB）与单个目标分区驻留。
+//! It does not depend on the google/protobuf runtime and does not keep the whole package in memory: the caller holds a `RandomRead`,
+//! and only the manifest (typically < 1 MiB) and a single target partition reside in memory.
 //!
-//! 布局：
+//! Layout:
 //! ```text
 //! "CrAU" | file_format_version:u64BE | manifest_size:u64BE
 //!        | [v>=2] metadata_signature_size:u32BE
 //!        | manifest[manifest_size] (protobuf DeltaArchiveManifest)
 //!        | metadata_signature_message[metadata_signature_size]
-//!        | blobs[]  (operations[i].data_offset 指向这里，相对整个 payload 文件)
+//!        | blobs[]  (operations[i].data_offset points here, relative to the whole payload file)
 //! ```
 
 use crate::error::{Error, Result};
@@ -27,9 +27,9 @@ const PAYLOAD_MAGIC: &[u8; 4] = b"CrAU";
 
 // ---- protobuf wire decoder -------------------------------------------------
 
-/// 一个 protobuf 字段：字段号、wire type 与原始值。
-/// Fixed64/Fixed32 的 payload 值由 pb_parse 消费，生产路径不直接读取字段值，
-/// 但保留完整 wire type 支持（protobuf 规范要求）。
+/// A protobuf field: field number, wire type, and raw value.
+/// Fixed64/Fixed32 payload values are consumed by pb_parse; the production path does not read field values directly,
+/// but full wire type support is retained (as required by the protobuf specification).
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 enum Field {
@@ -45,8 +45,8 @@ struct PbField {
     val: Field,
 }
 
-/// 最小 protobuf 解析器：输入一段 length-delimited message，返回字段列表。
-/// 支持 wire type 0/1/2/5；wire 3/4（group）明确报错，不静默跳过。
+/// A minimal protobuf parser: given a length-delimited message, return a list of fields.
+/// Supports wire types 0/1/2/5; wire types 3/4 (group) raise an explicit error rather than being silently skipped.
 fn pb_parse(buf: &[u8]) -> Result<Vec<PbField>> {
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -56,7 +56,7 @@ fn pb_parse(buf: &[u8]) -> Result<Vec<PbField>> {
         let num = (key >> 3) as u32;
         let wt = (key & 7) as u8;
         if num == 0 {
-            return Err(Error::msg("protobuf 字段号 0 非法"));
+            return Err(Error::msg("invalid protobuf field number 0"));
         }
         let val = match wt {
             0 => {
@@ -66,7 +66,7 @@ fn pb_parse(buf: &[u8]) -> Result<Vec<PbField>> {
             }
             1 => {
                 if i + 8 > buf.len() {
-                    return Err(Error::msg("protobuf fixed64 截断"));
+                    return Err(Error::msg("truncated protobuf fixed64"));
                 }
                 let v = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
                 i += 8;
@@ -75,10 +75,10 @@ fn pb_parse(buf: &[u8]) -> Result<Vec<PbField>> {
             2 => {
                 let (len, n2) = read_varint(buf, i)?;
                 i = n2;
-                let len =
-                    usize::try_from(len).map_err(|_| Error::msg("protobuf 长度溢出 usize"))?;
+                let len = usize::try_from(len)
+                    .map_err(|_| Error::msg("protobuf length overflows usize"))?;
                 if i + len > buf.len() {
-                    return Err(Error::msg("protobuf length-delimited 截断"));
+                    return Err(Error::msg("truncated protobuf length-delimited field"));
                 }
                 let v = buf[i..i + len].to_vec();
                 i += len;
@@ -86,13 +86,13 @@ fn pb_parse(buf: &[u8]) -> Result<Vec<PbField>> {
             }
             5 => {
                 if i + 4 > buf.len() {
-                    return Err(Error::msg("protobuf fixed32 截断"));
+                    return Err(Error::msg("truncated protobuf fixed32"));
                 }
                 let v = u32::from_le_bytes(buf[i..i + 4].try_into().unwrap());
                 i += 4;
                 Field::Fixed32(v)
             }
-            _ => return Err(Error::msg(format!("不支持的 protobuf wire type {wt}"))),
+            _ => return Err(Error::msg(format!("unsupported protobuf wire type {wt}"))),
         };
         out.push(PbField { num, val });
     }
@@ -111,7 +111,7 @@ fn read_varint(buf: &[u8], mut i: usize) -> Result<(u64, usize)> {
         }
         shift += 7;
     }
-    Err(Error::msg("protobuf varint 未终止"))
+    Err(Error::msg("unterminated protobuf varint"))
 }
 
 fn f_varint(f: &PbField) -> u64 {
@@ -136,9 +136,9 @@ fn all_fields(fields: &[PbField], num: u32) -> impl Iterator<Item = &PbField> + 
     fields.iter().filter(move |f| f.num == num)
 }
 
-// ---- manifest 数据结构 -----------------------------------------------------
+// ---- manifest data structures ----------------------------------------------
 
-/// Extent：start_block / num_blocks（块号，块大小见 Manifest::block_size）。
+/// Extent: start_block / num_blocks (block numbers; see Manifest::block_size for the block size).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Extent {
     pub start_block: u64,
@@ -156,7 +156,7 @@ impl Extent {
     fn byte_len(&self, bs: u64) -> u64 {
         self.num_blocks.saturating_mul(bs)
     }
-    /// 稀疏洞哨兵：start_block == u64::MAX。
+    /// Sparse hole sentinel: start_block == u64::MAX.
     fn is_sparse(&self) -> bool {
         self.start_block == u64::MAX
     }
@@ -180,7 +180,7 @@ pub enum OpType {
     Zucchini = 11,
     Lz4DiffBsdiff = 12,
     Lz4DiffPuffdiff = 13,
-    Zstd = 14, // 社区/厂商扩展 REPLACE_ZSTD
+    Zstd = 14, // community/vendor extension REPLACE_ZSTD
     Unknown(u32),
 }
 
@@ -227,13 +227,13 @@ impl OpType {
     }
 }
 
-/// 一个安装操作：类型、blob 偏移/长度、源/目标 extent、可选 SHA256。
+/// An install operation: type, blob offset/length, source/destination extents, optional SHA256.
 #[derive(Debug, Clone)]
 pub struct InstallOp {
     pub ty: OpType,
     pub data_offset: u64,
     pub data_length: u64,
-    /// MOVE / SOURCE_COPY / *_BSDIFF 的源块范围。
+    /// Source block range for MOVE / SOURCE_COPY / *_BSDIFF.
     pub src_extents: Vec<Extent>,
     pub src_length: u64,
     pub dst_extents: Vec<Extent>,
@@ -279,11 +279,11 @@ impl InstallOp {
     }
 }
 
-/// 一个分区更新描述。
+/// A partition update description.
 #[derive(Debug, Clone)]
 pub struct PartitionUpdate {
     pub name: String,
-    /// 新分区大小（字节），来自 new_partition_info.size。
+    /// New partition size (in bytes), from new_partition_info.size.
     pub new_size: u64,
     pub operations: Vec<InstallOp>,
 }
@@ -316,7 +316,7 @@ impl PartitionUpdate {
     }
 }
 
-/// payload 清单（DeltaArchiveManifest）。
+/// The payload manifest (DeltaArchiveManifest).
 #[derive(Debug, Clone)]
 pub struct Manifest {
     pub block_size: u64,
@@ -331,7 +331,7 @@ impl Manifest {
         let f = pb_parse(buf)?;
         let block_size = field(&f, 3).map(f_varint).unwrap_or(4096);
         if block_size == 0 {
-            return Err(Error::msg("payload manifest block_size=0 非法"));
+            return Err(Error::msg("invalid payload manifest block_size=0"));
         }
         let minor_version = field(&f, 12).map(f_varint).unwrap_or(0) as u32;
         let partial_update = field(&f, 16).map(f_varint).unwrap_or(0) != 0;
@@ -355,47 +355,47 @@ impl Manifest {
     }
 }
 
-// ---- payload 容器 ----------------------------------------------------------
+// ---- payload container -----------------------------------------------------
 
-/// 解析后的 payload 句柄：持有清单与 blobs 起点，具体分区按需从 IO 读取。
+/// A parsed payload handle: holds the manifest and the start of blobs; individual partitions are read from IO on demand.
 #[derive(Debug, Clone)]
 pub struct Payload {
     pub version: u64,
     pub manifest: Manifest,
-    /// manifest 之后、blobs 之前的元数据签名长度。
+    /// Length of the metadata signature between the manifest and the blobs.
     pub metadata_signature_size: u32,
-    /// blobs 区起始偏移（== data_offset 基准 0）。
+    /// Start offset of the blobs area (== data_offset base 0).
     pub blobs_start: u64,
 }
 
-/// 从 ZIP 归档（OTA `.zip`）内读取 `payload.bin` 原始字节。
+/// Read the raw bytes of `payload.bin` from a ZIP archive (OTA `.zip`).
 ///
-/// 真机 OTA 通常把 payload.bin 以 stored 方式放进 zip（便于就地 seek）；
-/// 这里统一解压读出。读出的字节可直接交给 [`Payload::parse`] + [`MemImage`](crate::io::MemImage)。
-/// 校验交由 payload 内的 SHA256 完成，故此处不强制 ZIP CRC32。
+/// Real-device OTAs usually put payload.bin into the zip uncompressed (to allow in-place seeking);
+/// here it is uniformly decompressed and read out. The resulting bytes can be passed directly to [`Payload::parse`] + [`MemImage`](crate::io::MemImage).
+/// Verification is done by the SHA256 inside the payload, so ZIP CRC32 is not enforced here.
 pub fn payload_from_zip(io: &mut dyn RandomRead) -> Result<Vec<u8>> {
     let z = crate::archive::zip::ZipArchive::open(io)?;
     let name = z
         .find("payload.bin")
         .or_else(|| z.find("PAYLOAD.BIN"))
         .map(|e| e.name.clone())
-        .ok_or_else(|| Error::msg("OTA zip 内无 payload.bin 条目"))?;
+        .ok_or_else(|| Error::msg("no payload.bin entry in OTA zip"))?;
     z.read(io, &name, false)
 }
 
 impl Payload {
-    /// 从 RandomRead 头部解析 payload header + manifest。
+    /// Parse the payload header + manifest from the head of a RandomRead.
     pub fn parse(io: &mut dyn RandomRead) -> Result<Self> {
         let head = io.read_at(0, 32)?;
         if head.len() < 20 || &head[0..4] != PAYLOAD_MAGIC {
-            return Err(Error::msg("payload magic 错误（非 CrAU）"));
+            return Err(Error::msg("wrong payload magic (not CrAU)"));
         }
         let version = u64::from_be_bytes(head[4..12].try_into().unwrap());
         let manifest_size = u64::from_be_bytes(head[12..20].try_into().unwrap());
         let mut cur = 20u64;
         let metadata_signature_size = if version >= 2 {
             if head.len() < 24 {
-                return Err(Error::msg("payload v2 header 小于 24 字节"));
+                return Err(Error::msg("payload v2 header is smaller than 24 bytes"));
             }
             let s = u32::from_be_bytes(head[20..24].try_into().unwrap());
             cur += 4;
@@ -403,11 +403,11 @@ impl Payload {
         } else {
             0
         };
-        let manifest_size_usize =
-            usize::try_from(manifest_size).map_err(|_| Error::msg("manifest_size 溢出 usize"))?;
+        let manifest_size_usize = usize::try_from(manifest_size)
+            .map_err(|_| Error::msg("manifest_size overflows usize"))?;
         let mbuf = io.read_at(cur, manifest_size)?;
         if mbuf.len() != manifest_size_usize {
-            return Err(Error::msg("payload manifest 读取不足"));
+            return Err(Error::msg("short read of payload manifest"));
         }
         let manifest = Manifest::parse(&mbuf)?;
         let blobs_start = cur + manifest_size + metadata_signature_size as u64;
@@ -419,35 +419,40 @@ impl Payload {
         })
     }
 
-    /// 按分区名提取镜像字节。仅支持全量 payload 的 REPLACE 系列 + ZERO。
-    /// 增量操作（MOVE/BSDIFF 等）明确报错，不静默产出错误镜像。
+    /// Extract image bytes by partition name. Only the REPLACE family + ZERO of full payloads are supported.
+    /// Incremental operations (MOVE/BSDIFF, etc.) raise an explicit error rather than silently producing a bad image.
     pub fn extract(&self, io: &mut dyn RandomRead, name: &str) -> Result<Vec<u8>> {
         let pu = self
             .manifest
             .partitions
             .iter()
             .find(|p| p.name == name)
-            .ok_or_else(|| Error::msg(format!("payload 无分区 {name}")))?;
+            .ok_or_else(|| Error::msg(format!("no partition {name} in payload")))?;
         let bs = self.manifest.block_size;
-        let mut out =
-            vec![0u8; usize::try_from(pu.new_size).map_err(|_| Error::msg("分区大小溢出"))?];
+        let mut out = vec![
+            0u8;
+            usize::try_from(pu.new_size)
+                .map_err(|_| Error::msg("partition size overflow"))?
+        ];
         for op in &pu.operations {
             let dst_len = usize::try_from(op.dst_bytes(bs))
-                .map_err(|_| Error::msg("op 目标长度溢出 usize"))?;
+                .map_err(|_| Error::msg("op destination length overflows usize"))?;
             let chunk = match op.ty {
                 OpType::Replace | OpType::ReplaceXz | OpType::ReplaceBz | OpType::Zstd => {
                     let dl = usize::try_from(op.data_length)
-                        .map_err(|_| Error::msg("op data_length 溢出 usize"))?;
+                        .map_err(|_| Error::msg("op data_length overflows usize"))?;
                     let blob = io.read_at(self.blobs_start + op.data_offset, dl as u64)?;
                     if blob.len() != dl {
-                        return Err(Error::msg(format!("分区 {name} 的 blob 读取不足")));
+                        return Err(Error::msg(format!(
+                            "short read of blob for partition {name}"
+                        )));
                     }
-                    // SHA256 校验（若 manifest 提供）。
+                    // SHA256 verification (if provided by the manifest).
                     if !op.data_sha256.is_empty() {
                         let got = sha256(&blob);
                         if got.as_slice() != op.data_sha256.as_slice() {
                             return Err(Error::msg(format!(
-                                "分区 {name} op SHA256 校验失败（offset={}）",
+                                "partition {name} op SHA256 check failed (offset={})",
                                 op.data_offset
                             )));
                         }
@@ -464,26 +469,26 @@ impl Payload {
                 OpType::Discard => vec![0u8; dst_len],
                 other => {
                     return Err(Error::msg(format!(
-                        "分区 {name} 含不支持的增量操作 {}（需旧分区，非全量 payload）",
+                        "partition {name} contains unsupported incremental operation {} (requires an old partition; not a full payload)",
                         other.name()
                     )));
                 }
             };
-            // 按 dst_extents 写入（稀疏洞跳过，保留 0）。
-            // 每个 extent 覆盖的字节数受 chunk 实际长度限制：REPLACE 的最后一块
-            // 常不足整块（data_length 不一定对齐 block_size），ZERO/DISCARD 则填满。
+            // Write according to dst_extents (sparse holes are skipped, leaving zeros).
+            // The number of bytes covered by each extent is limited by the actual chunk length: the last chunk of REPLACE
+            // is often less than a full block (data_length is not necessarily aligned to block_size), while ZERO/DISCARD fill it.
             let mut pos = 0usize;
             for e in &op.dst_extents {
                 if pos >= chunk.len() {
                     break;
                 }
                 let span = usize::try_from(e.byte_len(bs)).unwrap_or(usize::MAX);
-                // 实际消费 chunk 的字节数（末块可能不满）。
+                // The number of bytes actually consumed from the chunk (the last chunk may be partial).
                 let take = span.min(chunk.len() - pos);
                 if !e.is_sparse() {
                     let start = usize::try_from(e.start_block.saturating_mul(bs))
-                        .map_err(|_| Error::msg("extent 目标偏移溢出 usize"))?;
-                    // new_size 可能小于末块对齐末尾，按 out 实际长度截断。
+                        .map_err(|_| Error::msg("extent destination offset overflows usize"))?;
+                    // new_size may be smaller than the end of the last aligned block; truncate to the actual length of out.
                     let n = take.min(out.len().saturating_sub(start));
                     if n > 0 {
                         out[start..start + n].copy_from_slice(&chunk[pos..pos + n]);
@@ -495,10 +500,10 @@ impl Payload {
         Ok(out)
     }
 
-    /// 应用增量 payload：从旧分区镜像 `old` 出发，按 op 顺序执行，返回新分区镜像。
+    /// Apply an incremental payload: starting from the old partition image `old`, execute operations in order and return the new partition image.
     ///
-    /// 支持 REPLACE 系列 / ZERO / DISCARD / MOVE / SOURCE_COPY / BSDIFF / SOURCE_BSDIFF / PUFFDIFF。
-    /// BROTLI_BSDIFF、ZUCCHINI、LZ4DIFF_* 需要其他补丁算法，明确报错。
+    /// Supports the REPLACE family / ZERO / DISCARD / MOVE / SOURCE_COPY / BSDIFF / SOURCE_BSDIFF / PUFFDIFF.
+    /// BROTLI_BSDIFF, ZUCCHINI, and LZ4DIFF_* require other patch algorithms and raise an explicit error.
     pub fn extract_incremental(
         &self,
         io: &mut dyn RandomRead,
@@ -510,10 +515,10 @@ impl Payload {
             .partitions
             .iter()
             .find(|p| p.name == name)
-            .ok_or_else(|| Error::msg(format!("payload 无分区 {name}")))?;
+            .ok_or_else(|| Error::msg(format!("no partition {name} in payload")))?;
         let bs = self.manifest.block_size;
-        let new_size =
-            usize::try_from(pu.new_size).map_err(|_| Error::msg("分区大小溢出 usize"))?;
+        let new_size = usize::try_from(pu.new_size)
+            .map_err(|_| Error::msg("partition size overflows usize"))?;
         let mut target = match old {
             Some(d) => {
                 let mut v = d.to_vec();
@@ -527,16 +532,18 @@ impl Payload {
             match op.ty {
                 OpType::Replace | OpType::ReplaceXz | OpType::ReplaceBz | OpType::Zstd => {
                     let dl = usize::try_from(op.data_length)
-                        .map_err(|_| Error::msg("op data_length 溢出 usize"))?;
+                        .map_err(|_| Error::msg("op data_length overflows usize"))?;
                     let blob = io.read_at(self.blobs_start + op.data_offset, dl as u64)?;
                     if blob.len() != dl {
-                        return Err(Error::msg(format!("分区 {name} 的 blob 读取不足")));
+                        return Err(Error::msg(format!(
+                            "short read of blob for partition {name}"
+                        )));
                     }
                     if !op.data_sha256.is_empty()
                         && sha256(&blob).as_slice() != op.data_sha256.as_slice()
                     {
                         return Err(Error::msg(format!(
-                            "分区 {name} op SHA256 校验失败（offset={}）",
+                            "partition {name} op SHA256 check failed (offset={})",
                             op.data_offset
                         )));
                     }
@@ -552,8 +559,9 @@ impl Payload {
                 OpType::Zero | OpType::Discard => {
                     let zeros = vec![
                         0u8;
-                        usize::try_from(op.dst_bytes(bs))
-                            .map_err(|_| Error::msg("op 目标长度溢出 usize"))?
+                        usize::try_from(op.dst_bytes(bs)).map_err(|_| Error::msg(
+                            "op destination length overflows usize"
+                        ))?
                     ];
                     write_extents(&mut target, &op.dst_extents, &zeros, bs)?;
                 }
@@ -562,14 +570,16 @@ impl Payload {
                     if !op.src_sha256.is_empty()
                         && sha256(&src).as_slice() != op.src_sha256.as_slice()
                     {
-                        return Err(Error::msg(format!("分区 {name} MOVE 源 SHA256 校验失败")));
+                        return Err(Error::msg(format!(
+                            "partition {name} MOVE source SHA256 check failed"
+                        )));
                     }
                     write_extents(&mut target, &op.dst_extents, &src, bs)?;
                 }
                 OpType::SourceCopy => {
                     let old = old.ok_or_else(|| {
                         Error::msg(format!(
-                            "分区 {name} 含 SOURCE_COPY，需要旧分区镜像（--old）"
+                            "partition {name} contains SOURCE_COPY, which requires an old partition image (--old)"
                         ))
                     })?;
                     let src = read_extents(old, &op.src_extents, bs)?;
@@ -577,34 +587,36 @@ impl Payload {
                         && sha256(&src).as_slice() != op.src_sha256.as_slice()
                     {
                         return Err(Error::msg(format!(
-                            "分区 {name} SOURCE_COPY 源 SHA256 校验失败"
+                            "partition {name} SOURCE_COPY source SHA256 check failed"
                         )));
                     }
                     write_extents(&mut target, &op.dst_extents, &src, bs)?;
                 }
                 OpType::Bsdiff | OpType::SourceBsdiff | OpType::Puffdiff => {
                     let dl = usize::try_from(op.data_length)
-                        .map_err(|_| Error::msg("op data_length 溢出 usize"))?;
+                        .map_err(|_| Error::msg("op data_length overflows usize"))?;
                     let blob = io.read_at(self.blobs_start + op.data_offset, dl as u64)?;
                     if blob.len() != dl {
-                        return Err(Error::msg(format!("分区 {name} 的补丁 blob 读取不足")));
+                        return Err(Error::msg(format!(
+                            "short read of patch blob for partition {name}"
+                        )));
                     }
                     if !op.data_sha256.is_empty()
                         && sha256(&blob).as_slice() != op.data_sha256.as_slice()
                     {
                         return Err(Error::msg(format!(
-                            "分区 {name} op SHA256 校验失败（offset={}）",
+                            "partition {name} op SHA256 check failed (offset={})",
                             op.data_offset
                         )));
                     }
-                    // BSDIFF：源来自当前 target 的 src_extents（分区内增量）。
-                    // SOURCE_BSDIFF：源来自旧分区镜像的 src_extents（跨分区增量）。
+                    // BSDIFF: source comes from src_extents of the current target (intra-partition incremental).
+                    // SOURCE_BSDIFF: source comes from src_extents of the old partition image (cross-partition incremental).
                     let src = matches!(op.ty, OpType::Bsdiff | OpType::Puffdiff)
                         .then(|| read_extents(&target, &op.src_extents, bs))
                         .unwrap_or_else(|| {
                             let old = old.ok_or_else(|| {
                                 Error::msg(format!(
-                                    "分区 {name} 含 {}，需要旧分区镜像（--old）",
+                                    "partition {name} contains {}, which requires an old partition image (--old)",
                                     op.ty.name()
                                 ))
                             })?;
@@ -614,7 +626,7 @@ impl Payload {
                         && sha256(&src).as_slice() != op.src_sha256.as_slice()
                     {
                         return Err(Error::msg(format!(
-                            "分区 {name} {} 源 SHA256 校验失败",
+                            "partition {name} {} source SHA256 check failed",
                             op.ty.name()
                         )));
                     }
@@ -627,7 +639,7 @@ impl Payload {
                 }
                 other => {
                     return Err(Error::msg(format!(
-                        "分区 {name} 含不支持的补丁操作 {}（需 bsdiff/puffdiff 解码器）",
+                        "partition {name} contains unsupported patch operation {} (requires a bsdiff/puffdiff decoder)",
                         other.name()
                     )));
                 }
@@ -636,7 +648,7 @@ impl Payload {
         Ok(target)
     }
 
-    /// 列出分区名。
+    /// List partition names.
     pub fn partition_names(&self) -> Vec<&str> {
         self.manifest
             .partitions
@@ -646,24 +658,24 @@ impl Payload {
     }
 }
 
-/// 按 extent 列表从 `data` 拼接源数据（稀疏洞生成 0）。
+/// Concatenate source data from `data` according to a list of extents (sparse holes produce zeros).
 fn read_extents(data: &[u8], extents: &[Extent], bs: u64) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     for e in extents {
-        let span =
-            usize::try_from(e.byte_len(bs)).map_err(|_| Error::msg("extent 长度溢出 usize"))?;
+        let span = usize::try_from(e.byte_len(bs))
+            .map_err(|_| Error::msg("extent length overflows usize"))?;
         if e.is_sparse() {
             out.resize(out.len() + span, 0);
             continue;
         }
         let start = usize::try_from(e.start_block.saturating_mul(bs))
-            .map_err(|_| Error::msg("extent 源偏移溢出 usize"))?;
+            .map_err(|_| Error::msg("extent source offset overflows usize"))?;
         let end = start
             .checked_add(span)
-            .ok_or_else(|| Error::msg("extent 源范围溢出"))?;
+            .ok_or_else(|| Error::msg("extent source range overflow"))?;
         if end > data.len() {
             return Err(Error::msg(format!(
-                "extent 越界: start={start} len={span} data={}",
+                "extent out of bounds: start={start} len={span} data={}",
                 data.len()
             )));
         }
@@ -672,7 +684,7 @@ fn read_extents(data: &[u8], extents: &[Extent], bs: u64) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// 按 extent 列表把 `data` 写入 `target`（稀疏洞跳过，越界按目标长度截断）。
+/// Write `data` into `target` according to a list of extents (sparse holes are skipped; out-of-bounds writes are truncated to the target length).
 fn write_extents(target: &mut [u8], extents: &[Extent], data: &[u8], bs: u64) -> Result<()> {
     let mut pos = 0usize;
     for e in extents {
@@ -683,7 +695,7 @@ fn write_extents(target: &mut [u8], extents: &[Extent], data: &[u8], bs: u64) ->
         let take = span.min(data.len() - pos);
         if !e.is_sparse() {
             let start = usize::try_from(e.start_block.saturating_mul(bs))
-                .map_err(|_| Error::msg("extent 目标偏移溢出 usize"))?;
+                .map_err(|_| Error::msg("extent destination offset overflows usize"))?;
             let n = take.min(target.len().saturating_sub(start));
             if n > 0 {
                 target[start..start + n].copy_from_slice(&data[pos..pos + n]);
@@ -694,18 +706,18 @@ fn write_extents(target: &mut [u8], extents: &[Extent], data: &[u8], bs: u64) ->
     Ok(())
 }
 
-// ---- BSDIFF40 补丁应用（AOSP update_engine apply_patch）------------------
+// ---- BSDIFF40 patch application (AOSP update_engine apply_patch) ----------
 
-/// 解析 bsdiff offtin：固定 8 字节小端有符号整数。
-/// 权威实现（bsdiff 4.3 / AOSP external/bsdiff bspatch.c）：
+/// Parse a bsdiff offtin: a fixed 8-byte little-endian signed integer.
+/// Authoritative implementation (bsdiff 4.3 / AOSP external/bsdiff bspatch.c):
 /// `y = buf[7]&0x7F; for i in 6..=0 { y = y*256 + buf[i] }; if buf[7]&0x80 { y = -y }`
-/// 展开后即 `y = buf[7]<<56 | ... | buf[0]`，符号位在 buf[7] 的最高位。
+/// When expanded, `y = buf[7]<<56 | ... | buf[0]`, with the sign bit in the highest bit of buf[7].
 fn bsdiff_offtin(buf: &[u8], pos: &mut usize) -> Result<i64> {
     let bytes: [u8; 8] = buf
         .get(*pos..*pos + 8)
-        .ok_or_else(|| Error::msg("BSDIFF: ctrl offtin 越界"))?
+        .ok_or_else(|| Error::msg("BSDIFF: ctrl offtin out of bounds"))?
         .try_into()
-        .map_err(|_| Error::msg("BSDIFF: ctrl offtin 越界"))?;
+        .map_err(|_| Error::msg("BSDIFF: ctrl offtin out of bounds"))?;
     *pos += 8;
     let negative = bytes[7] & 0x80 != 0;
     let mut mag = bytes;
@@ -714,28 +726,28 @@ fn bsdiff_offtin(buf: &[u8], pos: &mut usize) -> Result<i64> {
     Ok(if negative { -value } else { value })
 }
 
-/// 应用 BSDIFF40 结构补丁：按 `decomp` 解压 ctrl/diff/extra 三块后按控制字重建 new 数据。
+/// Apply a BSDIFF40 structured patch: decompress the ctrl/diff/extra blocks with `decomp`, then rebuild the new data from the control words.
 ///
-/// BSDIFF 与 PUFFDIFF 共用同一 32 字节头与 off_tin 控制字，仅三块的压缩算法不同：
-/// BSDIFF 用 bzip2，PUFFDIFF 用 raw DEFLATE。此函数把解压器参数化以复用重建逻辑。
+/// BSDIFF and PUFFDIFF share the same 32-byte header and off_tin control words; only the compression algorithm of the three blocks differs:
+/// BSDIFF uses bzip2, PUFFDIFF uses raw DEFLATE. This function parameterizes the decompressor to reuse the reconstruction logic.
 fn bsdiff_format_apply(
     old: &[u8],
     patch: &[u8],
     decomp: fn(&[u8]) -> Result<Vec<u8>>,
 ) -> Result<Vec<u8>> {
     if patch.len() < 32 || &patch[..8] != b"BSDIFF40" {
-        return Err(Error::msg("BSDIFF: 非法 magic/头长度"));
+        return Err(Error::msg("BSDIFF: invalid magic/header length"));
     }
     let be64 = |off: usize| -> Result<usize> {
         let v = u64::from_be_bytes(
             patch[off..off + 8]
                 .try_into()
-                .map_err(|_| Error::msg("BSDIFF: 头字段截断"))?,
+                .map_err(|_| Error::msg("BSDIFF: truncated header field"))?,
         ) as i64;
         if v < 0 {
-            return Err(Error::msg("BSDIFF: 负块长度"));
+            return Err(Error::msg("BSDIFF: negative block length"));
         }
-        usize::try_from(v).map_err(|_| Error::msg("BSDIFF: 块长度溢出"))
+        usize::try_from(v).map_err(|_| Error::msg("BSDIFF: block length overflow"))
     };
     let ctrl_size = be64(8)?;
     let diff_size = be64(16)?;
@@ -744,9 +756,9 @@ fn bsdiff_format_apply(
     let end = p
         .checked_add(ctrl_size)
         .and_then(|v| v.checked_add(diff_size))
-        .ok_or_else(|| Error::msg("BSDIFF: 块长度溢出"))?;
+        .ok_or_else(|| Error::msg("BSDIFF: block length overflow"))?;
     if end > patch.len() {
-        return Err(Error::msg("BSDIFF: 块长度越界"));
+        return Err(Error::msg("BSDIFF: block length out of bounds"));
     }
     let ctrl = decomp(&patch[p..p + ctrl_size])?;
     p += ctrl_size;
@@ -764,22 +776,23 @@ fn bsdiff_format_apply(
         let extra_len = bsdiff_offtin(&ctrl, &mut cp)?;
         let seek_adj = bsdiff_offtin(&ctrl, &mut cp)?;
         if diff_len < 0 || extra_len < 0 {
-            return Err(Error::msg("BSDIFF: 负控制长度"));
+            return Err(Error::msg("BSDIFF: negative control length"));
         }
         let dl = diff_len as usize;
         let el = extra_len as usize;
         if dp + dl > diff.len() || ep + el > extra.len() {
-            return Err(Error::msg("BSDIFF: diff/extra 块越界"));
+            return Err(Error::msg("BSDIFF: diff/extra block out of bounds"));
         }
         if old_pos < 0 {
-            return Err(Error::msg("BSDIFF: 源偏移为负"));
+            return Err(Error::msg("BSDIFF: negative source offset"));
         }
-        let op = usize::try_from(old_pos).map_err(|_| Error::msg("BSDIFF: 源偏移溢出"))?;
+        let op =
+            usize::try_from(old_pos).map_err(|_| Error::msg("BSDIFF: source offset overflow"))?;
         let oe = op
             .checked_add(dl)
-            .ok_or_else(|| Error::msg("BSDIFF: 源范围溢出"))?;
+            .ok_or_else(|| Error::msg("BSDIFF: source range overflow"))?;
         if oe > old.len() {
-            return Err(Error::msg("BSDIFF: 源范围越界"));
+            return Err(Error::msg("BSDIFF: source range out of bounds"));
         }
         for i in 0..dl {
             out.push(old[op + i].wrapping_add(diff[dp + i]));
@@ -791,25 +804,25 @@ fn bsdiff_format_apply(
     }
     if out.len() != new_size {
         return Err(Error::msg(format!(
-            "BSDIFF: 重建大小不符 {} != {new_size}",
+            "BSDIFF: reconstructed size mismatch {} != {new_size}",
             out.len()
         )));
     }
     Ok(out)
 }
 
-/// 应用 BSDIFF40 补丁（ctrl/diff/extra 用 bzip2 压缩）。
+/// Apply a BSDIFF40 patch (ctrl/diff/extra compressed with bzip2).
 fn bsdiff_apply(old: &[u8], patch: &[u8]) -> Result<Vec<u8>> {
     bsdiff_format_apply(old, patch, crate::compress::bzip2::decompress)
 }
 
-/// 应用 PUFFDIFF 补丁：BSDIFF40 结构，但 ctrl/diff/extra 用 raw DEFLATE 压缩
-/// （update_engine 的 puffdiff 格式）。
+/// Apply a PUFFDIFF patch: BSDIFF40 structure, but with ctrl/diff/extra compressed using raw DEFLATE
+/// (the puffdiff format of update_engine).
 fn puffdiff_apply(old: &[u8], patch: &[u8]) -> Result<Vec<u8>> {
     bsdiff_format_apply(old, patch, crate::compress::deflate::inflate)
 }
 
-// ---- 单测 -----------------------------------------------------------------
+// ---- unit tests ------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -907,7 +920,7 @@ mod tests {
         assert_eq!(man.partitions[0].operations[0].ty, OpType::Replace);
     }
 
-    /// 构造一个完整 payload：版本 2，blobs 内含 "DATA" 的 REPLACE 操作。
+    /// Construct a complete payload: version 2, with a REPLACE operation containing "DATA" in the blobs.
     fn make_payload() -> Vec<u8> {
         let mut ext = Vec::new();
         ext.extend(vi(1, 0));
@@ -938,7 +951,7 @@ mod tests {
     #[test]
     fn parse_and_extract_full_payload() {
         let img = make_payload();
-        let blobs_expect = img.len() - 4; // blobs 起点 = 末尾 DATA 偏移
+        let blobs_expect = img.len() - 4; // blobs start = offset of trailing DATA
         let mut io = crate::io::MemImage::new(img);
         let p = Payload::parse(&mut io).unwrap();
         assert_eq!(p.version, 2);
@@ -952,7 +965,7 @@ mod tests {
     #[test]
     fn sha256_mismatch_rejected() {
         let mut img = make_payload();
-        // 篡改 blob 数据（最后一个字节），SHA256 必须失败。
+        // Tamper with the blob data (last byte); SHA256 must fail.
         let n = img.len();
         img[n - 1] ^= 0xFF;
         let mut io = crate::io::MemImage::new(img);
@@ -962,7 +975,7 @@ mod tests {
 
     #[test]
     fn unsupported_op_rejected() {
-        // 构造 SOURCE_BSDIFF 操作，应明确报错。
+        // Construct a SOURCE_BSDIFF operation; it should raise an explicit error.
         let mut ext = Vec::new();
         ext.extend(vi(1, 0));
         ext.extend(vi(2, 1));
@@ -985,7 +998,7 @@ mod tests {
         assert!(e.message().contains("SOURCE_BSDIFF"));
     }
 
-    /// 构造只含一个 MOVE / SOURCE_COPY op 的增量 payload（block_size=4，new_size=16）。
+    /// Construct an incremental payload with a single MOVE / SOURCE_COPY op (block_size=4, new_size=16).
     fn make_incremental_payload(op_ty: u32, src_block: u64, dst_block: u64) -> Vec<u8> {
         let mut src = Vec::new();
         src.extend(vi(1, src_block));
@@ -1014,7 +1027,7 @@ mod tests {
         out
     }
 
-    /// 标准 BSDIFF40 补丁：old="AAAABBBB" → new="ZZZZXXXX"。
+    /// Standard BSDIFF40 patch: old="AAAABBBB" -> new="ZZZZXXXX".
     /// ctrl=(diff_len=4, extra_len=4, seek=0)，diff=b'\x19'*4（A+0x19=Z），extra=b"XXXX"。
     fn bsdiff_patch() -> Vec<u8> {
         vec![
@@ -1037,15 +1050,15 @@ mod tests {
         let patch = bsdiff_patch();
         let out = bsdiff_apply(b"AAAABBBB", &patch).unwrap();
         assert_eq!(&out, b"ZZZZXXXX");
-        // 篡改补丁头 magic → 明确报错
+        // Tamper with the patch header magic -> explicit error
         let mut bad = patch.clone();
         bad[0] = 0;
         assert!(bsdiff_apply(b"AAAABBBB", &bad).is_err());
-        // 源数据过短 → 明确报错
+        // Source data too short -> explicit error
         assert!(bsdiff_apply(b"AA", &patch).is_err());
     }
 
-    /// 构造含 BSDIFF / SOURCE_BSDIFF 的增量 payload，patch blob 尾随 manifest。
+    /// Construct an incremental payload with BSDIFF / SOURCE_BSDIFF, with the patch blob trailing the manifest.
     fn make_bsdiff_payload(op_ty: u32) -> Vec<u8> {
         let patch = bsdiff_patch();
         let mut src = Vec::new();
@@ -1077,10 +1090,10 @@ mod tests {
         out
     }
 
-    /// 构造 PUFFDIFF 补丁：BSDIFF40 结构，ctrl/diff/extra 用 raw DEFLATE 压缩。
-    /// old="AAAABBBB" → new="ZZZZXXXX"（与 bsdiff_patch 同一逻辑）。
+    /// Construct a PUFFDIFF patch: BSDIFF40 structure, with ctrl/diff/extra compressed using raw DEFLATE.
+    /// old="AAAABBBB" -> new="ZZZZXXXX" (same logic as bsdiff_patch).
     fn puffdiff_patch() -> Vec<u8> {
-        // off_tin：固定 8 字节小端 i64（diff_len=4, extra_len=4, seek=0）
+        // off_tin: fixed 8-byte little-endian i64 (diff_len=4, extra_len=4, seek=0)
         let mut ctrl_raw = Vec::new();
         ctrl_raw.extend_from_slice(&4i64.to_le_bytes());
         ctrl_raw.extend_from_slice(&4i64.to_le_bytes());
@@ -1106,14 +1119,14 @@ mod tests {
         let patch = puffdiff_patch();
         let out = puffdiff_apply(b"AAAABBBB", &patch).unwrap();
         assert_eq!(&out, b"ZZZZXXXX");
-        // 损坏 magic 应报错
+        // A corrupted magic should raise an error
         let mut bad = patch.clone();
         bad[0] = 0;
         assert!(puffdiff_apply(b"AAAABBBB", &bad).is_err());
     }
 
-    /// 交叉验证：由 Python zlib（raw deflate, wbits=-15）独立生成的 PUFFDIFF 补丁。
-    /// old="AAAABBBB" → new="ZZZZXXXX"，证明我们的 inflate 与 AOSP 格式互通。
+    /// Cross-validation: a PUFFDIFF patch generated independently by Python zlib (raw deflate, wbits=-15).
+    /// old="AAAABBBB" -> new="ZZZZXXXX", proving our inflate interoperates with the AOSP format.
     #[test]
     fn puffdiff_apply_python_generated_vector() {
         let patch: &[u8] = &[
@@ -1133,16 +1146,16 @@ mod tests {
         let mut ext = Vec::new();
         ext.extend(vi(1, 0));
         ext.extend(vi(2, 2)); // 2 blocks × 4B = 8B
-        // op1: REPLACE seed 到 [0..8]
+        // op1: REPLACE seed into [0..8]
         let mut op1 = Vec::new();
         op1.extend(vi(1, 0)); // REPLACE
-        op1.extend(vi(2, 0)); // data_offset = 0（blob 起始为 seed）
+        op1.extend(vi(2, 0)); // data_offset = 0 (the blob starts with the seed)
         op1.extend(vi(3, 8)); // data_length
         op1.extend(ld(6, &ext));
-        // op2: PUFFDIFF，源取 target [0..8]，写到 [0..8]
+        // op2: PUFFDIFF, source from target [0..8], written to [0..8]
         let mut op2 = Vec::new();
         op2.extend(vi(1, 9)); // PUFFDIFF
-        op2.extend(vi(2, 8)); // data_offset = 8（patch 尾随 seed）
+        op2.extend(vi(2, 8)); // data_offset = 8 (the patch trails the seed)
         op2.extend(vi(3, patch.len() as u64));
         op2.extend(ld(4, &ext)); // src_extents
         op2.extend(ld(6, &ext)); // dst_extents
@@ -1170,9 +1183,9 @@ mod tests {
     #[test]
     fn incremental_bsdiff_and_source_bsdiff() {
         let old = b"AAAABBBB".to_vec();
-        // BSDIFF（源取当前 target 的 src_extents，初始 target 全 0 → 结果按 diff 计算）
-        // 先用一个 REPLACE 把旧数据写进 target 再测 BSDIFF 才符合真实语义；
-        // 这里直接测 SOURCE_BSDIFF（更常见，跨旧分区复制后打补丁）。
+        // BSDIFF (source from src_extents of the current target; the initial target is all zeros -> result computed from the diff)
+        // To match real semantics, first use a REPLACE to write old data into the target before testing BSDIFF;
+        // here we test SOURCE_BSDIFF directly (more common: patch after copying from an old partition).
         let img = make_bsdiff_payload(5); // SOURCE_BSDIFF
         let mut io = crate::io::MemImage::new(img);
         let p = Payload::parse(&mut io).unwrap();
@@ -1180,7 +1193,7 @@ mod tests {
             .extract_incremental(&mut io, "system", Some(&old))
             .unwrap();
         assert_eq!(&got, b"ZZZZXXXX");
-        // 缺旧分区 → 明确报错
+        // Missing old partition -> explicit error
         let img = make_bsdiff_payload(5);
         let mut io = crate::io::MemImage::new(img);
         let p = Payload::parse(&mut io).unwrap();
@@ -1191,7 +1204,7 @@ mod tests {
     fn incremental_move_and_source_copy() {
         let old = b"AAAABBBBCCCCDDDD".to_vec();
 
-        // MOVE：当前分区 block0 → block2
+        // MOVE: current partition block0 -> block2
         let img = make_incremental_payload(2, 0, 2);
         let mut io = crate::io::MemImage::new(img);
         let p = Payload::parse(&mut io).unwrap();
@@ -1200,7 +1213,7 @@ mod tests {
             .unwrap();
         assert_eq!(&got, b"AAAABBBBAAAADDDD");
 
-        // SOURCE_COPY：旧分区 block3 → 新分区 block0
+        // SOURCE_COPY: old partition block3 -> new partition block0
         let img = make_incremental_payload(4, 3, 0);
         let mut io = crate::io::MemImage::new(img);
         let p = Payload::parse(&mut io).unwrap();
@@ -1209,7 +1222,7 @@ mod tests {
             .unwrap();
         assert_eq!(&got, b"DDDDBBBBCCCCDDDD");
 
-        // 缺旧分区时 SOURCE_COPY 必须明确报错
+        // SOURCE_COPY must raise an explicit error when the old partition is missing
         let img = make_incremental_payload(4, 3, 0);
         let mut io = crate::io::MemImage::new(img);
         let p = Payload::parse(&mut io).unwrap();

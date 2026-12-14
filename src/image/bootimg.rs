@@ -1,15 +1,15 @@
-//! Android boot / recovery 镜像解析、解包与打包（v0~v4），零外部依赖。
+//! Android boot / recovery image parsing, unpacking and packing (v0~v4), zero external dependencies.
 //!
-//! 参考 AOSP `system/tools/mkbootimg/include/bootimg/bootimg.h` 与 `mkbootimg.py`。
-//! 解析只读头与分区切片偏移，不整包驻留；ramdisk 解压走
-//! [`crate::compress::decompress_auto`]，cpio 解析走 [`crate::archive::cpio`]。
+//! References AOSP `system/tools/mkbootimg/include/bootimg/bootimg.h` and `mkbootimg.py`.
+//! Parses only headers and partition slice offsets, no whole-image residency; ramdisk decompression goes through
+//! [`crate::compress::decompress_auto`], cpio parsing through [`crate::archive::cpio`].
 //!
-//! 布局要点：
-//! - v0~v2：头 1632/1648/1660 字节，补齐到 `page_size`；kernel / ramdisk / second
-//!   / recovery_dtbo / dtb 依次按页对齐。
-//! - v3/v4：头 1580/1584 字节，页大小固定 4096；kernel / ramdisk / signature
-//!   依次按页对齐；无 second / dtb / dtbo（dtb 移入 vendor_boot）。
-//! - v3/v4 的 `page_size` 不在头内，`header_version` 位于 40，cmdline 为 1536 字节。
+//! Layout essentials:
+//! - v0~v2: header 1632/1648/1660 bytes, padded to `page_size`; kernel / ramdisk / second
+//!   / recovery_dtbo / dtb aligned to pages in order.
+//! - v3/v4: header 1580/1584 bytes, page size fixed at 4096; kernel / ramdisk / signature
+//!   aligned to pages in order; no second / dtb / dtbo (dtb moved into vendor_boot).
+//! - v3/v4's `page_size` is not in the header, `header_version` is at 40, cmdline is 1536 bytes.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -29,7 +29,7 @@ const V3_HEADER_SIZE: u32 = 1580;
 const V4_HEADER_SIZE: u32 = 1584;
 const V3_PAGE_SIZE: u32 = 4096;
 
-/// header 版本。
+/// header version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Version {
     V0,
@@ -47,7 +47,7 @@ impl Version {
             2 => Self::V2,
             3 => Self::V3,
             4 => Self::V4,
-            _ => return Err(Error::msg(format!("未知 boot header 版本 {v}"))),
+            _ => return Err(Error::msg(format!("unknown boot header version {v}"))),
         })
     }
 
@@ -92,14 +92,14 @@ impl std::fmt::Display for Version {
     }
 }
 
-/// 一个分区在镜像内的位置。
+/// a partition's location within the image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Part {
     pub offset: u64,
     pub size: u64,
 }
 
-/// boot 镜像 header 解析结果。
+/// boot image header parse result.
 #[derive(Debug, Clone)]
 pub struct BootHeader {
     pub version: Version,
@@ -110,7 +110,7 @@ pub struct BootHeader {
     pub second: Part,
     pub dtb: Part,
     pub dtbo: Part,
-    /// v4 的 AVB signature 分区。
+    /// v4's AVB signature partition.
     pub signature: Part,
     pub name: String,
     pub cmdline: String,
@@ -122,13 +122,13 @@ pub struct BootHeader {
     pub tags_addr: u32,
     pub dtb_addr: u64,
     pub recovery_dtbo_offset: u64,
-    /// v0~v2 的 8 个 u32 image id；v3/v4 为空。
+    /// the 8 u32 image ids of v0~v2; empty for v3/v4.
     pub id: [u32; 8],
-    /// v3/v4 的 `reserved[4]`。
+    /// v3/v4's `reserved[4]`.
     pub reserved: [u32; 4],
 }
 
-/// 按分区名取原始字节：kernel / ramdisk / second / dtb / dtbo / signature。
+/// Get raw bytes by partition name: kernel / ramdisk / second / dtb / dtbo / signature.
 pub const PART_NAMES: [&str; 6] = ["kernel", "ramdisk", "second", "dtb", "dtbo", "signature"];
 
 fn align_up(x: u64, a: u64) -> u64 {
@@ -146,22 +146,22 @@ fn cstr(b: &[u8]) -> String {
 fn rd32(buf: &[u8], off: usize) -> Result<u32> {
     buf.get(off..off + 4)
         .map(|s| u32::from_le_bytes(s.try_into().expect("len=4")))
-        .ok_or_else(|| Error::msg(format!("boot header 越界读取 @{off}")))
+        .ok_or_else(|| Error::msg(format!("boot header out-of-bounds read @{}", off)))
 }
 
 fn rd64(buf: &[u8], off: usize) -> Result<u64> {
     buf.get(off..off + 8)
         .map(|s| u64::from_le_bytes(s.try_into().expect("len=8")))
-        .ok_or_else(|| Error::msg(format!("boot header 越界读取 @{off}")))
+        .ok_or_else(|| Error::msg(format!("boot header out-of-bounds read @{}", off)))
 }
 
-/// 从头 4096 字节解析 boot header（页大小、各分区偏移）。
+/// Parse the boot header from the first 4096 bytes (page size, partition offsets).
 pub fn parse_header(buf: &[u8]) -> Result<BootHeader> {
     if buf.len() < 48 {
-        return Err(Error::msg("boot 镜像头小于 48 字节"));
+        return Err(Error::msg("boot image header smaller than 48 bytes"));
     }
     if &buf[0..8] != BOOT_MAGIC {
-        return Err(Error::msg(format!("boot magic 错误: {:02X?}", &buf[0..8])));
+        return Err(Error::msg(format!("boot magic error: {:02X?}", &buf[0..8])));
     }
     let version = Version::from_u32(rd32(buf, 40)?)?;
     if version.is_legacy() {
@@ -174,7 +174,7 @@ pub fn parse_header(buf: &[u8]) -> Result<BootHeader> {
 fn parse_legacy(buf: &[u8], version: Version) -> Result<BootHeader> {
     let page_size = rd32(buf, 36)?;
     if page_size == 0 || !page_size.is_power_of_two() {
-        return Err(Error::msg(format!("非法 page_size: {page_size}")));
+        return Err(Error::msg(format!("invalid page_size: {page_size}")));
     }
     let header_size = if version == Version::V0 {
         V0_HEADER_SIZE
@@ -199,7 +199,7 @@ fn parse_legacy(buf: &[u8], version: Version) -> Result<BootHeader> {
         let dtbo_off = if dtbo_size == 0 {
             0
         } else if dtbo_offset_field != 0 {
-            // 优先采用头内偏移（mkbootimg 写入），否则按顺序布局。
+            // prefer in-header offsets (written by mkbootimg), otherwise use sequential layout.
             dtbo_offset_field
         } else {
             align_up(cur, ps)
@@ -273,7 +273,7 @@ fn parse_legacy(buf: &[u8], version: Version) -> Result<BootHeader> {
 }
 
 fn parse_modern(buf: &[u8], version: Version) -> Result<BootHeader> {
-    // v3/v4：页大小固定 4096，头内无 page_size 字段。
+    // v3/v4: page size fixed at 4096, no page_size field in the header.
     let page_size = V3_PAGE_SIZE;
     let header_size = rd32(buf, 20)?;
     let ps = page_size as u64;
@@ -337,7 +337,7 @@ fn parse_modern(buf: &[u8], version: Version) -> Result<BootHeader> {
     })
 }
 
-/// 打开 boot 镜像：读取头 4096 字节解析。
+/// Open a boot image: read the first 4096 bytes to parse the header.
 pub fn open<R: RandomRead + ?Sized>(io: &mut R) -> Result<BootHeader> {
     let head = io.read_at(0, 4096)?;
     parse_header(&head)
@@ -351,11 +351,11 @@ fn part_of(h: &BootHeader, name: &str) -> Result<Part> {
         "dtb" => h.dtb,
         "dtbo" => h.dtbo,
         "signature" => h.signature,
-        _ => return Err(Error::msg(format!("未知 boot 分区: {name}"))),
+        _ => return Err(Error::msg(format!("unknown boot partition: {name}"))),
     })
 }
 
-/// 按分区名取原始字节。
+/// Get raw bytes by partition name.
 pub fn part<R: RandomRead + ?Sized>(io: &mut R, h: &BootHeader, name: &str) -> Result<Vec<u8>> {
     let p = part_of(h, name)?;
     if p.size == 0 {
@@ -364,7 +364,7 @@ pub fn part<R: RandomRead + ?Sized>(io: &mut R, h: &BootHeader, name: &str) -> R
     io.read_at(p.offset, p.size)
 }
 
-/// 解出 ramdisk 的 cpio 条目：读 ramdisk 分区 → 自动解压 → 解析 newc。
+/// Extract the ramdisk's cpio entries: read the ramdisk partition -> auto-decompress -> parse newc.
 pub fn ramdisk_cpio<R: RandomRead + ?Sized>(
     io: &mut R,
     h: &BootHeader,
@@ -392,7 +392,7 @@ fn detect_format(raw: &[u8]) -> &'static str {
         if raw[0..4] == [0xFD, 0x37, 0x7A, 0x58] {
             return "xz";
         }
-        // zstd frame magic 0xFD2FB528（LE 字节序 28 B5 2F FD）
+        // zstd frame magic 0xFD2FB528 (LE byte order 28 B5 2F FD)
         if raw[0..4] == [0x28, 0xB5, 0x2F, 0xFD] {
             return "zstd";
         }
@@ -400,7 +400,7 @@ fn detect_format(raw: &[u8]) -> &'static str {
     "raw"
 }
 
-/// 检测 ramdisk 压缩格式（读 ramdisk 头几字节）。
+/// Detect the ramdisk compression format (read the first few bytes of the ramdisk).
 pub fn ramdisk_format<R: RandomRead + ?Sized>(io: &mut R, h: &BootHeader) -> Result<&'static str> {
     if h.ramdisk.size == 0 {
         return Ok("none");
@@ -409,7 +409,7 @@ pub fn ramdisk_format<R: RandomRead + ?Sized>(io: &mut R, h: &BootHeader) -> Res
     Ok(detect_format(&head))
 }
 
-/// 根据 cpio 条目判断 boot / recovery。
+/// Determine boot / recovery from the cpio entries.
 pub fn classify(entries: &[crate::archive::cpio::CpioEntry]) -> &'static str {
     for e in entries {
         let n = e.name.as_str();
@@ -426,15 +426,15 @@ pub fn classify(entries: &[crate::archive::cpio::CpioEntry]) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// 解包 / 打包
+// unpack / pack
 // ---------------------------------------------------------------------------
 
 const MANIFEST: &str = "boot.manifest";
 
-/// 解包 boot 镜像到目录：
-/// - `kernel` / `ramdisk` / `second` / `dtb` / `dtbo` / `signature`：原始字节（存在才写）
-/// - `ramdisk.cpio`：ramdisk 解压后的 cpio（仅压缩格式时写）
-/// - `boot.manifest`：头字段（repack 依据）
+/// Unpack a boot image to a directory:
+/// - `kernel` / `ramdisk` / `second` / `dtb` / `dtbo` / `signature`: raw bytes (written only if present)
+/// - `ramdisk.cpio`: the decompressed ramdisk cpio (written only for compressed formats)
+/// - `boot.manifest`: header fields (basis for repack)
 pub fn unpack<R: RandomRead + ?Sized>(io: &mut R, dir: &Path) -> Result<BootHeader> {
     let h = open(io)?;
     fs::create_dir_all(dir)?;
@@ -485,7 +485,7 @@ pub fn unpack<R: RandomRead + ?Sized>(io: &mut R, dir: &Path) -> Result<BootHead
         let fmt = detect_format(&raw);
         m.insert("ramdisk_format".to_string(), fmt.to_string());
         if fmt != "raw" {
-            // 解压成功才写 cpio，避免污染目录。
+            // write the cpio only if decompression succeeded, to avoid polluting the directory.
             if let Ok(cpio) = crate::compress::decompress_auto(&raw) {
                 fs::write(dir.join("ramdisk.cpio"), cpio)?;
             }
@@ -505,7 +505,7 @@ pub fn unpack<R: RandomRead + ?Sized>(io: &mut R, dir: &Path) -> Result<BootHead
 
 fn read_manifest(path: &Path) -> Result<BTreeMap<String, String>> {
     let text = fs::read_to_string(path)
-        .map_err(|e| Error::msg(format!("读取 {}: {e}", path.display())))?;
+        .map_err(|e| Error::msg(format!("failed to read {}: {e}", path.display())))?;
     let mut m = BTreeMap::new();
     for line in text.lines() {
         if line.is_empty() {
@@ -522,7 +522,7 @@ fn mget<T: std::str::FromStr>(m: &BTreeMap<String, String>, key: &str, default: 
     match m.get(key) {
         Some(v) if !v.is_empty() => v
             .parse::<T>()
-            .map_err(|_| Error::msg(format!("manifest 字段 {key} 非法: {v}"))),
+            .map_err(|_| Error::msg(format!("manifest field {key} invalid: {v}"))),
         _ => Ok(default),
     }
 }
@@ -531,7 +531,7 @@ fn read_opt(path: &PathBuf) -> Vec<u8> {
     fs::read(path).unwrap_or_default()
 }
 
-/// ramdisk 重新压缩。支持 gzip / lz4-frame / raw；其余格式在修改 cpio 后明确报错。
+/// Recompress the ramdisk. Supports gzip / lz4-frame / raw; other formats report a clear error after modifying the cpio.
 fn compress_ramdisk(cpio: &[u8], fmt: &str) -> Result<Vec<u8>> {
     match fmt {
         "gzip" => Ok(crate::compress::gzip_compress(cpio)),
@@ -541,16 +541,16 @@ fn compress_ramdisk(cpio: &[u8], fmt: &str) -> Result<Vec<u8>> {
         "zstd" => crate::compress::zstd_compress(cpio),
         "raw" | "none" | "" => Ok(cpio.to_vec()),
         other => Err(Error::msg(format!(
-            "ramdisk 原格式 {other} 暂不支持重新压缩；可保留原 ramdisk 文件，或改 manifest 的 ramdisk_format=gzip / lz4-frame"
+            "ramdisk's original format {other} cannot be recompressed; you can keep the original ramdisk file, or change the manifest's ramdisk_format=gzip / lz4-frame"
         ))),
     }
 }
 
-/// 打包目录为 boot 镜像。规则：
-/// - 若存在 `ramdisk.cpio` 且比 `ramdisk` 新（或 `ramdisk` 不存在），按 manifest 的
-///   `ramdisk_format` 重新压缩 cpio；否则直接使用 `ramdisk` 原始字节。
-/// - 其余分区文件存在即写入，缺失按空处理。
-/// - 头字段来自 `boot.manifest`，缺失用版本默认值。
+/// Pack a directory into a boot image. Rules:
+/// - if `ramdisk.cpio` exists and is newer than `ramdisk` (or `ramdisk` doesn't exist), recompress the cpio per the manifest's
+///   `ramdisk_format`; otherwise use `ramdisk`'s raw bytes directly.
+/// - other partition files are written if present, treated as empty if missing.
+/// - header fields come from `boot.manifest`, with version defaults when missing.
 pub fn repack(dir: &Path, out_path: &Path) -> Result<()> {
     let m = read_manifest(&dir.join(MANIFEST))?;
     let version = Version::from_u32(mget::<u32>(&m, "version", 0)?)?;
@@ -560,7 +560,7 @@ pub fn repack(dir: &Path, out_path: &Path) -> Result<()> {
         if version.is_legacy() { 2048 } else { 4096 },
     )?;
     if page_size == 0 || !page_size.is_power_of_two() {
-        return Err(Error::msg(format!("非法 page_size: {page_size}")));
+        return Err(Error::msg(format!("invalid page_size: {page_size}")));
     }
 
     let kernel = read_opt(&dir.join("kernel"));
@@ -635,7 +635,7 @@ pub fn repack(dir: &Path, out_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 按版本布局构建完整镜像字节。
+/// Build the complete image bytes according to the version's layout.
 pub fn build_image(
     h: &BootHeader,
     kernel: &[u8],
@@ -647,11 +647,11 @@ pub fn build_image(
 ) -> Result<Vec<u8>> {
     let ps = h.page_size as u64;
     if ps == 0 || !h.page_size.is_power_of_two() {
-        return Err(Error::msg(format!("非法 page_size: {}", h.page_size)));
+        return Err(Error::msg(format!("invalid page_size: {}", h.page_size)));
     }
     let mut out: Vec<u8> = Vec::new();
 
-    // 头（先按最大尺寸预留，再按版本截断/补齐）
+    // header (reserve the maximum size first, then truncate/pad by version)
     let mut hb = vec![0u8; h.version.default_header_size() as usize];
     hb[0..8].copy_from_slice(BOOT_MAGIC);
     if h.version.is_legacy() {
@@ -673,7 +673,7 @@ pub fn build_image(
         put_cstr(&mut hb, 608, BOOT_EXTRA_ARGS_SIZE, &h.extra_cmdline);
         if !matches!(h.version, Version::V0) {
             put32(&mut hb, 1632, dtbo.len() as u32);
-            put64(&mut hb, 1636, 0); // 偏移由布局决定，写 0 让解析端按顺序计算
+            put64(&mut hb, 1636, 0); // offset decided by the layout, write 0 so the parser computes it sequentially
             put32(&mut hb, 1644, h.header_size);
         }
         if h.version == Version::V2 {
@@ -695,7 +695,7 @@ pub fn build_image(
         }
     }
     out.extend_from_slice(&hb);
-    // 头本身必须先补齐到 page_size，kernel 才从第一页之后开始。
+    // the header itself must first be padded to page_size, so the kernel starts after the first page.
     let head_pad = align_up(out.len() as u64, ps) as usize - out.len();
     out.resize(out.len() + head_pad, 0);
 
@@ -732,7 +732,7 @@ fn put_cstr(buf: &mut [u8], off: usize, size: usize, s: &str) {
     let b = s.as_bytes();
     let n = b.len().min(size.saturating_sub(1));
     buf[off..off + n].copy_from_slice(&b[..n]);
-    // 其余保持 0
+    // the rest stays 0
 }
 
 #[cfg(test)]
@@ -754,7 +754,7 @@ mod tests {
         img[48..55].copy_from_slice(b"test\0\0\0");
         img[64..76].copy_from_slice(b"console=tty\0");
         img[ps..ps + 64].fill(0xAA); // kernel
-        let roff = ps + ps; // ramdisk 从第二页开始
+        let roff = ps + ps; // ramdisk starts at the second page
         img[roff..roff + ramdisk.len()].copy_from_slice(ramdisk);
         img
     }
@@ -833,7 +833,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fstool-boot-lz4-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         unpack(&mut io, &dir).unwrap();
-        // 删除原始 ramdisk → repack 必须从 ramdisk.cpio 按 manifest 格式重压
+        // delete the original ramdisk -> repack must recompress from ramdisk.cpio in the manifest's format
         fs::remove_file(dir.join("ramdisk")).unwrap();
 
         let out = dir.join("repacked.img");
@@ -889,7 +889,7 @@ mod tests {
         let h = parse_header(&buf).unwrap();
         assert_eq!(h.version, Version::V4);
         assert_eq!(h.signature.size, 4096);
-        // ramdisk 4096 起，占 1 页（2048→4096）；signature 再对齐一页
+        // ramdisk starts at 4096 and occupies 1 page (2048->4096); signature is aligned to another page
         assert_eq!(h.signature.offset, 4096 + 4096 + 4096);
     }
 

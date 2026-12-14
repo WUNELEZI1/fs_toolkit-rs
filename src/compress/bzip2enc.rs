@@ -1,27 +1,27 @@
-//! Bzip2 压缩写侧（纯 Rust，零依赖）——与 [`super::bzip2`] 解码器字节级对称。
+//! Bzip2 compression write side (pure Rust, zero dependencies) -- byte-level symmetric with the [`super::bzip2`] decoder.
 //!
-//! 实现 bzip2 经典全链路：
-//! - RLE1：4 连同值字节 + 额外长度后缀；
-//! - BWT：倍增法后缀数组求 L 列与 origPtr；
-//! - MTF：字节 → move-to-front 索引；
-//! - RLE2：连续 0 → RUNA/RUNB 序列；
-//! - Huffman：canonical 码（标准堆构造，长度上限 20，超限时退化为等长码）；
-//! - 位写入（MSB-first）+ 块头 magic + 块 CRC + EOS + 组合 CRC。
+//! Implements the full classic bzip2 pipeline:
+//! - RLE1: encode >=4 runs of equal bytes as 4 original bytes + extra repeat count;
+//! - BWT: doubling suffix array to get the L column and origPtr;
+//! - MTF: byte -> move-to-front index;
+//! - RLE2: consecutive zeros -> RUNA/RUNB sequence;
+//! - Huffman: canonical codes (standard heap construction, max length 20, degrade to equal-length code when exceeded);
+//! - bit writing (MSB-first) + block header magic + block CRC + EOS + combined CRC.
 //!
-//! 与 Python `bz2` / `bzip2` CLI 双向兼容：本模块输出可被它们解压，
-//! 它们的输出可被 `super::bzip2::decompress` 解压。
+//! Bidirectionally compatible with Python `bz2` / `bzip2` CLI: our output can be decompressed by them,
+//! and their output can be decompressed by `super::bzip2::decompress`.
 //!
-//! 说明：为保持实现精简，使用 1 个 Huffman 表（groups=2，第二表为副本），
-//! selector 数 = ceil(符号数/50)。这是合法 bzip2 流，压缩率略低于多表方案，
-//! 但完全正确且可互操作。block size 固定 900000（level '9'），单块足够覆盖
-//! OTA REPLACE_BZ 的常见分区 blob；更大输入按 900000 分块。
+//! Note: to keep the implementation compact, one Huffman table is used (groups=2, the second a copy),
+//! selector count = ceil(symbol count / 50). This is a valid bzip2 stream with slightly lower compression than
+//! multi-table schemes, but fully correct and interoperable. block size is fixed at 900000 (level '9');
+//! a single block covers common OTA REPLACE_BZ partition blobs; larger inputs are chunked by 900000.
 
 use super::bzip2::{BLOCK_MAGIC, EOS_MAGIC, bz_crc};
 use crate::error::{Error, Result};
 
 const BLOCK_SIZE: usize = 900_000;
 
-/// MSB-first 位写入器。
+/// MSB-first bit writer.
 struct BitWriter {
     bytes: Vec<u8>,
     bit: u8,
@@ -59,7 +59,7 @@ impl BitWriter {
     }
 }
 
-/// RLE1：把 ≥4 连同值字节编码为 4 个原字节 + 额外重复数（0..=251）。
+/// RLE1: encode >=4 runs of equal bytes as 4 original bytes + extra repeat count (0..=251).
 fn rle1(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut i = 0usize;
@@ -73,11 +73,11 @@ fn rle1(data: &[u8]) -> Vec<u8> {
             out.extend(std::iter::repeat_n(b, 4));
             let extra = run - 4;
             if extra > 251 {
-                // 单个后缀只能表 0..=251；剩余部分循环再写一组。
+                // a single suffix encodes 0..=251; the remainder is written as another group in a later loop.
                 out.push(251);
                 let rest = run - 4 - 251;
                 out.extend(std::iter::repeat_n(b, rest.min(4)));
-                // 极长 run 的剩余部分由下一轮循环处理（此处 rest 通常很小）。
+                // the remainder of a very long run is handled by the next loop iteration (rest is usually small here).
                 i += 4 + 251 + rest.min(4);
                 continue;
             } else {
@@ -91,8 +91,8 @@ fn rle1(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// 倍增法循环旋转排序（BWT 需要按循环串排序，而非线性后缀）。
-/// 返回按字典序排列的旋转起点索引。
+/// Doubling cyclic-shift sort (BWT needs sorting by cyclic string, not linear suffix).
+/// Return the rotation start indices in lexicographic order.
 fn rotation_sort(s: &[u8]) -> Vec<usize> {
     let n = s.len();
     if n == 0 {
@@ -102,7 +102,7 @@ fn rotation_sort(s: &[u8]) -> Vec<usize> {
     let mut rank: Vec<u32> = s.iter().map(|&b| b as u32 + 1).collect();
     let mut k = 1usize;
     while k < n {
-        // 循环取模：位置 i 的第二个 key 是 (i+k) % n。
+        // cyclic modulo: the second key at position i is (i+k) % n.
         sa.sort_unstable_by_key(|&i| (rank[i], rank[(i + k) % n]));
         let mut new_rank = vec![0u32; n];
         new_rank[sa[0]] = 1;
@@ -121,7 +121,7 @@ fn rotation_sort(s: &[u8]) -> Vec<usize> {
     sa
 }
 
-/// BWT 正变换：返回 (L 列, origPtr = 原串所在行)。
+/// Forward BWT: return (L column, origPtr = row of the original string).
 fn bwt(data: &[u8]) -> (Vec<u8>, usize) {
     let n = data.len();
     if n == 0 {
@@ -139,14 +139,14 @@ fn bwt(data: &[u8]) -> (Vec<u8>, usize) {
     (l, orig_ptr)
 }
 
-/// 标准 Huffman 码长（堆构造），限制 max<=20；超限或单符号时退化等长码。
+/// Standard Huffman code lengths (heap construction), capped at max<=20; degrade to equal-length code when exceeded or single symbol.
 fn huffman_lengths(freq: &[u32]) -> Vec<u8> {
     let n = freq.len();
     let active: Vec<usize> = (0..n).filter(|&i| freq[i] > 0).collect();
     if active.len() <= 1 {
         return vec![1u8; n];
     }
-    // (频率, 节点 id)；叶子 id=符号，内部 id>=n。
+    // (frequency, node id); leaf id=symbol, internal id>=n.
     use std::collections::BinaryHeap;
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct Node(u32, usize);
@@ -187,7 +187,7 @@ fn huffman_lengths(freq: &[u32]) -> Vec<u8> {
     }
     let max_len = lens.iter().copied().max().unwrap_or(1);
     if max_len > 20 || lens[active[0]] == 0 {
-        // 退化：所有活跃符号等长码，长度 = ceil(log2(active.len()))。
+        // degrade: all active symbols get equal-length codes, length = ceil(log2(active.len())).
         let bits = (usize::BITS - (active.len() - 1).leading_zeros()).max(1) as u8;
         let mut fallback = vec![0u8; n];
         for &i in &active {
@@ -198,7 +198,7 @@ fn huffman_lengths(freq: &[u32]) -> Vec<u8> {
     lens
 }
 
-/// 由码长生成 canonical 码字（与解码器 Huffman::build 的 limit/base 一致）。
+/// Generate canonical codewords from code lengths (consistent with decoder Huffman::build limit/base).
 fn canonical_codes(lengths: &[u8]) -> Vec<(u32, u8)> {
     let max_len = lengths.iter().copied().max().unwrap_or(0) as usize;
     let mut temp = vec![0u32; max_len + 2];
@@ -222,13 +222,13 @@ fn canonical_codes(lengths: &[u8]) -> Vec<(u32, u8)> {
     out
 }
 
-/// 把 RLE1 后的块编码为 bzip2 块位流（不含 48-bit magic）。
+/// Encode an RLE1-processed block into a bzip2 block bitstream (excluding the 48-bit magic).
 fn encode_block(bw: &mut BitWriter, block: &[u8]) -> Result<()> {
     let block_crc = bz_crc::crc32(block);
     let rle = rle1(block);
     let (l_column, orig_ptr) = bwt(&rle);
 
-    // inUse 映射。
+    // inUse mapping.
     let mut in_use = [false; 256];
     for &b in &l_column {
         in_use[b as usize] = true;
@@ -236,10 +236,10 @@ fn encode_block(bw: &mut BitWriter, block: &[u8]) -> Result<()> {
     let symbols: Vec<u8> = (0..=255).filter(|&s| in_use[s as usize]).collect();
     let sym_total = symbols.len();
     if sym_total == 0 {
-        return Err(Error::msg("bzip2 空块"));
+        return Err(Error::msg("bzip2 empty block"));
     }
 
-    // MTF → 索引序列，连续 0（RUNA/RUNB 编码）合并为长度序列。
+    // MTF -> index sequence; consecutive 0s (RUNA/RUNB encoded) merged into a length sequence.
     let mut mtf: Vec<u8> = symbols.clone();
     let mut idxs: Vec<usize> = Vec::with_capacity(l_column.len());
     for &b in &l_column {
@@ -249,9 +249,9 @@ fn encode_block(bw: &mut BitWriter, block: &[u8]) -> Result<()> {
         idxs.push(idx);
     }
 
-    // RLE2：解码器用 run += (RUNA?1:2)*mult; mult<<=1。
-    // 对长度 R，令 k=floor(log2(R+1))，R=(2^k -1)+bits，按 bits 的二进制
-    // 低位在前发 k 个符号（bit=0→RUNA, bit=1→RUNB）。
+    // RLE2: decoder uses run += (RUNA?1:2)*mult; mult<<=1.
+    // for length R, let k=floor(log2(R+1)), R=(2^k -1)+bits, emit k symbols by the binary of bits
+    // low bit first (bit=0 -> RUNA, bit=1 -> RUNB).
     let mut seq: Vec<u16> = Vec::with_capacity(idxs.len());
     let mut i = 0usize;
     while i < idxs.len() {
@@ -273,16 +273,16 @@ fn encode_block(bw: &mut BitWriter, block: &[u8]) -> Result<()> {
     }
     seq.push((sym_total + 1) as u16); // EOB
 
-    // Huffman 表：alpha_size = sym_total + 2，一个真实表 + 一个副本。
+    // Huffman table: alpha_size = sym_total + 2, one real table + one copy.
     let alpha = sym_total + 2;
-    let mut freq = vec![1u32; alpha]; // 所有符号至少 1，保证码长 >=1（解码器要求）
+    let mut freq = vec![1u32; alpha]; // every symbol at least 1, ensuring code length >=1 (decoder requirement)
     for &s in &seq {
         freq[s as usize] += 1;
     }
     let lengths = huffman_lengths(&freq);
     let codes = canonical_codes(&lengths);
 
-    // 块头。
+    // block header.
     bw.write_bits(BLOCK_MAGIC, 48);
     bw.write_bits(block_crc as u64, 32);
     bw.write_bit(0); // randomized = false
@@ -297,24 +297,24 @@ fn encode_block(bw: &mut BitWriter, block: &[u8]) -> Result<()> {
             }
         }
     }
-    bw.write_bits(2u64, 3); // groups = 2（解码器要求 >=2）
+    bw.write_bits(2u64, 3); // groups = 2 (decoder requires >=2)
     let selectors = seq.len().div_ceil(50).max(1);
     if selectors > 50_000 {
-        return Err(Error::msg("bzip2 块 selector 数超限"));
+        return Err(Error::msg("bzip2 block selector count overflow"));
     }
     bw.write_bits(selectors as u64, 15);
-    // selectors：全部选 group 0 → MTF 索引 0 → unary 单 bit 0。
+    // selectors: all choose group 0 -> MTF index 0 -> single unary bit 0.
     for _ in 0..selectors {
         bw.write_bit(0);
     }
-    // 两组码长（delta 编码），第二组与第一组相同。
-    // 解码器：5-bit 初始 curr；每符号循环 [bit=0 结束 | bit=1 后 (bit=0→+1, bit=1→-1)]。
+    // two sets of code lengths (delta encoded), the second identical to the first.
+    // decoder: 5-bit initial curr; per symbol loop [bit=0 end | bit=1 then (bit=0 -> +1, bit=1 -> -1)].
     for _ in 0..2 {
         bw.write_bits(lengths[0] as u64, 5);
         for sym in 0..alpha {
             let target = lengths[sym] as i32;
-            // curr 的初值为 lengths[0]，随每个符号的 delta 演进；这里用一个
-            // 独立变量精确追踪解码器视角的 curr。
+            // curr's initial value is lengths[0], evolving per symbol via delta; use a
+            // separate variable to track the decoder's view of curr precisely.
             let curr_before = if sym == 0 {
                 lengths[0] as i32
             } else {
@@ -322,38 +322,38 @@ fn encode_block(bw: &mut BitWriter, block: &[u8]) -> Result<()> {
             };
             let mut d = target - curr_before;
             while d > 0 {
-                bw.write_bit(1); // 继续
+                bw.write_bit(1); // continue
                 bw.write_bit(0); // +1
                 d -= 1;
             }
             while d < 0 {
-                bw.write_bit(1); // 继续
+                bw.write_bit(1); // continue
                 bw.write_bit(1); // -1
                 d += 1;
             }
-            bw.write_bit(0); // 本符号结束
+            bw.write_bit(0); // end of this symbol
         }
     }
-    // 符号数据。
+    // symbol data.
     for (pos, &s) in seq.iter().enumerate() {
         if pos > 0 && pos % 50 == 0 {
-            // 解码器按 sym_index/50 切换 selector；本实现 selector 全为 group0。
+            // decoder switches selector by sym_index/50; this implementation's selectors are all group0.
         }
         let (code, len) = codes[s as usize];
         bw.write_bits(code as u64, len as usize);
     }
-    // 不在块尾补字节：bzip2 位流连续，下一块 magic 紧接 EOB 符号之后。
+    // no padding at block end: the bzip2 bitstream is continuous, the next block magic follows EOB immediately.
     Ok(())
 }
 
-/// 压缩为完整 bzip2 流。可与 Python `bz2` / `bzip2` CLI 互操作。
+/// Compress into a complete bzip2 stream. Interoperable with Python `bz2` / `bzip2` CLI.
 pub fn compress(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len() / 2 + 64);
     out.extend_from_slice(b"BZh9");
     let mut bw = BitWriter::new();
     let mut combined_crc = 0u32;
     if data.is_empty() {
-        // 空输入：不写任何块，直接 EOS；解码器还原为空。
+        // empty input: write no block, go straight to EOS; decoder restores empty.
         combined_crc = bz_crc::crc32(&[]);
     } else {
         for chunk in data.chunks(BLOCK_SIZE) {

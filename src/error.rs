@@ -1,31 +1,31 @@
-//! 零依赖错误层：携带上下文字符串 + 可选 OS 错误码，供上层做结构化判断。
+//! Zero-dependency error layer: carries a context string + optional OS error code for structured upper-layer decisions.
 
 use std::fmt;
 
-/// 稳定错误码：供上层做结构化判断，避免依赖消息文本。
+/// Stable error codes: for structured upper-layer decisions, avoiding reliance on message text.
 ///
-/// 每个变体都有稳定的 `token()`，跨版本保持一致，可作为跨进程/跨语言边界的
-/// 判别值。消息文本仅供人类阅读，不得用于程序分支。
+/// Every variant has a stable `token()`, kept consistent across versions, usable as a discriminator
+/// across process/language boundaries. Message text is for humans only, never for program branches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
-    /// 无法识别的镜像 / 文件系统类型。
+    /// Unrecognized image / filesystem type.
     Unrecognized,
-    /// 输入长度不符（过短、越界、超过上限）。
+    /// Input length mismatch (too short, out of bounds, over the limit).
     Length,
-    /// magic / 结构标记不符。
+    /// magic / structure marker mismatch.
     BadMagic,
-    /// CRC / 校验和不符。
+    /// CRC / checksum mismatch.
     Crc,
-    /// 不支持的操作 / 编解码器。
+    /// Unsupported operation / codec.
     Unsupported,
-    /// 参数非法。
+    /// Invalid parameter.
     Invalid,
-    /// IO 错误（含 OS 错误码）。
+    /// IO error (including OS error code).
     Io,
 }
 
 impl ErrorKind {
-    /// 稳定 token（蛇形，跨版本不变）。
+    /// Stable token (snake_case, unchanged across versions).
     pub fn token(self) -> &'static str {
         match self {
             Self::Unrecognized => "unrecognized",
@@ -38,7 +38,7 @@ impl ErrorKind {
         }
     }
 
-    /// 由 token 反查（供 bytes 边界调用方使用）。
+    /// Reverse lookup by token (for bytes-boundary callers).
     pub fn from_token(s: &str) -> Option<Self> {
         Some(match s {
             "unrecognized" => Self::Unrecognized,
@@ -53,7 +53,7 @@ impl ErrorKind {
     }
 }
 
-/// 统一错误类型。零第三方依赖，替代 anyhow。
+/// Unified error type. Zero third-party dependencies, replacing anyhow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
     msg: String,
@@ -64,7 +64,7 @@ pub struct Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
-    /// 由消息构造（默认 kind = Invalid）。
+    /// Construct from a message (default kind = Invalid).
     pub fn msg(s: impl Into<String>) -> Self {
         Error {
             msg: s.into(),
@@ -73,7 +73,7 @@ impl Error {
         }
     }
 
-    /// 带稳定错误码构造。
+    /// Construct with a stable error code.
     pub fn kind(s: impl Into<String>, kind: ErrorKind) -> Self {
         Error {
             msg: s.into(),
@@ -82,7 +82,7 @@ impl Error {
         }
     }
 
-    /// 由消息 + OS 错误码构造（结构化，避免字符串匹配）。
+    /// Construct from a message + OS error code (structured, avoiding string matching).
     pub fn os(s: impl Into<String>, code: u32) -> Self {
         Error {
             msg: s.into(),
@@ -91,22 +91,22 @@ impl Error {
         }
     }
 
-    /// 取稳定错误码。
+    /// Get the stable error code.
     pub fn error_kind(&self) -> ErrorKind {
         self.kind
     }
 
-    /// 取 OS 错误码。
+    /// Get the OS error code.
     pub fn os_code(&self) -> Option<u32> {
         self.os_code
     }
 
-    /// 取消息文本。
+    /// Get the message text.
     pub fn message(&self) -> &str {
         &self.msg
     }
 
-    /// 附加上下文前缀（保留 kind）。
+    /// Prepend a context prefix (preserving kind).
     pub fn context(mut self, ctx: impl AsRef<str>) -> Self {
         self.msg = format!("{}: {}", ctx.as_ref(), self.msg);
         self
@@ -165,7 +165,7 @@ impl From<std::num::ParseIntError> for Error {
     }
 }
 
-/// 等价于 anyhow!：格式化一条消息。
+/// Equivalent to anyhow!: format a message.
 #[macro_export]
 macro_rules! err {
     ($($arg:tt)*) => {
@@ -173,7 +173,7 @@ macro_rules! err {
     };
 }
 
-/// 等价于 bail!：返回一条格式化错误。
+/// Equivalent to bail!: return a formatted error.
 #[macro_export]
 macro_rules! bail {
     ($($arg:tt)*) => {
@@ -181,7 +181,7 @@ macro_rules! bail {
     };
 }
 
-/// 把 Result 解包，失败时用格式化消息附加上下文。
+/// Unwrap a Result, attaching context with a formatted message on failure.
 #[macro_export]
 macro_rules! ctx {
     ($e:expr, $($arg:tt)*) => {

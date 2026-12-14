@@ -1,20 +1,20 @@
-//! erofs 写侧：从 Node 树构建 erofs 镜像（与 [`super::reader::ErofsReader`] 字节级对齐）。
+//! erofs write side: build an erofs image from a Node tree (byte-level aligned with [`super::reader::ErofsReader`]).
 //!
-//! 布局决策（与读侧严格一致）：
+//! Layout decisions (strictly consistent with the read side):
 //! - superblock @1024：magic / blkszbits=12 / root_nid=0 / meta_blkaddr=1。
-//! - inode 全部用 **compact(32B)** + **plain(datalayout=0)**，避免 extended/inline 的复杂边界。
-//! - nid 按 **4 slot（128B）步进**：slot0 放 inode，slot1 放 xattr header，slot2/3 放 xattr entries。
-//!   读侧 `read_inode` 按 `nid*32` 定位，因此 nid 跳跃不影响定位，且 xattr 不会覆盖下一个 inode。
-//! - 目录数据独占一块：dirent(12B)[] + NUL 结尾名字区；i_size = dirent 数组字节数（不含名字区）。
-//! - 文件内容按 4096 连续块分配；i_u.raw_blkaddr = 起始块号。
-//! - xattr：内联在 inode 之后，index 映射 1=user / 4=trusted / 6=security（读侧 `parse_xattr_entries`）。
-//!   `i_xattr_icount` 是 4B 单元数（isize = 12 + 4*(icount-1)），不是 entry 个数。
-//! - 目录设 `EROFS_I_DOT_OMITTED_BIT`（省略 "."），仍写 ".."（root 指向自身，符合规范）。
+//! - all inodes use **compact(32B)** + **plain(datalayout=0)**, avoiding extended/inline boundary complexity.
+//! - nids step by **4 slots (128B)**: slot0 holds the inode, slot1 the xattr header, slot2/3 the xattr entries.
+//!   the read side's `read_inode` locates by `nid*32`, so nid jumps don't affect lookup, and xattrs won't overwrite the next inode.
+//! - directory data occupies a whole block: dirent(12B)[] + NUL-terminated name area; i_size = dirent array bytes (excluding name area).
+//! - file contents allocated in 4096 consecutive blocks; i_u.raw_blkaddr = the starting block number.
+//! - xattr: inline after the inode, index mapping 1=user / 4=trusted / 6=security (read side's `parse_xattr_entries`).
+//!   `i_xattr_icount` is a 4B unit count (isize = 12 + 4*(icount-1)), not an entry count.
+//! - directories set `EROFS_I_DOT_OMITTED_BIT` (omit "."), still write ".." (root points to itself, per spec).
 //!
-//! 互操作性：官方 `dump.erofs --ls/--cat/--nid` 可完整解析本 writer 生成的镜像
-//! （目录树、文件内容、xattr、uid/gid/mode 均正确）。`fsck.erofs` 最新版会对
-//! root 的 `..` 自引用判 ELOOP——这是其对 root_nid 自引用的保守检查，
-//! 真实 mkfs 镜像同样如此，非布局错误。
+//! Interoperability: the official `dump.erofs --ls/--cat/--nid` fully parses images from this writer
+//! (directory tree, file contents, xattr, uid/gid/mode all correct). The latest `fsck.erofs` reports ELOOP on
+//! root's `..` self-reference -- this is its conservative check on root_nid self-reference,
+//! real mkfs images behave the same, not a layout error.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -25,9 +25,9 @@ use crate::traits::{Content, EntryKind, FsWriter, Node};
 const EROFS_MAGIC: u32 = 0xE0F5_E1E2;
 const BLOCK_SIZE: usize = 4096;
 const SUPER_OFFSET: u64 = 1024;
-const INODE_SLOTS: u32 = 4; // 每个 inode 预留 4 个 32B slot
+const INODE_SLOTS: u32 = 4; // reserve 4 32B slots per inode
 
-/// erofs 镜像构建器。
+/// erofs image builder.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ErofsWriter;
 
@@ -36,7 +36,7 @@ impl ErofsWriter {
         Self
     }
 
-    /// 仅构建镜像字节，不写 total_size 之外的空间（便于测试与内存使用方）。
+    /// Build only the image bytes, don't write past total_size (convenient for tests and in-memory users).
     pub fn build_vec(&mut self, nodes: &[Node]) -> Result<Vec<u8>> {
         let plan = Plan::build(nodes)?;
         let mut out = Vec::new();
@@ -54,7 +54,7 @@ impl FsWriter for ErofsWriter {
         let need = plan.image_size();
         if need > total_size {
             return Err(Error::msg(format!(
-                "erofs 内容需 {} 字节，超过分区 {} 字节",
+                "erofs contents need {} bytes, exceeding partition's {} bytes",
                 need, total_size
             )));
         }
@@ -67,7 +67,7 @@ impl FsWriter for ErofsWriter {
     }
 }
 
-/// 规划后的节点。
+/// A planned node.
 struct PNode {
     path: String,
     name: String,
@@ -82,9 +82,9 @@ struct PNode {
     parent_nid: u32,
     data_blk: u32,
     children: Vec<usize>,
-    /// 目录 dirent 数组字节数。
+    /// directory dirent array byte count.
     dirent_bytes: u32,
-    /// 目录数据总字节数（dirent 数组 + 名字区），即 inode.i_size。
+    /// total directory data bytes (dirent array + name area), i.e. inode.i_size.
     dir_data_size: u32,
 }
 
@@ -95,7 +95,7 @@ struct Plan {
 
 impl Plan {
     fn build(nodes: &[Node]) -> Result<Self> {
-        // 1) 收集全部目录路径（显式目录 + 隐式父目录），根为 ""。
+        // 1) collect all directory paths (explicit dirs + implicit parents), root is "".
         let mut dirs: BTreeSet<String> = BTreeSet::new();
         dirs.insert(String::new());
         for n in nodes {
@@ -108,7 +108,7 @@ impl Plan {
             }
         }
 
-        // 2) 建立 path -> PNode。目录先建，按 BTreeSet 顺序分配 nid（根 nid=0）。
+        // 2) build path -> PNode. Create directories first, allocate nids in BTreeSet order (root nid=0).
         let mut list: Vec<PNode> = Vec::new();
         let mut index: BTreeMap<String, usize> = BTreeMap::new();
         for d in &dirs {
@@ -134,7 +134,7 @@ impl Plan {
             });
         }
 
-        // 3) 覆盖显式目录的元数据 + 加入文件/symlink/特殊节点。
+        // 3) override explicit directories' metadata + add file/symlink/special nodes.
         for n in nodes {
             let p = n.entry.path.trim_matches('/');
             if n.entry.kind == EntryKind::Dir {
@@ -150,7 +150,7 @@ impl Plan {
             let data = match &n.content {
                 Content::Inline(v) => v.clone(),
                 Content::HostFile(path) => std::fs::read(path)
-                    .map_err(|e| Error::msg(format!("erofs: 读取 {:?} 失败: {e}", path)))?,
+                    .map_err(|e| Error::msg(format!("erofs: failed to read {:?}: {e}", path)))?,
                 Content::None if n.entry.kind == EntryKind::Symlink => n
                     .entry
                     .symlink_target
@@ -181,7 +181,7 @@ impl Plan {
             });
         }
 
-        // 4) 建立父子关系（父为最长匹配前缀目录）。
+        // 4) build parent-child relations (parent is the longest matching prefix directory).
         for i in 0..list.len() {
             if list[i].kind == EntryKind::Dir && list[i].path.is_empty() {
                 continue;
@@ -194,22 +194,22 @@ impl Plan {
                 list[pi].children.push(i);
                 list[i].parent_nid = list[pi].nid;
             } else if list[i].path.is_empty() {
-                list[i].parent_nid = list[i].nid; // 根的 .. 指向自身
+                list[i].parent_nid = list[i].nid; // root's .. points to itself
             }
         }
-        // erofs 规范要求 dirent 按名字升序排列（fsck 检查 "wrong dirent name order"）。
-        // 先按 (父路径, 名字) 建立有序映射，再回填，避免同时借用 list。
+        // erofs spec requires dirents sorted by name ascending (fsck checks "wrong dirent name order").
+        // first build an ordered map by (parent path, name), then backfill, to avoid borrowing list simultaneously.
         let names: Vec<String> = list.iter().map(|p| p.name.clone()).collect();
         for p in &mut list {
             p.children.sort_by(|&a, &b| names[a].cmp(&names[b]));
         }
-        // root 的 ".." 指向自身（erofs 规范），避免指向占位 inode 触发 fsck 递归。
+        // root's ".." points to itself (erofs spec), avoiding pointing to a placeholder inode that triggers fsck recursion.
         for p in &mut list {
             if p.path.is_empty() {
                 p.parent_nid = p.nid;
             }
         }
-        // 目录 nlink = 2 + 子目录数。
+        // directory nlink = 2 + number of subdirectories.
         for i in 0..list.len() {
             if list[i].kind == EntryKind::Dir {
                 let subs = list[i]
@@ -218,7 +218,7 @@ impl Plan {
                     .filter(|&&c| list[c].kind == EntryKind::Dir)
                     .count();
                 list[i].nlink = 2 + subs as u16;
-                // dot_omitted：省略 "."，但须写 ".."（指向父，root 指向自身）。
+                // dot_omitted: omit ".", but must write ".." (points to parent, root to itself).
                 let ndirents = list[i].children.len() + 1;
                 let dirent_bytes = (ndirents * 12) as u32;
                 let names_bytes: u32 = 3 + list[i] // ".." + NUL
@@ -231,10 +231,10 @@ impl Plan {
             }
         }
 
-        // 5) 块分配：meta 区 → 目录数据 → 文件数据。
+        // 5) block allocation: meta area -> directory data -> file data.
         let inodes_slots = list.len() as u32 * INODE_SLOTS;
         let meta_blocks = inodes_slots.div_ceil((BLOCK_SIZE / 32) as u32);
-        let mut next = 1u32 + meta_blocks; // block0 放 superblock
+        let mut next = 1u32 + meta_blocks; // block0 holds the superblock
         for d in &mut list {
             if d.kind == EntryKind::Dir {
                 d.data_blk = next;
@@ -260,40 +260,40 @@ impl Plan {
     }
 
     fn emit(&self, w: &mut Sink<'_>, total_size: u64) -> Result<()> {
-        // superblock：checksum 覆盖 1024..block_end（4096-1024=3072 字节）
+        // superblock: checksum covers 1024..block_end (4096-1024=3072 bytes)
         let sb_len = BLOCK_SIZE - SUPER_OFFSET as usize;
         let mut sb = vec![0u8; sb_len];
         sb[0..4].copy_from_slice(&EROFS_MAGIC.to_le_bytes());
         sb[8..12].copy_from_slice(&1u32.to_le_bytes()); // feature_compat = SB_CHKSUM
         sb[12] = 12; // blkszbits → 4096
-        sb[14..16].copy_from_slice(&(INODE_SLOTS as u16).to_le_bytes()); // root_nid（非 0，避开 fsck ELOOP 特判）
+        sb[14..16].copy_from_slice(&(INODE_SLOTS as u16).to_le_bytes()); // root_nid (nonzero, avoiding fsck ELOOP special case)
         let inos = (self.nodes.len() as u64 + 1) * INODE_SLOTS as u64;
         sb[16..24].copy_from_slice(&inos.to_le_bytes());
         sb[40..44].copy_from_slice(&1u32.to_le_bytes()); // meta_blkaddr
-        sb[44..48].copy_from_slice(&0u32.to_le_bytes()); // xattr_blkaddr（未用共享区）
-        // CRC32C 初值 ~0，计算时 checksum 字段保持 0。
+        sb[44..48].copy_from_slice(&0u32.to_le_bytes()); // xattr_blkaddr (shared area unused)
+        // CRC32C initial ~0, keep the checksum field 0 during calculation.
         let csum = crate::compress::crc32c::update(u32::MAX, &sb);
         sb[4..8].copy_from_slice(&csum.to_le_bytes());
         w.write_at(SUPER_OFFSET, &sb)?;
 
-        // inode 区：slot 0 留作占位（fsck 按 inos 遍历所有 slot，要求 mode 合法），
-        // 填一个空普通文件 inode；实际节点从 slot 4（nid=4）开始。
+        // inode area: slot 0 is reserved as a placeholder (fsck iterates all slots by inos, requires a valid mode),
+        // fill it with an empty regular-file inode; actual nodes start at slot 4 (nid=4).
         {
             let mut ph = vec![0u8; 32];
-            ph[4..6].copy_from_slice(&0x81A4u16.to_le_bytes()); // S_IFREG|0644（无 dirent 指向，不触发 file_type 检查）
+            ph[4..6].copy_from_slice(&0x81A4u16.to_le_bytes()); // S_IFREG|0644 (no dirent points here, no file_type check triggered)
             ph[6..8].copy_from_slice(&1u16.to_le_bytes()); // nlink=1
             w.write_at(nid_offset(0), &ph)?;
         }
         for p in &self.nodes {
             let abs = nid_offset(p.nid);
             let mut ino = vec![0u8; 32];
-            // EROFS_I_DOT_OMITTED_BIT(bit4)：省略 "."/".." dirent（现代 erofs 惯例，
-            // fsck 对显式自引用会判 ELOOP）。目录设该位，非目录不设。
+            // EROFS_I_DOT_OMITTED_BIT(bit4): omit "."/".." dirents (modern erofs convention,
+            // fsck judges explicit self-reference as ELOOP). Set on directories, not on non-directories.
             let format: u16 = if p.kind == EntryKind::Dir { 1 << 4 } else { 0 };
             ino[0..2].copy_from_slice(&format.to_le_bytes());
-            // i_xattr_icount 语义：header 折算的 4B 单元数。
-            // isize = 12 + 4*(icount-1) 必须 > 12（fsck 拒绝 header-only），
-            // 且足以容纳所有 entry。故 icount = 2 + ceil(entries_bytes/4)。
+            // i_xattr_icount semantics: header's 4B unit count.
+            // isize = 12 + 4*(icount-1) must be > 12 (fsck rejects header-only),
+            // and large enough to hold all entries. So icount = 2 + ceil(entries_bytes/4).
             let entries_bytes: usize = p
                 .xattrs
                 .iter()
@@ -321,7 +321,7 @@ impl Plan {
             ino[26..28].copy_from_slice(&p.gid.to_le_bytes());
             w.write_at(abs, &ino)?;
 
-            // 内联 xattr：header(12B, shared_count=0) + entries，从 inode+32 起。
+            // inline xattr: header(12B, shared_count=0) + entries, starting at inode+32.
             if !p.xattrs.is_empty() {
                 let mut xh = vec![0u8; 12];
                 xh[4] = 0; // shared_count
@@ -344,7 +344,7 @@ impl Plan {
             }
         }
 
-        // 目录数据块
+        // directory data block
         for p in &self.nodes {
             if p.kind != EntryKind::Dir {
                 continue;
@@ -352,7 +352,7 @@ impl Plan {
             let base = p.data_blk as u64 * BLOCK_SIZE as u64;
             let mut dirents = Vec::new();
             let mut names = Vec::new();
-            // dot_omitted：省略 "."，但 fsck 要求显式 ".."（root 指向自身）。
+            // dot_omitted: omit ".", but fsck requires an explicit ".." (root points to itself).
             let total = p.children.len() + 1;
             let dotdot_off = (total * 12) as u16;
             dirents.extend_from_slice(&(p.parent_nid as u64).to_le_bytes());
@@ -375,7 +375,7 @@ impl Plan {
             w.write_at(base, &data)?;
         }
 
-        // 文件数据块
+        // file data block
         for p in &self.nodes {
             if p.kind == EntryKind::Dir || p.data.is_empty() {
                 continue;
@@ -384,7 +384,7 @@ impl Plan {
             w.write_at(base, &p.data)?;
         }
 
-        // 补齐到 total_size
+        // pad up to total_size
         w.finish(total_size)
     }
 }
@@ -408,7 +408,7 @@ fn ftype(kind: EntryKind) -> u8 {
     }
 }
 
-/// 把完整 xattr 名拆为 (index, suffix)，与读侧前缀映射对称。
+/// Split a full xattr name into (index, suffix), symmetric with the read side's prefix mapping.
 fn split_xattr_name(name: &str) -> (u8, &str) {
     if let Some(s) = name.strip_prefix("user.") {
         (1, s)
@@ -421,7 +421,7 @@ fn split_xattr_name(name: &str) -> (u8, &str) {
     }
 }
 
-/// 顺序写 + 补零的轻量封装（out 可能是 File，不能 seek）。
+/// A lightweight wrapper for sequential write + zero-fill (out may be a File, cannot seek).
 struct Sink<'a> {
     out: &'a mut dyn Write,
     pos: u64,
@@ -435,7 +435,7 @@ impl<'a> Sink<'a> {
     fn write_at(&mut self, off: u64, data: &[u8]) -> Result<()> {
         if off < self.pos {
             return Err(Error::msg(format!(
-                "erofs writer: 乱序写入 {} < {}",
+                "erofs writer: out-of-order write {} < {}",
                 off, self.pos
             )));
         }
@@ -445,13 +445,13 @@ impl<'a> Sink<'a> {
             let n = gap.min(zeros.len() as u64) as usize;
             self.out
                 .write_all(&zeros[..n])
-                .map_err(|e| Error::msg(format!("erofs 写补零失败: {e}")))?;
+                .map_err(|e| Error::msg(format!("erofs zero-fill write failed: {e}")))?;
             gap -= n as u64;
         }
         self.pos = off;
         self.out
             .write_all(data)
-            .map_err(|e| Error::msg(format!("erofs 写数据失败: {e}")))?;
+            .map_err(|e| Error::msg(format!("erofs data write failed: {e}")))?;
         self.pos += data.len() as u64;
         Ok(())
     }
@@ -483,11 +483,11 @@ mod tests {
         let mut mem = MemImage::new(&img);
         let mut r = ErofsReader::open(&mut mem).unwrap();
         let entries = r.walk().unwrap();
-        // 根下 3 项 + system 下 1 项 = 4
+        // 3 items under root + 1 under system = 4
         assert_eq!(
             entries.len(),
             4,
-            "条目: {:?}",
+            "entries: {:?}",
             entries.iter().map(|e| &e.path).collect::<Vec<_>>()
         );
         assert_eq!(r.read("system/build.prop").unwrap(), b"ro.build.id=TEST\n");
@@ -513,7 +513,7 @@ mod tests {
 
     #[test]
     fn erofs_writer_on_disk_spec() {
-        // 字节级校验：确认关键 on-disk 字段符合 Linux erofs_fs.h 规范。
+        // byte-level verification: confirm key on-disk fields comply with Linux erofs_fs.h spec.
         let nodes = vec![Node::dir("d"), {
             let mut f = Node::file("d/f", b"x".to_vec());
             f.entry
@@ -523,26 +523,29 @@ mod tests {
         }];
         let mut w = ErofsWriter::new();
         let img = w.build_vec(&nodes).unwrap();
-        // superblock: magic / feature_compat(SB_CHKSUM) / root_nid 非零 / 独立重算 CRC32C
+        // superblock: magic / feature_compat(SB_CHKSUM) / root_nid nonzero / independent CRC32C recomputation
         assert_eq!(&img[1024..1028], &EROFS_MAGIC.to_le_bytes());
         assert_eq!(u32::from_le_bytes(img[1032..1036].try_into().unwrap()), 1); // feature_compat@8
         let root_nid = u16::from_le_bytes(img[1024 + 14..1024 + 16].try_into().unwrap());
-        assert_ne!(root_nid, 0, "root_nid 必须非零");
+        assert_ne!(root_nid, 0, "root_nid must be nonzero");
         let expected = u32::from_le_bytes(img[1028..1032].try_into().unwrap()); // checksum@4
         let mut zeroed = img[1024..1024 + 3072].to_vec();
         zeroed[4..8].fill(0);
         let actual = crate::compress::crc32c::update(u32::MAX, &zeroed);
-        assert_eq!(actual, expected, "superblock CRC32C 不符");
-        // 占位 inode (nid=0) 为普通文件；root inode format 含 DOT_OMITTED(bit4)
+        assert_eq!(actual, expected, "superblock CRC32C mismatch");
+        // placeholder inode (nid=0) is a regular file; root inode format includes DOT_OMITTED(bit4)
         let meta = BLOCK_SIZE;
         assert_eq!(&img[meta + 4..meta + 6], &0x81A4u16.to_le_bytes());
         let root_off = meta + root_nid as usize * 32;
         let fmt = u16::from_le_bytes(img[root_off..root_off + 2].try_into().unwrap());
-        assert_ne!(fmt & (1 << 4), 0, "目录应设 DOT_OMITTED_BIT");
-        // 带 xattr 的文件：icount 语义（isize = 12 + 4*(icount-1) > 12）
+        assert_ne!(fmt & (1 << 4), 0, "directories should set DOT_OMITTED_BIT");
+        // file with xattr: icount semantics (isize = 12 + 4*(icount-1) > 12)
         let file_off = meta + 12 * 32; // root=nid4, d=nid8, f=nid12
         let icount = u16::from_le_bytes(img[file_off + 2..file_off + 4].try_into().unwrap());
-        assert!(icount >= 2, "有 xattr 时 icount 至少为 2，实际 {icount}");
+        assert!(
+            icount >= 2,
+            "icount must be at least 2 when there is an xattr, actual {icount}"
+        );
     }
 
     #[test]

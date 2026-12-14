@@ -1,11 +1,11 @@
-//! 真机固件回归：用官方工具生成的真实格式镜像，走 FsToolkit 高层 API 的
-//! 解包(探测/遍历/读取/xattr) → 增删改 → 打包写回 → 重新读取闭环。
+//! Real firmware regression: real-format images generated with official tools, going through the FsToolkit high-level API
+//! unpack (detect/traverse/read/xattr) -> add/delete/modify -> pack and write back -> reread loopback.
 //!
-//! fixture 来源（本机官方工具，非合成字节）：
+//! Fixture source (local official tools, not synthetic bytes):
 //! - erofs-system-like.img：erofs-utils 1.9.4 `mkfs.erofs -zdeflate -C4096`，
-//!   模拟 Android system 分区（build.prop + selinux xattr + apk/so/symlink），
-//!   经 `fsck.erofs` 无错误。
-//! - gnu-cpio-crc.cpio：GNU cpio 2.15 `cpio -H crc -o` 真实 070702 归档。
+//!   simulates an Android system partition (build.prop + selinux xattr + apk/so/symlink),
+//!   passing `fsck.erofs` without errors.
+//! - gnu-cpio-crc.cpio: a real 070702 archive from GNU cpio 2.15 `cpio -H crc -o`.
 
 use fs_toolkit::api::{AttrPatch, FsImage, FsKind, Overlay};
 use fs_toolkit::io::MemImage;
@@ -27,16 +27,16 @@ fn real_erofs_system_unpack_read_xattr() {
     assert!(names.contains(&"lib64/libc++.so"), "entries: {names:?}");
     assert!(
         names.iter().any(|n| n.contains("tool-link")),
-        "symlink 缺失: {names:?}"
+        "symlink missing: {names:?}"
     );
 
-    // 压缩文件（5200B → 单 pcluster 4096B）完整还原
+    // Compressed file (5200B -> single pcluster 4096B) fully restored
     let prop = api.read(&mut io, "build.prop").unwrap();
     let expect = "ro.build.id=RKQ1\nro.system.build.version.release=14\n".repeat(100);
     assert_eq!(prop, expect.as_bytes());
 
-    // 注：本机 setfattr 未生效，此 fixture 无 xattr；xattr 读写保真由
-    // api_commit.rs 与 erofs_writer 单测单独覆盖。
+    // Note: the local setfattr did not take effect, so this fixture has no xattr; xattr read/write fidelity is
+    // covered separately by the api_commit.rs and erofs_writer unit tests.
 }
 
 #[test]
@@ -73,7 +73,7 @@ fn real_erofs_system_edit_repack_roundtrip() {
     );
     assert!(
         new_api.read(&mut new_io, "lib64/libc++.so").is_err(),
-        "删除未生效"
+        "deletion did not take effect"
     );
     let sel = new_api
         .xattr(&mut new_io, "build.prop", xattr::SELINUX)
@@ -90,7 +90,7 @@ fn real_gnu_cpio_ramdisk_edit_repack() {
     const ARCHIVE: &[u8] = include_bytes!("fixtures/gnu-cpio-crc.cpio");
     let entries = cpio_parse(ARCHIVE).unwrap();
 
-    // 解包视图确认真实归档内容
+    // Verify the real archive contents through the unpack view
     assert!(
         entries
             .iter()
@@ -102,7 +102,7 @@ fn real_gnu_cpio_ramdisk_edit_repack() {
             .any(|e| e.name == "sub/file" && e.data == b"nested")
     );
 
-    // 增删改：修改 payload、新增文件、删除 sub/file
+    // Add/delete/modify: modify payload, add a file, delete sub/file
     let mut out: Vec<CpioEntry> = entries
         .into_iter()
         .filter(|e| e.name != "sub/file")
@@ -115,7 +115,7 @@ fn real_gnu_cpio_ramdisk_edit_repack() {
         .collect();
     out.push(CpioEntry::file("added.txt", b"new content".to_vec()));
 
-    // 用 070702（sum32 校验）重新打包，再解析读回
+    // Repack with 070702 (sum32 checksum), then parse and read back
     let packed = build_crc(&out).unwrap();
     assert_eq!(&packed[..6], b"070702");
     let reparsed = cpio_parse(&packed).unwrap();
@@ -131,5 +131,8 @@ fn real_gnu_cpio_ramdisk_edit_repack() {
             .data,
         b"new content"
     );
-    assert!(!reparsed.iter().any(|e| e.name == "sub/file"), "删除未生效");
+    assert!(
+        !reparsed.iter().any(|e| e.name == "sub/file"),
+        "deletion did not take effect"
+    );
 }

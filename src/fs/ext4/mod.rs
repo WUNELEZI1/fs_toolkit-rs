@@ -1,4 +1,4 @@
-//! ext4 文件系统：reader（只读遍历）+ writer（完整打包）。
+//! ext4 filesystem: reader (read-only traversal) + writer (full packing).
 
 pub mod reader;
 pub mod writer;

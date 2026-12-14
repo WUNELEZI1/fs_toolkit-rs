@@ -4,3 +4,7 @@
 /.workbuddy/
 __pycache__/
 *.pyc
+
+# Private working notes, research and development documents.
+# Kept locally only and never published to the remote repository.
+develop/

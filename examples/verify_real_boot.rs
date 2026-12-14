@@ -1,12 +1,12 @@
-//! 一次性验证：解析真机 MIUI OTA 内的 boot.img（Redmi Note 10 Pro 4G / sweet / V14.0.9.0）。
-//! 用法：cargo run --example verify_real_boot -- <boot.img 路径>
+//! One-off verification: parse boot.img from a real device MIUI OTA (Redmi Note 10 Pro 4G / sweet / V14.0.9.0).
+//! Usage: cargo run --example verify_real_boot -- <boot.img path>
 use fs_toolkit::image::bootimg;
 use fs_toolkit::io::FileImage;
 
 fn main() -> Result<(), fs_toolkit::Error> {
     let path = std::env::args()
         .nth(1)
-        .expect("用法: verify_real_boot <boot.img>");
+        .expect("Usage: verify_real_boot <boot.img>");
     let mut io = FileImage::open(&path)?;
     let h = bootimg::open(&mut io)?;
     println!(

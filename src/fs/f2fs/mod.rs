@@ -1,4 +1,4 @@
-//! f2fs 文件系统：format（最小镜像生成）+ reader（只读解析）+ writer（节点树构建）。
+//! f2fs filesystem: format (minimal image generation) + reader (read-only parsing) + writer (node tree build).
 
 pub mod format;
 pub mod reader;

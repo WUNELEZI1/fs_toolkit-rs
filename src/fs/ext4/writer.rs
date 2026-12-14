@@ -1,21 +1,21 @@
-//! 纯 Rust 的 ext4 镜像打包器（"合包"），不依赖 make_ext4fs / debugfs 等任何外部二进制。
+//! Pure Rust ext4 image packer ("repack"), no dependency on make_ext4fs / debugfs or any external binary.
 //!
-//! 把由 `system_unpack` 解压出的目录树（含 `system_<slot>.zyb_fs` 元数据清单）重新
-//! 写成一个可挂载、可被 Android 接受的 ext4 镜像。完整实现了：
-//!   - superblock / 块组描述符 / 块位图 / inode 位图 / inode 表
-//!   - 基于 extent 树的文件/目录数据布局（含 depth-1 多级 extent，支持超大文件）
-//!   - 线性目录项（"." / ".." + 子项，按 4K 块切分）
-//!   - fast / slow 符号链接（目标原样保存，绝不丢失——这正是外部 make_ext4fs 在
-//!     Windows 下的致命 bug）
-//!   - uid / gid / mode / link count（来自元数据清单）
-//!   - 内联 xattr（主要保存 security.selinux，Android 的 SELinux 标签，否则系统不启动）
+//! Rebuild the directory tree unpacked by `system_unpack` (including the `system_<slot>.zyb_fs` metadata manifest)
+//! into a mountable, Android-acceptable ext4 image. Fully implements:
+//!   - superblock / block group descriptors / block bitmap / inode bitmap / inode table
+//!   - extent-tree-based file/directory data layout (including depth-1 multi-level extents, supporting huge files)
+//!   - linear directory entries ("." / ".." + children, split into 4K blocks)
+//!   - fast / slow symlinks (targets preserved byte-for-byte, never lost -- exactly the fatal bug of external make_ext4fs on
+//!     Windows)
+//!   - uid / gid / mode / link count (from the metadata manifest)
+//!   - inline xattr (mainly security.selinux, Android's SELinux label, otherwise the system won't boot)
 //!
-//! 故意 **不** 启用 METADATA_CSUM 特性：这样 ext4 crate 与 e2fsck 都不会强制校验
-//! inode/superblock 校验和，避免引入 crc32c 计算，也避免 device 端因校验失败拒载。
-//! 启用的特性：COMPAT_EXT_ATTR(0x8)、INCOMPAT_EXTENTS(0x40)、INCOMPAT_FILETYPE(0x2)、
+//! METADATA_CSUM is deliberately **not** enabled: this way neither the ext4 crate nor e2fsck force-checks
+//! inode/superblock checksums, avoiding crc32c computation and avoiding device-side rejection due to checksum failure.
+//! Enabled features: COMPAT_EXT_ATTR(0x8), INCOMPAT_EXTENTS(0x40), INCOMPAT_FILETYPE(0x2),
 //! RO_COMPAT_LARGE_FILE(0x2)、RO_COMPAT_EXTRA_ISIZE(0x40)。
 //!
-//! 协议：本模块只负责"把目录打成镜像"，进度/日志由调用方（system_merge）负责。
+//! Protocol: this module only handles "packing a directory into an image"; progress/logging is the caller's (system_merge's) responsibility.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -25,7 +25,7 @@ use std::path::Path;
 use crate::error::{Error, Result};
 use crate::traits::{Content, FsWriter, Node};
 
-/// 内存稀疏写入器：实现 Seek+Write，未写入区域保持 0。让写侧核心算法无需改动 I/O 代码。
+/// In-memory sparse writer: implements Seek+Write, unwritten areas stay 0. Lets the write-side core algorithm avoid changing I/O code.
 struct MemSeekWriter {
     buf: Vec<u8>,
     pos: u64,
@@ -64,12 +64,12 @@ impl Seek for MemSeekWriter {
     }
 }
 
-// ── 常量 ─────────────────────────────────────────────────────────────────────
+// ── constants ─────────────────────────────────────────────────────────────────
 const BLOCK_SIZE: u64 = 4096;
 const LOG_BLOCK_SIZE: u32 = 2; // 1024 << 2 == 4096
 const INODE_SIZE: u64 = 256;
-const EXTRA_ISIZE: u16 = 28; // i_extra_isize；xattr 区域从 128+28=156 开始
-const BLOCKS_PER_GROUP: u64 = 32768; // 8 * BLOCK_SIZE / 8 位/字节 = 32768
+const EXTRA_ISIZE: u16 = 28; // i_extra_isize; xattr area starts at 128+28=156
+const BLOCKS_PER_GROUP: u64 = 32768; // 8 * BLOCK_SIZE / 8 bits per byte = 32768
 const INODES_PER_GROUP: u64 = 8192;
 const ITABLE_BLOCKS_PER_GROUP: u64 = INODES_PER_GROUP * INODE_SIZE / BLOCK_SIZE; // 512
 
@@ -77,12 +77,12 @@ const EXT4_MAGIC: u16 = 0xEF53;
 const EXTENT_HEADER_MAGIC: u16 = 0xF30A;
 const XATTR_MAGIC: u32 = 0xEA02_0000;
 
-// 目录项 file_type
+// directory entry file_type
 const FT_REG: u8 = 1;
 const FT_DIR: u8 = 2;
 const FT_SYMLINK: u8 = 7;
 
-// 不依赖 base64 crate，自己实现（xattr 值可能是二进制，如 security.capability）
+// don't depend on a base64 crate, implement it ourselves (xattr values may be binary, e.g. security.capability)
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub(crate) fn b64_encode(input: &[u8]) -> String {
@@ -123,7 +123,7 @@ fn b64_decode(input: &str) -> Vec<u8> {
     let bytes = input.as_bytes();
     let mut i = 0;
     while i + 3 < bytes.len() + 1 {
-        // 处理到末尾
+        // process up to the end
         if i >= bytes.len() {
             break;
         }
@@ -153,7 +153,7 @@ fn b64_decode(input: &str) -> Vec<u8> {
     out
 }
 
-// ── 小端写入辅助 ──────────────────────────────────────────────────────────────
+// ── little-endian write helpers ───────────────────────────────────────────────
 fn put_u16(b: &mut [u8], off: usize, v: u16) {
     b[off..off + 2].copy_from_slice(&v.to_le_bytes());
 }
@@ -161,28 +161,28 @@ fn put_u32(b: &mut [u8], off: usize, v: u32) {
     b[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-// ── 元数据清单 ──────────────────────────────────────────────────────────────
-/// 清单一行：
+// ── metadata manifest ────────────────────────────────────────────────────────
+/// one manifest line:
 /// `<rel>\t<type>\t<uid>\t<gid>\t<mode>\t<links>\t<target>\t<xattrs>`
-/// - rel：相对镜像根的路径（forward-slash），根为 ""
+/// - rel: path relative to the image root (forward-slash), root is ""
 /// - type：d / f / l
-/// - target：符号链接目标（非链接为空）
-/// - xattrs：`name:b64;name2:b642;`（为空则无）
+/// - target: symlink target (empty for non-links)
+/// - xattrs: `name:b64;name2:b642;` (empty means none)
 pub struct ManifestEntry {
     pub rel: String,
     pub is_dir: bool,
     pub is_symlink: bool,
     pub uid: u32,
     pub gid: u32,
-    pub mode: u16, // 含类型位（S_IFREG/S_IFDIR/S_IFLNK）
+    pub mode: u16, // includes type bits (S_IFREG/S_IFDIR/S_IFLNK)
     pub links: u16,
     pub target: String,
-    pub xattrs: Vec<(String, Vec<u8>)>, // (完整名, 值)
+    pub xattrs: Vec<(String, Vec<u8>)>, // (full name, value)
 }
 
 pub fn parse_manifest(path: &Path) -> std::result::Result<Vec<ManifestEntry>, String> {
-    let content =
-        fs::read_to_string(path).map_err(|e| format!("读取清单 {} 失败: {}", path.display(), e))?;
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read manifest {}: {}", path.display(), e))?;
     let mut out = Vec::new();
     for line in content.lines() {
         if line.is_empty() {
@@ -190,23 +190,26 @@ pub fn parse_manifest(path: &Path) -> std::result::Result<Vec<ManifestEntry>, St
         }
         let parts: Vec<&str> = line.split('\t').collect();
         if parts.len() < 8 {
-            return Err(format!("清单行字段数不足(应为8): {}", line));
+            return Err(format!(
+                "manifest line has too few fields (expected 8): {}",
+                line
+            ));
         }
         let rel = parts[0].to_string();
         let is_dir = parts[1] == "d";
         let is_symlink = parts[1] == "l";
         let uid: u32 = parts[2]
             .parse()
-            .map_err(|_| format!("uid 解析失败: {}", line))?;
+            .map_err(|_| format!("uid parse failed: {}", line))?;
         let gid: u32 = parts[3]
             .parse()
-            .map_err(|_| format!("gid 解析失败: {}", line))?;
+            .map_err(|_| format!("gid parse failed: {}", line))?;
         let mode: u16 = parts[4]
             .parse()
-            .map_err(|_| format!("mode 解析失败: {}", line))?;
+            .map_err(|_| format!("mode parse failed: {}", line))?;
         let links: u16 = parts[5]
             .parse()
-            .map_err(|_| format!("links 解析失败: {}", line))?;
+            .map_err(|_| format!("links parse failed: {}", line))?;
         let target = parts[6].to_string();
         let mut xattrs = Vec::new();
         if !parts[7].is_empty() {
@@ -235,7 +238,7 @@ pub fn parse_manifest(path: &Path) -> std::result::Result<Vec<ManifestEntry>, St
     Ok(out)
 }
 
-/// 把一条清单项格式化为一行（供 system_unpack 复用）
+/// Format one manifest item into a line (for system_unpack reuse)
 #[allow(clippy::too_many_arguments)]
 pub fn format_manifest_line(
     rel: &str,
@@ -265,10 +268,10 @@ pub fn format_manifest_line(
     )
 }
 
-// ── 分配器 ───────────────────────────────────────────────────────────────────
+// ── allocator ─────────────────────────────────────────────────────────────────
 struct Allocator {
     total: u64,
-    used: Vec<u8>, // 每块 0/1
+    used: Vec<u8>, // 0/1 per block
     cursor: u64,
 }
 
@@ -286,8 +289,8 @@ impl Allocator {
     fn is_used(&self, b: u64) -> bool {
         self.used[b as usize] != 0
     }
-    /// 分配 n 个连续（尽量）数据块，返回按逻辑序排列的 extent 列表。
-    /// 遇到元数据空洞或单 extent 上限(32768)时自动拆分。
+    /// Allocate n consecutive (as much as possible) data blocks, returning an extent list in logical order.
+    /// Splits automatically at metadata holes or the single-extent limit (32768).
     fn alloc(&mut self, n: u64) -> std::result::Result<Vec<(u64, u64)>, String> {
         let mut remaining = n;
         let mut extents = Vec::new();
@@ -296,7 +299,7 @@ impl Allocator {
                 self.cursor += 1;
             }
             if self.cursor >= self.total {
-                return Err("镜像空间不足，无法分配数据块".to_string());
+                return Err("insufficient image space to allocate data blocks".to_string());
             }
             let start = self.cursor;
             let mut len = 0u64;
@@ -314,13 +317,13 @@ impl Allocator {
         }
         Ok(extents)
     }
-    /// 分配单个块（用于 extent 树的叶子索引块）
+    /// Allocate a single block (for an extent tree's leaf index block)
     fn alloc_one(&mut self) -> std::result::Result<u64, String> {
         while self.cursor < self.total && self.is_used(self.cursor) {
             self.cursor += 1;
         }
         if self.cursor >= self.total {
-            return Err("镜像空间不足，无法分配索引块".to_string());
+            return Err("insufficient image space to allocate an index block".to_string());
         }
         let b = self.cursor;
         self.mark(b);
@@ -332,10 +335,10 @@ impl Allocator {
     }
 }
 
-// ── 主打包函数 ───────────────────────────────────────────────────────────────
-/// 把 `src_dir`（解压目录）按 `manifest` 的元数据重新打包成 ext4 镜像 `output_img`。
-/// `image_size` 为目标镜像字节数（应为 BLOCK_SIZE 的整数倍，通常取原分区大小）。
-/// `label` 为卷标（如 "system"）。
+// ── main packing function ─────────────────────────────────────────────────────
+/// Repack `src_dir` (the unpacked directory) into an ext4 image `output_img` using `manifest` metadata.
+/// `image_size` is the target image byte count (should be a multiple of BLOCK_SIZE, usually the original partition size).
+/// `label` is the volume label (e.g. "system").
 fn pack_ext4_inner(
     entries: &[ManifestEntry],
     contents: &BTreeMap<String, Vec<u8>>,
@@ -345,24 +348,24 @@ fn pack_ext4_inner(
     let total_blocks = image_size / BLOCK_SIZE;
     if total_blocks * BLOCK_SIZE != image_size {
         return Err(format!(
-            "镜像大小 {} 不是块大小 {} 的整数倍",
+            "image size {} is not a multiple of block size {}",
             image_size, BLOCK_SIZE
         ));
     }
     let num_groups = total_blocks.div_ceil(BLOCKS_PER_GROUP);
     let inodes_count = num_groups * INODES_PER_GROUP;
 
-    // GDT 块数（每个块组都要放一份描述符副本，因为未启用 SPARSE_SUPER）
+    // GDT block count (a descriptor copy goes in every block group, since SPARSE_SUPER is not enabled)
     let gdt_blocks = (num_groups * 32).div_ceil(BLOCK_SIZE);
 
-    // 每个块组的元数据布局（相对组起点）
-    let bb_off = 1 + gdt_blocks; // 块位图
-    let ib_off = bb_off + 1; // inode 位图
-    let itable_off = ib_off + 1; // inode 表
-    let data_off = itable_off + ITABLE_BLOCKS_PER_GROUP; // 数据块起点
+    // metadata layout per block group (relative to group start)
+    let bb_off = 1 + gdt_blocks; // block bitmap
+    let ib_off = bb_off + 1; // inode bitmap
+    let itable_off = ib_off + 1; // inode table
+    let data_off = itable_off + ITABLE_BLOCKS_PER_GROUP; // data block start
 
     let mut alloc = Allocator::new(total_blocks);
-    // 预留每个块组的元数据（superblock 副本 + GDT 副本 + bb/ib/itable）
+    // reserve each block group's metadata (superblock copy + GDT copy + bb/ib/itable)
     for g in 0..num_groups {
         let gs = g * BLOCKS_PER_GROUP;
         for b in gs..(gs + data_off) {
@@ -372,14 +375,14 @@ fn pack_ext4_inner(
         }
     }
 
-    // 建立 rel -> entry 索引，以及 rel -> inode 号
+    // build a rel -> entry index, and rel -> inode number
     let mut rel_to_idx: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (i, e) in entries.iter().enumerate() {
         rel_to_idx.insert(e.rel.clone(), i);
     }
 
-    // 分配 inode 号：根("")固定为 2；其余按 rel 排序从 11 开始。
-    // 保留 inode 1,3..10（标记已用并清零）。
+    // allocate inode numbers: root ("") is fixed at 2; others start at 11 sorted by rel.
+    // reserve inodes 1, 3..10 (marked used and zeroed).
     let mut inode_used = vec![0u8; inodes_count as usize];
     for r in 1..=10 {
         if r != 2 {
@@ -387,20 +390,20 @@ fn pack_ext4_inner(
         }
     }
     const FIRST_INO: u32 = 11;
-    // 先放根
+    // place root first
     let mut ino_of: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-    // 根可能在 entries 里（rel==""），也可能不在（理论上一定在）
+    // root may or may not be in entries (rel==""); theoretically always present
     let root_idx = rel_to_idx.get("").copied();
     if let Some(ri) = root_idx {
         ino_of.insert("".to_string(), 2);
-        inode_used[1] = 1; // inode 2 已用
+        inode_used[1] = 1; // inode 2 used
         let _ = ri;
     } else {
-        // 合成根
+        // synthesize root
         ino_of.insert("".to_string(), 2);
         inode_used[1] = 1;
     }
-    // 其余条目按 rel 排序分配 inode
+    // allocate inodes for the remaining entries sorted by rel
     let mut sorted: Vec<&ManifestEntry> = entries.iter().filter(|e| !e.rel.is_empty()).collect();
     sorted.sort_by(|a, b| a.rel.cmp(&b.rel));
     for (i, e) in sorted.iter().enumerate() {
@@ -409,7 +412,7 @@ fn pack_ext4_inner(
         ino_of.insert(e.rel.clone(), ino);
     }
 
-    // 计算每个 inode 的数据块 extent
+    // compute each inode's data block extents
     struct Plan {
         ino: u32,
         idx: usize,
@@ -422,7 +425,7 @@ fn pack_ext4_inner(
         let ino = *ino_of.get(&e.rel).unwrap();
         let idx = rel_to_idx[&e.rel];
         if e.is_symlink {
-            // 先当作 fast 链接处理（后续写 inode 时再决定）；这里不计数据块
+            // treat as a fast link for now (decided later when writing the inode); no data blocks counted here
             plans.push(Plan {
                 ino,
                 idx,
@@ -433,7 +436,7 @@ fn pack_ext4_inner(
             continue;
         }
         if e.is_dir {
-            // 目录块数稍后根据其子项计算；先占位
+            // directory block count is computed later from its children; placeholder for now
             plans.push(Plan {
                 ino,
                 idx,
@@ -443,11 +446,11 @@ fn pack_ext4_inner(
             });
             continue;
         }
-        // 普通文件：从内存内容表取大小并分配数据块
+        // regular file: get size from the in-memory content table and allocate data blocks
         let fsize = contents
             .get(&e.rel)
             .map(|c| c.len() as u64)
-            .ok_or_else(|| format!("文件内容缺失: {}", e.rel))?;
+            .ok_or_else(|| format!("file content missing: {}", e.rel))?;
         let nblocks = fsize.div_ceil(BLOCK_SIZE);
         let extents = if nblocks == 0 {
             vec![]
@@ -463,8 +466,8 @@ fn pack_ext4_inner(
         });
     }
 
-    // 计算每个目录的块数（基于其子项），并分配目录数据块
-    // 先构建 父 -> 子 关系
+    // compute each directory's block count (based on its children) and allocate directory data blocks
+    // first build parent -> children relations
     let mut children: std::collections::HashMap<String, Vec<(String, String)>> =
         std::collections::HashMap::new(); // parent_rel -> vec[(child_name, child_rel)]
     for e in entries {
@@ -478,16 +481,16 @@ fn pack_ext4_inner(
             .or_default()
             .push((name, e.rel.clone()));
     }
-    // 统计每个目录的直接子目录数，用于正确计算目录的 i_links_count：
-    // 链接数 = 2 + 直接子目录数（与 ext4 约定一致）。注入会在已有目录下新增子目录，
-    // 而清单里的 links 是在解压时记录的、不含这些后来新增的子目录，必须按真实树重算。
+    // count each directory's direct subdirectories, to correctly compute the directory's i_links_count:
+    // link count = 2 + number of direct subdirectories (consistent with ext4 convention). Injection adds new subdirectories
+    // under existing directories, while the links in the manifest were recorded at unpack time and exclude these later-added // subdirectories, so it must be recomputed from the real tree.
     let mut dir_subdir_count: std::collections::HashMap<String, u16> =
         std::collections::HashMap::new();
     for e in entries {
-        // 根目录自身（rel 为空）必须跳过：否则 parent_rel("") == ""，会把根目录
-        // 自己计入 dir_subdir_count[""]，使根目录 i_links_count = 2 + (真实子目录数+1)，
-        // e2fsck Pass 4 会报 "Inode 2 ref count is N, should be N-1"。
-        // 与上面 children 构建循环保持一致的跳过条件。
+        // the root directory itself (empty rel) must be skipped: otherwise parent_rel("") == "", which would count the root
+        // itself into dir_subdir_count[""], making the root's i_links_count = 2 + (real subdir count+1),
+        // and e2fsck Pass 4 would report "Inode 2 ref count is N, should be N-1".
+        // skip condition kept consistent with the children-building loop above.
         if e.rel.is_empty() {
             continue;
         }
@@ -505,15 +508,15 @@ fn pack_ext4_inner(
             FT_REG
         }
     };
-    // 为目录预计算块数并分配
+    // precompute and allocate directory block counts
     for plan in plans.iter_mut() {
         let e = &entries[plan.idx];
         if !e.is_dir || e.is_symlink {
             continue;
         }
         let kids = children.get(&e.rel).cloned().unwrap_or_default();
-        // 构建与“写目录数据”阶段完全一致的 (name, ino, ftype) 列表，
-        // 用真实打包结果算块数（避免末尾出现全零块被 ext4 解析器拒绝）。
+        // build a (name, ino, ftype) list exactly consistent with the "write directory data" phase,
+        // and compute the block count from the real packing result (avoiding all-zero tail blocks rejected by ext4 parsers).
         let self_ino = plan.ino;
         let parent_ino = ino_of.get(&parent_rel(&e.rel)).copied().unwrap_or(self_ino);
         let mut items: Vec<(String, u32, u8)> = vec![
@@ -535,10 +538,10 @@ fn pack_ext4_inner(
         plan.file_size = (blocks as u64) * BLOCK_SIZE;
     }
 
-    // 内存稀疏写入：预置全 0 镜像，按偏移写入；结尾一次性交给调用方。
+    // in-memory sparse write: pre-fill an all-zero image, write at offsets, hand it to the caller all at once at the end.
     let mut out = MemSeekWriter::new(image_size as usize);
 
-    // 写文件数据
+    // write file data
     for plan in &plans {
         let e = &entries[plan.idx];
         if e.is_dir || e.is_symlink {
@@ -549,27 +552,27 @@ fn pack_ext4_inner(
         }
         let data = contents
             .get(&e.rel)
-            .ok_or_else(|| format!("文件内容缺失: {}", e.rel))?;
+            .ok_or_else(|| format!("file content missing: {}", e.rel))?;
         let total = plan.file_size;
         let mut written: u64 = 0usize as u64;
         for (start, len) in &plan.extents {
             for b in 0..*len {
                 let phys = start + b;
-                // 逐块处理：仅文件的最后一块可能不足 BLOCK_SIZE，其余块必须写满，
-                // 否则多块文件（含跨 extent）的尾部块会留空、读回内容错乱。
+                // process block by block: only a file's last block may be shorter than BLOCK_SIZE, all others must be full,
+                // otherwise tail blocks of multi-block files (including cross-extent) would be left empty and read-back content garbled.
                 let remain = total - written;
                 let take = remain.min(BLOCK_SIZE);
                 out.seek(SeekFrom::Start(phys * BLOCK_SIZE))
-                    .map_err(|e| format!("定位数据块失败: {}", e))?;
+                    .map_err(|e| format!("failed to seek data block: {}", e))?;
                 let chunk = &data[written as usize..(written + take) as usize];
                 out.write_all(chunk)
-                    .map_err(|e| format!("写入数据块失败: {}", e))?;
+                    .map_err(|e| format!("failed to write data block: {}", e))?;
                 written += take;
             }
         }
     }
 
-    // 写目录数据
+    // write directory data
     for plan in &plans {
         let e = &entries[plan.idx];
         if !e.is_dir || e.is_symlink {
@@ -595,20 +598,20 @@ fn pack_ext4_inner(
         let mut off = 0u64;
         for (start, len) in &plan.extents {
             out.seek(SeekFrom::Start(start * BLOCK_SIZE))
-                .map_err(|e| format!("定位目录块失败: {}", e))?;
+                .map_err(|e| format!("failed to seek directory block: {}", e))?;
             let chunk = &dir_bytes[off as usize..(off + len * BLOCK_SIZE) as usize];
             out.write_all(chunk)
-                .map_err(|e| format!("写入目录块失败: {}", e))?;
+                .map_err(|e| format!("failed to write directory block: {}", e))?;
             off += len * BLOCK_SIZE;
         }
     }
 
-    // 计算每个 inode 的 extent 树（文件/目录），符号链接稍后处理
-    // 先收集每个 plan 的 extent 树与可能的额外叶子块
+    // compute each inode's extent tree (files/directories), symlinks handled later
+    // first collect each plan's extent tree and any extra leaf blocks
     struct ExtentTreeOut {
         iblock: [u8; 60],
         leaf_blocks: Vec<(u64, Vec<u8>)>, // (phys, bytes)
-        data_blocks_for_inode: u64,       // 计入 i_blocks 的数据块数（含叶子索引块）
+        data_blocks_for_inode: u64, // data blocks counted in i_blocks (including leaf index blocks)
     }
     let mut tree_outs: Vec<ExtentTreeOut> = Vec::with_capacity(plans.len());
     for plan in &plans {
@@ -639,22 +642,22 @@ fn pack_ext4_inner(
             data_blocks_for_inode: ndata + extra,
         });
     }
-    // 写 extent 叶子块
+    // write extent leaf blocks
     for to in &tree_outs {
         for (phys, bytes) in &to.leaf_blocks {
             out.seek(SeekFrom::Start(phys * BLOCK_SIZE))
-                .map_err(|e| format!("定位 extent 叶子块失败: {}", e))?;
+                .map_err(|e| format!("failed to seek extent leaf block: {}", e))?;
             out.write_all(bytes)
-                .map_err(|e| format!("写入 extent 叶子块失败: {}", e))?;
+                .map_err(|e| format!("failed to write extent leaf block: {}", e))?;
         }
     }
 
-    // 写 inode 表
-    let fixed_time: u32 = 1230768000; // 2009-01-01，固定时间避免无意义差异
+    // write inode table
+    let fixed_time: u32 = 1230768000; // 2009-01-01, fixed time to avoid meaningless differences
     let uuid = [0u8; 16];
     for plan in &plans {
         let e = &entries[plan.idx];
-        let to = &tree_outs[plan.idx]; // plans 与 entries 同序，tree_outs 同序
+        let to = &tree_outs[plan.idx]; // plans and entries in the same order, tree_outs likewise
         let mut inode = vec![0u8; INODE_SIZE as usize];
         let ftype_bits = if e.is_symlink {
             0xA000
@@ -663,11 +666,11 @@ fn pack_ext4_inner(
         } else {
             0x8000
         };
-        let mode = (e.mode & 0x0FFF) | ftype_bits; // 保留权限位，强制类型位
+        let mode = (e.mode & 0x0FFF) | ftype_bits; // keep permission bits, force type bits
         put_u16(&mut inode, 0x00, mode);
         put_u16(&mut inode, 0x02, (e.uid & 0xFFFF) as u16);
         if e.is_symlink {
-            put_u32(&mut inode, 0x04, e.target.len() as u32); // fast symlink 长度
+            put_u32(&mut inode, 0x04, e.target.len() as u32); // fast symlink length
         } else {
             put_u32(&mut inode, 0x04, plan.file_size as u32);
         }
@@ -676,7 +679,7 @@ fn pack_ext4_inner(
         put_u32(&mut inode, 0x10, fixed_time);
         put_u16(&mut inode, 0x18, (e.gid & 0xFFFF) as u16);
         let links = if e.is_dir && !e.is_symlink {
-            // 目录链接数 = 2 + 直接子目录数（见 dir_subdir_count 注释）
+            // directory link count = 2 + direct subdirectories (see dir_subdir_count comment)
             2 + dir_subdir_count.get(&e.rel).copied().unwrap_or(0)
         } else if e.links == 0 {
             1
@@ -684,18 +687,18 @@ fn pack_ext4_inner(
             e.links
         };
         put_u16(&mut inode, 0x1A, links);
-        // i_blocks：512 字节扇区数
+        // i_blocks: number of 512-byte sectors
         let i_blocks = if e.is_symlink {
             if e.target.len() <= 60 {
-                0 // fast 符号链接：目标存 i_block，无数据块
+                0 // fast symlink: target stored in i_block, no data blocks
             } else {
-                8 // slow 符号链接：目标存 1 个数据块
+                8 // slow symlink: target stored in 1 data block
             }
         } else {
             to.data_blocks_for_inode * 8
         };
         put_u32(&mut inode, 0x1C, i_blocks as u32);
-        // i_flags：使用 extent 树（fast 符号链接除外）
+        // i_flags: use extent tree (except fast symlinks)
         let flags: u32 = if e.is_symlink && e.target.len() <= 60 {
             0
         } else {
@@ -705,37 +708,37 @@ fn pack_ext4_inner(
         // i_block
         if e.is_symlink {
             if e.target.len() <= 60 {
-                // fast symlink：目标直接存 i_block
+                // fast symlink: target stored directly in i_block
                 let tb = e.target.as_bytes();
                 inode[0x28..0x28 + tb.len()].copy_from_slice(tb);
             } else {
-                // slow symlink：目标存一个数据块
+                // slow symlink: target stored in one data block
                 let phys = alloc.alloc_one()?;
                 out.seek(SeekFrom::Start(phys * BLOCK_SIZE))
-                    .map_err(|e| format!("定位 slow symlink 块失败: {}", e))?;
+                    .map_err(|e| format!("failed to seek slow symlink block: {}", e))?;
                 let mut blk = vec![0u8; BLOCK_SIZE as usize];
                 blk[..e.target.len()].copy_from_slice(e.target.as_bytes());
                 out.write_all(&blk)
-                    .map_err(|e| format!("写入 slow symlink 块失败: {}", e))?;
+                    .map_err(|e| format!("failed to write slow symlink block: {}", e))?;
                 let (iblock, _lb) = build_extent_tree(&[(phys, 1)], &mut alloc)?;
                 inode[0x28..0x28 + 60].copy_from_slice(&iblock);
             }
         } else {
             inode[0x28..0x28 + 60].copy_from_slice(&to.iblock);
         }
-        // i_size_high（>4GB 才用，这里恒 0）
-        // i_extra_isize 在 inode 内偏移 0x80（128 字节基础 inode 之后、osd2 尾部之前）。
-        // 注意 0x7C 是 osd2.linux2.l_i_checksum_lo，写那里内核读不到 extra_isize。
+        // i_size_high (only used for >4GB, always 0 here)
+        // i_extra_isize is at inode offset 0x80 (after the 128-byte base inode, before the osd2 tail).
+        // note 0x7C is osd2.linux2.l_i_checksum_lo; writing there, the kernel won't read extra_isize.
         put_u16(&mut inode, 0x80, EXTRA_ISIZE);
-        // xattr（内联优先，空间不足自动外部块）
+        // xattr (inline preferred, falls back to an external block when space is insufficient)
         let xattr_external = write_xattr(&mut inode, &e.xattrs, &mut alloc, &mut out)?;
         if xattr_external {
-            // 外部 xattr 块占用 1 个 4096 块 = 8 个 512 字节扇区
+            // an external xattr block occupies 1 4096-byte block = 8 512-byte sectors
             let cur = u32::from_le_bytes([inode[0x1C], inode[0x1D], inode[0x1E], inode[0x1F]]);
             put_u32(&mut inode, 0x1C, cur + 8);
         }
 
-        // 定位该 inode 在 inode 表中的位置
+        // locate this inode's position in the inode table
         let ino0 = (plan.ino - 1) as u64;
         let group = ino0 / INODES_PER_GROUP;
         let idx_in_group = ino0 % INODES_PER_GROUP;
@@ -743,35 +746,35 @@ fn pack_ext4_inner(
         let itable_start = gs + itable_off;
         let off = (itable_start * BLOCK_SIZE) + idx_in_group * INODE_SIZE;
         out.seek(SeekFrom::Start(off))
-            .map_err(|e| format!("定位 inode 表失败: {}", e))?;
+            .map_err(|e| format!("failed to seek inode table: {}", e))?;
         out.write_all(&inode)
-            .map_err(|e| format!("写入 inode 失败: {}", e))?;
+            .map_err(|e| format!("failed to write inode: {}", e))?;
     }
 
-    // 写块位图 / inode 位图
+    // write block bitmap / inode bitmap
     let used_blocks = alloc.count_used();
     for g in 0..num_groups {
         let gs = g * BLOCKS_PER_GROUP;
-        // 块位图：覆盖 [gs, gs+BLOCKS_PER_GROUP)
+        // block bitmap: covers [gs, gs+BLOCKS_PER_GROUP)
         let mut bm = vec![0u8; BLOCK_SIZE as usize];
         for b in 0..BLOCKS_PER_GROUP {
             let blk = gs + b;
             if blk < total_blocks {
-                // 真实属于本文件系统的块：已用则置 1，否则保持 0（空闲）
+                // blocks really belonging to this FS: set to 1 if used, otherwise stay 0 (free)
                 if alloc.is_used(blk) {
                     bm[(b / 8) as usize] |= 1 << (b % 8);
                 }
             } else {
-                // 超出文件系统总块数的“填充位”必须置 1（ext4 规范要求），
-                // 否则 e2fsck 报 "Padding at end of block bitmap is not set"
+                // "padding bits" beyond the FS's total block count must be set to 1 (ext4 spec requires it),
+                // otherwise e2fsck reports "Padding at end of block bitmap is not set"
                 bm[(b / 8) as usize] |= 1 << (b % 8);
             }
         }
         out.seek(SeekFrom::Start((gs + bb_off) * BLOCK_SIZE))
-            .map_err(|e| format!("定位块位图失败: {}", e))?;
+            .map_err(|e| format!("failed to seek block bitmap: {}", e))?;
         out.write_all(&bm)
-            .map_err(|e| format!("写块位图失败: {}", e))?;
-        // inode 位图
+            .map_err(|e| format!("failed to write block bitmap: {}", e))?;
+        // inode bitmap
         let mut im = vec![0u8; BLOCK_SIZE as usize];
         for i in 0..INODES_PER_GROUP {
             let ino = g * INODES_PER_GROUP + i;
@@ -780,26 +783,26 @@ fn pack_ext4_inner(
                     im[(i / 8) as usize] |= 1 << (i % 8);
                 }
             } else {
-                // 填充位（超出总 inode 数）必须置 1，否则 e2fsck 报
+                // padding bits (beyond total inode count) must be set to 1, otherwise e2fsck reports
                 // "Padding at end of inode bitmap is not set"
                 im[(i / 8) as usize] |= 1 << (i % 8);
             }
         }
-        // inode 位图块尾部（INODES_PER_GROUP .. 块容量）同样必须置 1：
-        // 一个 4096 字节位图块可容纳 32768 个 inode 槽，而每组的
-        // INODES_PER_GROUP 通常小于此值（如 8192），超出组的槽位不属于任何
-        // 组，必须标记为已占用，否则 e2fsck 同样报 "Padding at end of inode
+        // the tail of the inode bitmap block (INODES_PER_GROUP .. block capacity) must also be set to 1:
+        // a 4096-byte bitmap block holds 32768 inode slots, while each group's
+        // INODES_PER_GROUP is usually smaller (e.g. 8192); slots beyond the group belong to no
+        // group and must be marked as occupied, otherwise e2fsck similarly reports "Padding at end of inode
         // bitmap is not set"。
         for b in (INODES_PER_GROUP as usize)..(BLOCK_SIZE as usize * 8) {
             im[b / 8] |= 1 << (b % 8);
         }
         out.seek(SeekFrom::Start((gs + ib_off) * BLOCK_SIZE))
-            .map_err(|e| format!("定位 inode 位图失败: {}", e))?;
+            .map_err(|e| format!("failed to seek inode bitmap: {}", e))?;
         out.write_all(&im)
-            .map_err(|e| format!("写 inode 位图失败: {}", e))?;
+            .map_err(|e| format!("failed to write inode bitmap: {}", e))?;
     }
 
-    // 写 GDT（含每个块组副本）
+    // write GDT (including a copy in every block group)
     let mut ino_to_entry: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     for p in &plans {
         ino_to_entry.insert(p.ino, p.idx);
@@ -811,7 +814,7 @@ fn pack_ext4_inner(
         put_u32(&mut gdt, o, (gs + bb_off) as u32); // bg_block_bitmap
         put_u32(&mut gdt, o + 4, (gs + ib_off) as u32); // bg_inode_bitmap
         put_u32(&mut gdt, o + 8, (gs + itable_off) as u32); // bg_inode_table
-        // 空闲计数
+        // free counts
         let mut free_blocks = 0u32;
         for b in 0..BLOCKS_PER_GROUP {
             let blk = gs + b;
@@ -824,13 +827,13 @@ fn pack_ext4_inner(
         for i in 0..INODES_PER_GROUP {
             let ino = g * INODES_PER_GROUP + i;
             if ino >= inodes_count {
-                // 填充 inode：不属于本文件系统（位图已标记占用），不计为空闲
+                // padding inodes: not part of this FS (bitmap marked occupied), not counted as free
                 continue;
             }
             if inode_used[ino as usize] == 0 {
                 free_inodes += 1;
             } else {
-                // 统计该组内的目录 inode 数
+                // count directory inodes in this group
                 if let Some(&idx) = ino_to_entry.get(&(ino as u32 + 1)) {
                     if entries[idx].is_dir {
                         used_dirs += 1;
@@ -841,17 +844,17 @@ fn pack_ext4_inner(
         put_u16(&mut gdt, o + 12, free_blocks as u16);
         put_u16(&mut gdt, o + 14, free_inodes as u16);
         put_u16(&mut gdt, o + 16, used_dirs as u16);
-        // bg_flags / bg_reserved 等保持 0
+        // bg_flags / bg_reserved etc. stay 0
     }
     for g in 0..num_groups {
         let gs = g * BLOCKS_PER_GROUP;
         out.seek(SeekFrom::Start((gs + 1) * BLOCK_SIZE))
-            .map_err(|e| format!("定位 GDT 失败: {}", e))?;
+            .map_err(|e| format!("failed to seek GDT: {}", e))?;
         out.write_all(&gdt)
-            .map_err(|e| format!("写 GDT 失败: {}", e))?;
+            .map_err(|e| format!("failed to write GDT: {}", e))?;
     }
 
-    // 写 superblock（含每个块组副本）
+    // write superblock (including a copy in every block group)
     let free_blocks = total_blocks - used_blocks;
     let free_inodes = inodes_count - (inode_used.iter().map(|&b| b as u64).sum::<u64>());
     let sb_base = build_superblock(
@@ -864,21 +867,22 @@ fn pack_ext4_inner(
     );
     for g in 0..num_groups {
         let mut sb = sb_base.clone();
-        // 每个块组的备份超级块必须记录自己的块组号（s_block_group_nr @0x5A），
-        // 否则多组文件系统时 e2fsck 会报 "Group N's s_block_group_nr field is wrong"。
+        // each block group's backup superblock must record its own group number (s_block_group_nr @0x5A),
+        // otherwise for multi-group filesystems e2fsck reports "Group N's s_block_group_nr field is wrong".
         put_u16(&mut sb, 0x5A, g as u16);
         let gs = g * BLOCKS_PER_GROUP;
         out.seek(SeekFrom::Start(gs * BLOCK_SIZE + 1024))
-            .map_err(|e| format!("定位 superblock 失败: {}", e))?;
+            .map_err(|e| format!("failed to seek superblock: {}", e))?;
         out.write_all(&sb)
-            .map_err(|e| format!("写 superblock 失败: {}", e))?;
+            .map_err(|e| format!("failed to write superblock: {}", e))?;
     }
 
-    out.flush().map_err(|e| format!("刷新镜像失败: {}", e))?;
+    out.flush()
+        .map_err(|e| format!("failed to flush image: {}", e))?;
     Ok(out.buf)
 }
 
-// ── 辅助：父路径、目录块构建、extent 树、xattr、superblock ─────────────────────
+// ── helpers: parent path, directory block building, extent tree, xattr, superblock ──
 
 pub(crate) fn parent_rel(rel: &str) -> String {
     match rel.rfind('/') {
@@ -887,10 +891,10 @@ pub(crate) fn parent_rel(rel: &str) -> String {
     }
 }
 
-/// 精确计算目录项需要的 4K 块数（与 `build_dir_block` 的打包/末项撑满逻辑一致）。
+/// Precisely compute the number of 4K blocks a directory entry needs (consistent with `build_dir_block`'s packing/last-entry-fill logic).
 ///
-/// 之前用"每项最多 255 字符"粗估，导致 300 个短名目录被算出 21 个块、实际只填 1 个，
-/// 留下 20 个全零尾块——ext4 解析器读到 rec_len=0 直接报错。必须按真实打包结果算。
+/// Previously a rough "max 255 chars per entry" estimate computed 21 blocks for a directory of 300 short names while only 1 was
+/// actually filled, leaving 20 all-zero tail blocks -- ext4 parsers error on rec_len=0. Must compute from the real packing result.
 fn dir_blocks_needed(items: &[(String, u32, u8)]) -> usize {
     let mut sorted: Vec<&(String, u32, u8)> = items.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
@@ -908,7 +912,7 @@ fn dir_blocks_needed(items: &[(String, u32, u8)]) -> usize {
     blocks.max(1)
 }
 
-/// 把目录项打包进 dir_blocks 个 4K 块；最后一个块末项 rec_len 撑满到块尾。
+/// Pack directory entries into dir_blocks 4K blocks; the last block's last entry has rec_len filled to the block end.
 fn build_dir_block(items: &[(String, u32, u8)], dir_blocks: usize) -> Vec<u8> {
     let mut buf = vec![0u8; dir_blocks * BLOCK_SIZE as usize];
     if dir_blocks == 0 {
@@ -920,7 +924,7 @@ fn build_dir_block(items: &[(String, u32, u8)], dir_blocks: usize) -> Vec<u8> {
     for (name, ino, ft) in items {
         let name_bytes = name.as_bytes();
         let rec_len = 8 + round4(name_bytes.len());
-        // 若当前块放不下，先把上一末项撑满到块尾，跳到下一行
+        // if the current block can't fit it, fill the previous last entry to the block end and jump to the next line
         if off + rec_len > block_start + BLOCK_SIZE as usize {
             if let Some(lo) = last_entry_off {
                 let cur = read_u16(&buf, lo + 4);
@@ -939,7 +943,7 @@ fn build_dir_block(items: &[(String, u32, u8)], dir_blocks: usize) -> Vec<u8> {
         last_entry_off = Some(off);
         off += rec_len;
     }
-    // 最后一个块末项撑满
+    // fill the last block's last entry
     if let Some(lo) = last_entry_off {
         let new_len = (block_start + BLOCK_SIZE as usize - lo) as u16;
         put_u16(&mut buf, lo + 4, new_len);
@@ -955,9 +959,9 @@ fn read_u16(b: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([b[off], b[off + 1]])
 }
 
-/// 构建 extent 树。extents 为按逻辑序的物理块运行。
-/// 若 <=4 个 extent：depth-0 内联在 i_block(60字节)；否则 depth-1（分配叶子索引块）。
-/// extent 树结果：(60字节内联 i_block, 叶子块列表 (块号, 块数据))
+/// Build an extent tree. extents are runs of physical blocks in logical order.
+/// If <=4 extents: depth-0 inline in i_block(60 bytes); otherwise depth-1 (allocate leaf index blocks).
+/// extent tree result: (60-byte inline i_block, leaf block list (block number, block data))
 type ExtentTreeResult = ([u8; 60], Vec<(u64, Vec<u8>)>);
 
 fn build_extent_tree(
@@ -983,7 +987,7 @@ fn build_extent_tree(
         }
         Ok((ib, vec![]))
     } else {
-        // depth-1：每片叶子最多 340 个 extent
+        // depth-1: each leaf holds at most 340 extents
         let per = 340usize;
         let nleaf = extents.len().div_ceil(per);
         let mut leaf_phys = Vec::with_capacity(nleaf);
@@ -1000,7 +1004,7 @@ fn build_extent_tree(
         let mut logical = 0u64;
         let mut rp = 12usize;
         for (li, &lp) in leaf_phys.iter().enumerate() {
-            // 该叶子的 extent 切片
+            // this leaf's extent slice
             let s = li * per;
             let e = (s + per).min(extents.len());
             let slice = &extents[s..e];
@@ -1021,7 +1025,7 @@ fn build_extent_tree(
                 lp_off += 12;
             }
             leaf_blocks.push((lp, leaf));
-            // 根索引项
+            // root index entry
             put_u32(&mut root_ib, rp, logical as u32); // ei_block
             put_u32(&mut root_ib, rp + 4, lp as u32); // ei_leaf_lo
             put_u16(&mut root_ib, rp + 8, 0); // ei_leaf_hi
@@ -1033,8 +1037,8 @@ fn build_extent_tree(
     }
 }
 
-/// 把 xattr 名拆成 (前缀 magic, 后缀)，与 ext4 内核/读端的约定对齐：
-/// 当 e_name_prefix_magic 非 0 时，name 字段只存"前缀之后的部分"。
+/// Split an xattr name into (prefix magic, suffix), aligned with the ext4 kernel/read-side convention:
+/// when e_name_prefix_magic is nonzero, the name field stores only "the part after the prefix".
 fn xattr_prefix(name: &str) -> (u8, &str) {
     if let Some(rest) = name.strip_prefix("security.") {
         (6, rest)
@@ -1045,47 +1049,47 @@ fn xattr_prefix(name: &str) -> (u8, &str) {
     } else if let Some(rest) = name.strip_prefix("system.") {
         (7, rest)
     } else {
-        // 无已知前缀：整串作为 name 写入，magic=0
+        // no known prefix: write the whole string as name, magic=0
         (0, name)
     }
 }
 
-/// 把 xattr 写入 inode。
-/// 优先内联（inode 偏移 156 起，共 100 字节，头部仅 4 字节 magic）；
-/// 若内联空间不足，则分配“外部 xattr 块”并在 inode.i_block[0] 记录块号，
-/// 避免此前空间不足时静默丢弃 xattr 数据（旧实现直接 return，xattr 丢失）。
+/// Write xattr into an inode.
+/// Prefer inline (inode offset 156, 100 bytes total, header only 4 bytes of magic);
+/// if inline space is insufficient, allocate an "external xattr block" and record the block number in inode.i_block[0],
+/// avoiding the previous silent drop of xattr data when space ran out (the old implementation just returned, losing the xattr).
 ///
-/// 返回 Ok(true) 表示使用了外部 xattr 块，Ok(false) 表示内联完成。
+/// Returns Ok(true) if an external xattr block was used, Ok(false) if inline completed.
 fn write_xattr<W: Write + Seek>(
     inode: &mut [u8],
     xattrs: &[(String, Vec<u8>)],
     alloc: &mut Allocator,
     out: &mut W,
 ) -> std::result::Result<bool, String> {
-    // 先尝试内联（ibody header 仅 4 字节 magic，entries 从 160 起，值从 256 反向；
-    // e_value_offs 相对 entries 起点，即 buf 内偏移 4）
+    // try inline first (ibody header is only 4 bytes of magic, entries start at 160, values grow backward from 256;
+    // e_value_offs is relative to the entries start, i.e. offset 4 in buf)
     if layout_xattr(&mut inode[156..256], 4, 4, xattrs).is_ok() {
         return Ok(false);
     }
-    // 内联放不下 → 外部 xattr 块（header 32 字节，entries 从块首+32 起，
-    // e_value_offs 相对**块首**，即 buf 内偏移 0）
+    // inline doesn't fit -> external xattr block (header 32 bytes, entries start at block start+32,
+    // e_value_offs relative to **block start**, i.e. offset 0 in buf)
     let block = alloc.alloc_one()?;
     let mut buf = vec![0u8; BLOCK_SIZE as usize];
     layout_xattr(&mut buf, 32, 0, xattrs)
-        .map_err(|e| format!("xattr 过大，无法写入外部块: {}", e))?;
+        .map_err(|e| format!("xattr too large to write to an external block: {}", e))?;
     out.seek(SeekFrom::Start(block * BLOCK_SIZE))
-        .map_err(|e| format!("定位外部 xattr 块失败: {}", e))?;
+        .map_err(|e| format!("failed to seek external xattr block: {}", e))?;
     out.write_all(&buf)
-        .map_err(|e| format!("写外部 xattr 块失败: {}", e))?;
-    // 外部 xattr 块号写入 i_file_acl_lo（偏移 0x68），而非 i_block[0]（那是数据 extent 树根）
+        .map_err(|e| format!("failed to write external xattr block: {}", e))?;
+    // the external xattr block number goes in i_file_acl_lo (offset 0x68), not i_block[0] (that's the data extent tree root)
     put_u32(inode, 0x68, block as u32);
     Ok(true)
 }
 
-/// 在给定缓冲区里布局 xattr（头部 + 条目 + 末尾值反向生长）。
-/// header_size：ibody 为 4（仅 magic），外部块为 32（magic+refcount+blocks+hash+checksum+reserved）。
-/// value_base：`e_value_offs` 的基准（ibody = 4 即 entries 起点；外部块 = 0 即块首）。
-/// entry 区从 header_size 起，值区从缓冲区末尾反向。空间不足返回 Err（不写半截数据）。
+/// Lay out xattr in a given buffer (header + entries + values growing backward from the end).
+/// header_size: 4 for ibody (magic only), 32 for an external block (magic+refcount+blocks+hash+checksum+reserved).
+/// value_base: the baseline of `e_value_offs` (ibody = 4, the entries start; external block = 0, the block start).
+/// the entry area starts at header_size, the value area grows backward from the buffer end. Insufficient space returns Err (no partial data written).
 fn layout_xattr(
     buf: &mut [u8],
     header_size: usize,
@@ -1094,52 +1098,52 @@ fn layout_xattr(
 ) -> std::result::Result<(), String> {
     let entry_start = header_size;
     let region_end = buf.len();
-    // 头部
+    // header
     put_u32(buf, 0, XATTR_MAGIC);
     if header_size >= 32 {
         put_u32(buf, 4, 1); // h_refcount
         put_u32(buf, 8, 1); // h_blocks
         put_u32(buf, 12, 0); // h_hash
         put_u32(buf, 16, 0); // h_checksum
-        // h_reserved[3] 保持 0
+        // h_reserved[3] stays 0
     }
-    // 先放置值（从末尾反向），记录每个值的偏移
+    // place values first (backward from the end), recording each value's offset
     let mut value_cursor = region_end;
     let mut val_offsets: Vec<usize> = Vec::with_capacity(xattrs.len());
     for (_, val) in xattrs {
-        // 先判断是否放得下，避免减法下溢（内联区仅 100 字节，大 xattr 会走外部块）
+        // check fit first, to avoid subtraction underflow (inline area is only 100 bytes, large xattrs go to an external block)
         if value_cursor < val.len() {
-            return Err("xattr 值空间不足".into());
+            return Err("insufficient xattr value space".into());
         }
         value_cursor -= val.len();
-        // 4 字节对齐
+        // 4-byte alignment
         if !value_cursor.is_multiple_of(4) {
             value_cursor -= value_cursor % 4;
         }
         if value_cursor < entry_start {
-            return Err("xattr 值空间不足".into());
+            return Err("insufficient xattr value space".into());
         }
         val_offsets.push(value_cursor);
     }
-    // 写值
+    // write values
     for (i, (_, val)) in xattrs.iter().enumerate() {
         let vo = val_offsets[i];
         buf[vo..vo + val.len()].copy_from_slice(val);
     }
-    // 写条目（前向），并确认不与值区重叠（值从末尾反向生长）
+    // write entries (forward), and confirm no overlap with the value area (values grow backward from the end)
     let min_val = val_offsets.iter().min().copied().unwrap_or(region_end);
     let mut eoff = entry_start;
     for (i, (name, _val)) in xattrs.iter().enumerate() {
-        // e_name_prefix_magic 约定的前缀 + name 字段里只放"后缀"。
-        // 例如 security.selinux => 前缀 magic=6("security.") + 后缀 "selinux"。
-        // 若把整串 "security.selinux" 当后缀写，回读时会拼成
-        // "security.security.selinux" 导致查不到。
+        // the prefix agreed by e_name_prefix_magic + only the "suffix" in the name field.
+        // e.g. security.selinux => prefix magic=6("security.") + suffix "selinux".
+        // if the whole string "security.selinux" were written as the suffix, read-back would concatenate
+        // "security.security.selinux" and fail lookup.
         let (prefix_magic, suffix) = xattr_prefix(name);
         let nb = suffix.as_bytes();
         let vo = val_offsets[i];
-        // e_value_offs 相对 value_base（ibody 为 entries 起点，外部块为块首）
+        // e_value_offs relative to value_base (ibody = entries start, external block = block start)
         let e_value_off = (vo - value_base) as u16;
-        buf[eoff] = nb.len() as u8; // e_name_len（仅后缀长度）
+        buf[eoff] = nb.len() as u8; // e_name_len (suffix length only)
         buf[eoff + 1] = prefix_magic; // e_name_prefix_magic
         put_u16(buf, eoff + 2, e_value_off); // e_value_off
         put_u32(buf, eoff + 4, 0); // e_value_block
@@ -1147,13 +1151,13 @@ fn layout_xattr(
         put_u32(buf, eoff + 12, 0); // e_hash
         buf[eoff + 16..eoff + 16 + nb.len()].copy_from_slice(nb);
         let next = eoff + 16 + round4(nb.len());
-        // 保证剩余区域 >=16 字节（crate 读取要求），且不与值区重叠
+        // ensure the remaining region is >=16 bytes (crate read requirement) and no overlap with the value area
         if next + 16 > region_end || next > min_val {
-            return Err("xattr 条目空间不足".into());
+            return Err("insufficient xattr entry space".into());
         }
         eoff = next;
     }
-    // 末尾 4 字节零终止（vec 初始化已为零，crate 以全零判定结束）
+    // trailing 4-byte zero terminator (vec is already zero-initialized, crate treats all-zero as the end)
     Ok(())
 }
 
@@ -1183,19 +1187,19 @@ fn build_superblock(
     put_u16(&mut sb, 0x34, 0); // s_mnt_count
     put_u16(&mut sb, 0x36, 0xFFFF); // s_max_mnt_count
     put_u16(&mut sb, 0x38, EXT4_MAGIC); // s_magic
-    put_u16(&mut sb, 0x3A, 0x0001); // s_state：干净卸载
-    put_u16(&mut sb, 0x3C, 0x0001); // s_errors：继续
+    put_u16(&mut sb, 0x3A, 0x0001); // s_state: clean unmount
+    put_u16(&mut sb, 0x3C, 0x0001); // s_errors: continue
     put_u16(&mut sb, 0x3E, 0); // s_minor_rev_level
     put_u32(&mut sb, 0x40, 0); // s_lastcheck
     put_u32(&mut sb, 0x44, 0); // s_checkinterval
     put_u32(&mut sb, 0x48, 0); // s_creator_os：Linux
-    put_u32(&mut sb, 0x4C, 1); // s_rev_level：动态
+    put_u32(&mut sb, 0x4C, 1); // s_rev_level: dynamic
     put_u16(&mut sb, 0x50, 0); // s_def_resuid
     put_u16(&mut sb, 0x52, 0); // s_def_resgid
     put_u32(&mut sb, 0x54, 11); // s_first_ino
     put_u16(&mut sb, 0x58, INODE_SIZE as u16); // s_inode_size
     put_u16(&mut sb, 0x5A, 0); // s_block_group_nr
-    // 特性
+    // features
     let compat: u32 = 0x0008; // EXT_ATTR
     let incompat: u32 = 0x0040 | 0x0002; // EXTENTS | FILETYPE
     let ro_compat: u32 = 0x0002 | 0x0040; // LARGE_FILE | EXTRA_ISIZE
@@ -1203,35 +1207,35 @@ fn build_superblock(
     put_u32(&mut sb, 0x60, incompat);
     put_u32(&mut sb, 0x64, ro_compat);
     sb[0x68..0x78].copy_from_slice(uuid);
-    // s_volume_name：16 字节
+    // s_volume_name: 16 bytes
     let lbl = label.as_bytes();
     let n = lbl.len().min(15);
     sb[0x78..0x78 + n].copy_from_slice(&lbl[..n]);
-    put_u16(&mut sb, 0xFE, 0); // s_desc_size：未启用 64BIT，必须为 0（crate/内核按 32 字节描述符处理）
+    put_u16(&mut sb, 0xFE, 0); // s_desc_size: 64BIT not enabled, must be 0 (crate/kernel treat descriptors as 32 bytes)
     put_u16(&mut sb, 0x15C, 28); // s_min_extra_isize
     put_u16(&mut sb, 0x15E, 28); // s_want_extra_isize
     sb
 }
 
-// ── 公开入口：FsWriter trait ────────────────────────────────────────────────
+// ── public entry: FsWriter trait ─────────────────────────────────────────────
 
-/// ext4 镜像写入器：零外部依赖，从 Node 树构建完整 ext4 镜像。
+/// ext4 image writer: zero external dependencies, builds a complete ext4 image from a Node tree.
 pub struct Ext4Writer;
 
 impl FsWriter for Ext4Writer {
     fn build(&mut self, nodes: &[Node], total_size: u64, out: &mut dyn Write) -> Result<()> {
-        // 尺寸守护：至少要放得下 superblock + GDT + inode table + 根目录块。
-        // 缺这个检查时 total_size=0 会在 inode_used 分配处 panic（数组越界）。
+        // size guard: must at least fit superblock + GDT + inode table + root directory block.
+        // without this check total_size=0 would panic at inode_used allocation (array out of bounds).
         const MIN_SIZE: u64 = BLOCK_SIZE * (2 + ITABLE_BLOCKS_PER_GROUP + 1);
         if total_size < MIN_SIZE {
             return Err(Error::msg(format!(
-                "ext4 镜像太小: {total_size} < 最小结构区 {MIN_SIZE}"
+                "ext4 image too small: {total_size} < minimum structure area {MIN_SIZE}"
             )));
         }
-        // 1) Node → ManifestEntry + contents 表
+        // 1) Node -> ManifestEntry + contents table
         let mut entries = Vec::with_capacity(nodes.len() + 1);
         let mut contents = BTreeMap::new();
-        // 合成根节点（rel=""）
+        // synthesize the root node (rel="")
         entries.push(ManifestEntry {
             rel: String::new(),
             is_dir: true,
@@ -1273,7 +1277,7 @@ impl FsWriter for Ext4Writer {
                 let data = match &n.content {
                     Content::Inline(v) => v.clone(),
                     Content::HostFile(path) => fs::read(path).map_err(|err| {
-                        Error::msg(format!("读取宿主文件 {:?} 失败: {}", path, err))
+                        Error::msg(format!("failed to read host file {:?}: {}", path, err))
                     })?,
                     Content::None => Vec::new(),
                 };

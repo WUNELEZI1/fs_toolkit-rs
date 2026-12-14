@@ -1,4 +1,4 @@
-//! 镜像层：sparse / gpt / super(lp_metadata) / bootimg。
+//! Image layer: sparse / gpt / super (lp_metadata) / bootimg.
 
 pub mod bootimg;
 pub mod gpt;

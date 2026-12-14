@@ -1,8 +1,8 @@
-//! 自研压缩：lz4 block/legacy/frame、DEFLATE/gzip、bzip2、xz、zstd —— 全部零依赖。
-//! 压缩写侧：lz4（block/legacy/frame）、gzip、deflate、bzip2（BWT+MTF+Huffman）、
-//! zstd（RLE-mode sequence COMPRESSED block）、xz（解压侧内置）。bzip2/zstd 编码器
-//! 均已与 Python `bz2` / `zstandard` 库双向交叉验证。
-//! boot ramdisk 支持 gzip / lz4-legacy / lz4-frame / xz / zstd / 未压缩。
+//! In-house compression: lz4 block/legacy/frame, DEFLATE/gzip, bzip2, xz, zstd -- all zero-dependency.
+//! Compression write side: lz4 (block/legacy/frame), gzip, deflate, bzip2 (BWT+MTF+Huffman),
+//! zstd (RLE-mode sequence COMPRESSED block), xz (built into the decompression side). bzip2/zstd encoders
+//! have both been cross-validated bidirectionally with Python `bz2` / `zstandard` libraries.
+//! boot ramdisk supports gzip / lz4-legacy / lz4-frame / xz / zstd / uncompressed.
 
 pub mod bzip2;
 pub(crate) mod bzip2enc;
@@ -27,12 +27,12 @@ pub use xz::compress as xz_compress;
 pub use zstd::decompress as zstd_decompress;
 pub use zstdenc::compress as zstd_compress;
 
-/// 按数据头 magic 自动识别并解压 boot ramdisk / erofs 内容。
+/// Auto-detect by data header magic and decompress boot ramdisk / erofs content.
 ///
-/// **重要语义**：未识别的 magic 会**原样返回**，因为 boot ramdisk 本身允许未压缩。
-/// 这不是"解压失败被静默吞掉"——调用方若要求必须压缩，应先用具体 codec 的
-/// `*_decompress` 函数显式分派并检查 magic，不要把本函数当作"一定会解压"。
-/// 例如 brotli（当前无解码器）调用本函数会被当作未压缩数据返回，需由调用方自行防范。
+/// **Important semantic**: unrecognized magic is returned **as-is**, because boot ramdisk itself allows no compression.
+/// This is not "a decompression failure silently swallowed" -- callers that require compression should first dispatch
+/// explicitly via the concrete codec's `*_decompress` function and check the magic; do not treat this function as "always decompresses".
+/// For example brotli (no decoder currently) passed here is returned as uncompressed data; the caller must guard against this.
 pub fn decompress_auto(data: &[u8]) -> crate::error::Result<Vec<u8>> {
     if data.len() >= 3 && &data[0..3] == b"BZh" {
         return bzip2_decompress(data);
@@ -51,12 +51,12 @@ pub fn decompress_auto(data: &[u8]) -> crate::error::Result<Vec<u8>> {
         if data[0..4] == [0xFD, 0x37, 0x7A, 0x58] {
             return crate::compress::xz::decompress(data);
         }
-        // zstd frame magic 0xFD2FB528（LE 字节序 28 B5 2F FD）
+        // zstd frame magic 0xFD2FB528 (LE byte order 28 B5 2F FD)
         if data[0..4] == [0x28, 0xB5, 0x2F, 0xFD] {
             return zstd::decompress(data);
         }
     }
-    // 未压缩：原样返回。
+    // uncompressed: return as-is.
     Ok(data.to_vec())
 }
 

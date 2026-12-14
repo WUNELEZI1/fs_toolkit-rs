@@ -1,5 +1,5 @@
-//! 零依赖 XXH64（seed=0），用于 zstd Frame Content_Checksum（取低 32bit）。
-//! 算法：XXH64 官方参考实现，32 字节分块 + 尾部按长度分支。
+//! Zero-dependency XXH64 (seed=0), used for the zstd Frame Content_Checksum (low 32 bits).
+//! Algorithm: official XXH64 reference implementation, 32-byte chunks + tail branched by length.
 
 const P1: u64 = 0x9E37_79B1_85EB_CA87;
 const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
@@ -14,7 +14,7 @@ fn round(acc: u64, input: u64) -> u64 {
         .wrapping_mul(P1)
 }
 
-/// XXH64 64bit 摘要。
+/// XXH64 64-bit digest.
 pub fn xxh64(data: &[u8]) -> u64 {
     let len = data.len() as u64;
     let mut p = 0usize;
@@ -50,10 +50,10 @@ pub fn xxh64(data: &[u8]) -> u64 {
             h = h.wrapping_mul(P1).wrapping_add(P4);
         }
     } else {
-        h = P5; // seed=0，len 在下方统一加
+        h = P5; // seed=0, len is added below
     }
     h = h.wrapping_add(len);
-    // 尾部
+    // tail
     while p + 8 <= data.len() {
         let k1 = round(0, u64::from_le_bytes(data[p..p + 8].try_into().unwrap()));
         h ^= k1;
@@ -79,13 +79,13 @@ pub fn xxh64(data: &[u8]) -> u64 {
     h
 }
 
-/// zstd Content_Checksum：XXH64 低 32bit。
+/// zstd Content_Checksum: low 32 bits of XXH64.
 pub fn content_checksum(data: &[u8]) -> u32 {
     xxh64(data) as u32
 }
 
 // ---------------------------------------------------------------------------
-// XXH32（LZ4 frame 头校验）
+// XXH32 (LZ4 frame header checksum)
 // ---------------------------------------------------------------------------
 
 const P1_32: u32 = 0x9E37_79B1;
@@ -101,7 +101,7 @@ fn round32(acc: u32, input: u32) -> u32 {
         .wrapping_mul(P1_32)
 }
 
-/// XXH32 32bit 摘要（seed=0）。
+/// XXH32 32-bit digest (seed=0).
 pub fn xxh32(data: &[u8]) -> u32 {
     let len = data.len();
     let mut p = 0usize;

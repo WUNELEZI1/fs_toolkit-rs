@@ -1,5 +1,5 @@
-//! OTA zip → payload.bin → 分区提取 全链路回归。
-//! fixture 由 Python zipfile 独立生成（stored + deflate 两种压缩方式）。
+//! OTA zip -> payload.bin -> partition extraction full-chain regression.
+//! The fixture was generated independently by Python zipfile (both stored and deflate compression).
 
 use fs_toolkit::archive::zip::ZipArchive;
 use fs_toolkit::image::payload::{Payload, payload_from_zip};
@@ -19,7 +19,7 @@ fn zip_central_directory_stored() {
     let names = z.names();
     assert!(names.contains(&"payload.bin"));
     assert!(names.contains(&"META-INF/com/android/metadata"));
-    // stored 条目 CRC 校验读取。
+    // CRC-verified read of a stored entry.
     let meta = z
         .read(&mut io, "META-INF/com/android/metadata", true)
         .unwrap();
@@ -34,7 +34,10 @@ fn zip_central_directory_deflate() {
     assert_eq!(e.method, 8); // deflate
     let raw = z.read(&mut io, "payload.bin", true).unwrap();
     let exp = std::fs::read(fixture("ota-payload-real-format.bin")).unwrap();
-    assert_eq!(raw, exp, "deflate 解压的 payload.bin 与原始不一致");
+    assert_eq!(
+        raw, exp,
+        "deflate-decompressed payload.bin differs from the original"
+    );
 }
 
 #[test]
@@ -47,18 +50,24 @@ fn full_chain_ota_zip_extract_partition() {
         assert_eq!(p.partition_names(), vec!["system", "vendor"]);
         let sys = p.extract(&mut mem, "system").unwrap();
         let exp = std::fs::read(fixture("erofs-system-like.img")).unwrap();
-        assert_eq!(sys, exp, "{zip_name}: system 分区提取字节不一致");
+        assert_eq!(
+            sys, exp,
+            "{zip_name}: system partition extraction bytes differ"
+        );
         let ven = p.extract(&mut mem, "vendor").unwrap();
         let exp = std::fs::read(fixture("erofs-deflate-compressed.img")).unwrap();
-        assert_eq!(ven, exp, "{zip_name}: vendor(REPLACE_XZ) 提取字节不一致");
+        assert_eq!(
+            ven, exp,
+            "{zip_name}: vendor(REPLACE_XZ) extraction bytes differ"
+        );
     }
 }
 
 #[test]
 fn zip_crc_corruption_detected() {
     let mut raw = std::fs::read(fixture("ota-stored.zip")).unwrap();
-    // 篡改 payload.bin 数据区中部一个字节（避开 EOCD/CD），CRC 校验须失败。
-    // stored zip 的 payload.bin 数据在文件前部，取偏移 2000 改一个字节。
+    // Tamper with one byte in the middle of payload.bin's data area (avoiding EOCD/CD); CRC verification must fail.
+    // In a stored zip, payload.bin data is near the front; take offset 2000 and flip a byte.
     raw[2000] ^= 0xFF;
     let mut io = MemImage::new(raw);
     let z = ZipArchive::open(&mut io).unwrap();
