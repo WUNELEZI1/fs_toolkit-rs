@@ -29,6 +29,8 @@ Rewrites follow **read-modify-rebuild**: read all nodes, apply the Overlay, then
 
 For a bytes-boundary facade with stable error codes and a capability list, see [`FsCollection`](src/collection.rs).
 
+**For flashing-tool integrators:** `FsCollection` is the intended dependency surface (all methods take/return bytes, no internal types). Use `detect_checked(&bytes)` in write/erase paths — it distinguishes `ErrorKind::Unrecognized` (unknown format) from a truncated/damaged image, which the lenient `detect()` collapses into `Unknown`. `format_fs_image(F2fs, size)` emits a valid minimal f2fs image; other kinds return `ErrorKind::Unsupported` explicitly. See [`examples/flashing_workflow.rs`](examples/flashing_workflow.rs) for the full detect → expand-sparse → inspect → fscrypt-by-inode → overlay-rebuild flow.
+
 ### 1.2 Filesystems (`src/fs/`)
 
 | FS | Read | Write / Format | Erase | Highlights |

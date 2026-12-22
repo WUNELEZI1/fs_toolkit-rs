@@ -73,6 +73,7 @@ impl CompressionCodec {
 /// Stable capability token (unchanged across versions, for capability probing/degradation).
 pub const CAPABILITIES: &[&str] = &[
     "detect",
+    "detect_checked",
     "list_dir",
     "walk_tree",
     "stat_entry",
@@ -169,9 +170,24 @@ impl FsCollection {
     // ── detection ──────────────────────────────────────────────────────────────
 
     /// Detect image type; return `FsKind::Unknown` if unrecognized, without erroring.
+    ///
+    /// This is the lenient form kept for backward compatibility. It cannot distinguish
+    /// "unrecognized format" from "truncated / damaged image". Flashing tools that must
+    /// refuse damaged input should use [`FsCollection::detect_checked`] instead.
     pub fn detect(&self, bytes: &[u8]) -> FsKind {
+        self.detect_checked(bytes).unwrap_or(FsKind::Unknown)
+    }
+
+    /// Detect image type with structured errors.
+    ///
+    /// Unlike [`FsCollection::detect`], this never collapses an I/O or parse failure into
+    /// `Unknown`: unrecognized magic yields `ErrorKind::Unrecognized`, while a truncated or
+    /// otherwise unreadable image yields a non-`Unrecognized` error. Use this in write/erase
+    /// paths where mistaking a damaged image for an unknown one could lead to a wrong-partition
+    /// operation.
+    pub fn detect_checked(&self, bytes: &[u8]) -> Result<FsKind> {
         let mut io = Self::image(bytes);
-        api::detect(&mut io).unwrap_or(FsKind::Unknown)
+        api::detect(&mut io)
     }
 
     // ── read-only FS capabilities ──────────────────────────────────────────────
@@ -268,15 +284,29 @@ impl FsCollection {
         Ok(out)
     }
 
-    /// Format an all-zero image (placeholder: actual layout done by the concrete FsWriter's build).
+    /// Produce a freshly formatted (empty) image of `kind` with target size `total_size`.
     ///
-    /// Real formatting needs to write structures such as the superblock; the caller should build an empty `Node` tree
-    /// and go through `build_fs_image` to the writer. Here we explicitly return Unsupported, never producing a bogus image.
-    pub fn format_fs_image(&self, _kind: FsKind, _total_size: u64) -> Result<Vec<u8>> {
-        Err(Error::kind(
-            "format_fs_image must be implemented by building an empty node tree via the writer",
-            ErrorKind::Unsupported,
-        ))
+    /// Supported today: `F2fs` — emits a valid minimal f2fs structure prefix (SB/CP/SIT/NAT/SSA/
+    /// root inode/root dir, ~16 MiB); the remainder is zero-filled by the flashing layer, which
+    /// keeps large partitions from being materialised in memory. `ext4` / `erofs` / `sparse` /
+    /// `unknown` return `ErrorKind::Unsupported` explicitly rather than a bogus image.
+    pub fn format_fs_image(&self, kind: FsKind, total_size: u64) -> Result<Vec<u8>> {
+        match kind {
+            FsKind::F2fs => {
+                use crate::traits::FsEraser;
+                let mut eraser = crate::fs::f2fs::F2fsEraser;
+                let mut out = Vec::new();
+                eraser.format(total_size, &mut out)?;
+                Ok(out)
+            }
+            other => Err(Error::kind(
+                format!(
+                    "format_fs_image not implemented for {}; use build_fs_image with an empty overlay",
+                    other.as_str()
+                ),
+                ErrorKind::Unsupported,
+            )),
+        }
     }
 
     // ── image / container layer ────────────────────────────────────────────────
@@ -569,6 +599,39 @@ mod tests {
         assert_eq!(c.detect(&[0u8; 4096]), FsKind::Unknown);
         assert_eq!(FsKind::from_token("EXT4"), FsKind::Ext4);
         assert_eq!(FsKind::from_token("???"), FsKind::Unknown);
+    }
+
+    #[test]
+    fn detect_checked_distinguishes_unknown_from_damaged() {
+        let c = FsCollection::new();
+        // Well-formed length but unrecognized magic -> Unrecognized (not silently Unknown).
+        let e = c.detect_checked(&[0u8; 4096]).unwrap_err();
+        assert_eq!(e.error_kind(), ErrorKind::Unrecognized);
+        // Truncated image: too short to read the superblock at offset 1024 -> IO/Length error,
+        // must NOT be collapsed into Unrecognized.
+        let e = c.detect_checked(&[0u8; 16]).unwrap_err();
+        assert_ne!(e.error_kind(), ErrorKind::Unrecognized);
+        // Lenient detect still returns Unknown for both (backward compatible).
+        assert_eq!(c.detect(&[0u8; 4096]), FsKind::Unknown);
+        assert_eq!(c.detect(&[0u8; 16]), FsKind::Unknown);
+    }
+
+    #[test]
+    fn format_fs_image_contract() {
+        let c = FsCollection::new();
+        // f2fs: a real, non-empty structure prefix is produced.
+        let img = c.format_fs_image(FsKind::F2fs, 64 * 1024 * 1024).unwrap();
+        assert!(!img.is_empty(), "f2fs format must emit structure bytes");
+        assert_eq!(
+            c.detect(&img),
+            FsKind::F2fs,
+            "formatted image must be detectable"
+        );
+        // Everything else: explicit Unsupported, never a bogus image.
+        for k in [FsKind::Ext4, FsKind::Erofs, FsKind::Sparse, FsKind::Unknown] {
+            let e = c.format_fs_image(k, 64 * 1024 * 1024).unwrap_err();
+            assert_eq!(e.error_kind(), ErrorKind::Unsupported, "{:?}", k);
+        }
     }
 
     #[test]

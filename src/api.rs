@@ -24,7 +24,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorKind, Result};
 use crate::io::RandomRead;
 use crate::traits::{Content, Entry, EntryKind, FsReader, FsWriter, Node};
 
@@ -89,8 +89,9 @@ pub fn detect(io: &mut dyn RandomRead) -> Result<FsKind> {
             return Ok(FsKind::Erofs);
         }
     }
-    Err(Error::msg(
+    Err(Error::kind(
         "Unrecognized image type (ext4/f2fs/erofs/sparse)",
+        ErrorKind::Unrecognized,
     ))
 }
 
@@ -334,23 +335,22 @@ impl Overlay {
     }
 }
 
-/// Strip leading `/`, normalize duplicate `/` and trailing `/`. The root directory returns an empty string.
+/// Normalize an overlay path: strip leading/trailing `/`, collapse duplicate `/`, and
+/// resolve `.` / `..` segments so an overlay can never escape the image root.
+/// The root directory returns an empty string. A leading `..` is clamped at the root
+/// (never retained), matching the behavior of `Path::components` on a rooted path.
 fn normalize(p: String) -> String {
-    let p = p.trim_matches('/');
-    let mut out = String::with_capacity(p.len());
-    let mut last_slash = false;
-    for c in p.chars() {
-        if c == '/' {
-            if !last_slash {
-                out.push('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
             }
-            last_slash = true;
-        } else {
-            out.push(c);
-            last_slash = false;
+            s => parts.push(s),
         }
     }
-    out
+    parts.join("/")
 }
 
 /// Return all ancestor directories of a path (excluding itself and the empty string).
@@ -395,6 +395,11 @@ mod tests {
             "system/build.prop"
         );
         assert_eq!(normalize("/".into()), "");
+        // dot / dotdot resolution; leading `..` clamped at image root (no escape).
+        assert_eq!(normalize("system/./build.prop".into()), "system/build.prop");
+        assert_eq!(normalize("system/../vendor/x".into()), "vendor/x");
+        assert_eq!(normalize("../../etc/passwd".into()), "etc/passwd");
+        assert_eq!(normalize("a/b/../../".into()), "");
     }
 
     #[test]

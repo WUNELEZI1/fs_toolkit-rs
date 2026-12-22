@@ -29,6 +29,8 @@ Overlay::put / remove / mkdir / attr       新增 / 替换 / 删除 / 改属性
 
 字节边界的统一门面见 [`FsCollection`](src/collection.rs)：稳定错误码 + 能力清单 + JSON 输出。
 
+**给刷机工具集成者**：`FsCollection` 是推荐的依赖接口（所有方法只收发字节，不暴露内部类型）。在写/擦路径中请用 `detect_checked(&bytes)`——它能区分 `ErrorKind::Unrecognized`（未知格式）与镜像截断/损坏，而宽松的 `detect()` 会把两者都归为 `Unknown`。`format_fs_image(F2fs, size)` 可生成合法的最小 f2fs 镜像，其他类型明确返回 `ErrorKind::Unsupported`。完整的「探测 → 展开 sparse → 浏览 → fscrypt by-inode → overlay 改写」流程见 [`examples/flashing_workflow.rs`](examples/flashing_workflow.rs)。
+
 ### 1.2 文件系统（`src/fs/`）
 
 | 文件系统 | 读 | 写 / 格式化 | 擦除 | 关键能力 |
