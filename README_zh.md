@@ -21,11 +21,12 @@
 FsImage::detect(io)                        自动探测镜像类型（ext4 / f2fs / erofs / sparse）
 FsImage::walk(io)                          遍历节点树
 FsImage::read(io, path)                    读文件内容
+FsImage::for_each_file(io, |entry, read|)  低内存流式遍历（文件内容按需惰性读取）
 FsImage::commit(io, overlay, total_size, out)   应用 Overlay 并重建写回
 Overlay::put / delete(remove) / mkdir / attr  新增 / 替换 / 删除 / 改属性
 ```
 
-改写语义为 **read-modify-rebuild**：读出原镜像全部节点，应用 Overlay，再由写侧重建成新镜像；未改动节点原样保留。sparse 是容器，需先展开。ext4 / f2fs / erofs 三种文件系统均可 `commit`。
+改写语义为 **read-modify-rebuild**：读出原镜像全部节点，应用 Overlay，再由写侧重建成新镜像；未改动节点原样保留。sparse 是容器，需先展开。ext4 / f2fs / erofs 三种文件系统均可 `commit`。大分区场景请用 `for_each_file` 而非 `read_nodes`——后者会把所有文件载入内存，前者在回调中按需惰性读取。
 
 字节边界的统一门面见 [`FsCollection`](src/collection.rs)：稳定错误码 + 能力清单 + JSON 输出。
 
@@ -51,13 +52,15 @@ erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、
 | `bootimg` | boot / recovery v0–v4 完整头；解包 / 打包；ramdisk 重压支持 gzip / lz4-frame / lz4-legacy / xz / zstd / raw |
 | `vboot` | vendor_boot v3/v4 解析；解包 / 打包（vendor_ramdisk 表、bootconfig） |
 | `payload` | OTA `payload.bin` 解析 + 全量/增量分区提取（REPLACE 系列、ZERO/DISCARD、MOVE、SOURCE_COPY、BSDIFF / SOURCE_BSDIFF、PUFFDIFF） |
-| `sha256` | 自研 SHA-256（FIPS 180-4） |
+| `sha256` | 自研 SHA-256（FIPS 180-4），一次性 `digest` + 流式 `Sha256` |
+| `sha512` | 自研 SHA-512（FIPS 180-4），一次性 `digest` + 流式 `Sha512` |
 
 ### 1.4 压缩 / 归档 / 密码学（全部自研）
 
 | 模块 | 实现 |
 |---|---|
 | `lz4` | block / legacy / frame 解压与压缩（frame 64KiB 块 + XXH32 头校验） |
+| `lz4_stream` | 流式 `FrameEncoder` / `FrameDecoder`（push 式、64KiB 块、支持 linked block、解压炸弹防护）；line 兼容 liblz4，经 python-lz4 交叉验证 |
 | `deflate` | inflate + gzip 解压；fixed Huffman + LZ77 压缩（gzip 写侧） |
 | `bzip2` | 完整解码器（BWT + MTF + Huffman）+ 编码器（RLE1 + BWT + MTF + RLE2 + Huffman），与 Python `bz2` 双向交叉验证 |
 | `xz` | xz 解压 + 压缩（LZMA2 range encoder / LZ77 hash chain / 完整容器，Python `lzma` 严格校验） |
@@ -67,6 +70,7 @@ erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、
 | `cpio` | newc 070701 / 070702(CRC)，boot ramdisk 解析与改写 |
 | `zip` | Central Directory 解析，OTA zip 内 `payload.bin` 提取 |
 | `rsa` | PKCS#1 v1.5 SHA-256 验签、X.509 SPKI / 证书 DER 解析、多精度模幂 |
+| `siphash` | SipHash-2-4（`SipHasher24`、`hash_inode`），用于 fscrypt `IV_INO_LBLK_32`，key 处理与 `siphasher` crate 兼容 |
 
 ### 1.5 OTA payload 支持（`src/image/payload.rs`）
 

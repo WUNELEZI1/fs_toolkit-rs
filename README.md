@@ -21,11 +21,12 @@ English · [简体中文](README_zh.md) · [Русский](README_ru.md)
 FsImage::detect(io)                        detect image type (ext4 / f2fs / erofs / sparse)
 FsImage::walk(io)                          walk the node tree
 FsImage::read(io, path)                    read a file
+FsImage::for_each_file(io, |entry, read|)  low-memory streaming walk (file bytes read lazily)
 FsImage::commit(io, overlay, total_size, out)   apply an Overlay and rebuild
 Overlay::put / delete(remove) / mkdir / attr   add / replace / remove / chmod
 ```
 
-Rewrites follow **read-modify-rebuild**: read all nodes, apply the Overlay, then rebuild via the writer; untouched nodes are preserved byte-for-byte. Sparse images are containers and must be expanded first. `commit` is available for ext4, f2fs and erofs.
+Rewrites follow **read-modify-rebuild**: read all nodes, apply the Overlay, then rebuild via the writer; untouched nodes are preserved byte-for-byte. Sparse images are containers and must be expanded first. `commit` is available for ext4, f2fs and erofs. For large partitions, prefer `for_each_file` over `read_nodes` — the latter materialises every file in memory, while the former reads content lazily inside the callback.
 
 For a bytes-boundary facade with stable error codes and a capability list, see [`FsCollection`](src/collection.rs).
 
@@ -51,13 +52,15 @@ The erofs reader implements kernel `zmap.c`-style compact indexing, big pcluster
 | `bootimg` | boot / recovery v0–v4 full header; unpack / repack (kernel/ramdisk/second/dtb/dtbo/signature + manifest); ramdisk recompression via gzip / lz4-frame / lz4-legacy / xz / zstd / raw |
 | `vboot` | vendor_boot v3/v4 parse; unpack / repack (vendor_ramdisk table, bootconfig) |
 | `payload` | OTA `payload.bin` parse + full/incremental partition extraction (REPLACE family, ZERO/DISCARD, MOVE, SOURCE_COPY, BSDIFF / SOURCE_BSDIFF, PUFFDIFF) |
-| `sha256` | in-house SHA-256 (FIPS 180-4) |
+| `sha256` | in-house SHA-256 (FIPS 180-4), one-shot `digest` + streaming `Sha256` hasher |
+| `sha512` | in-house SHA-512 (FIPS 180-4), one-shot `digest` + streaming `Sha512` hasher |
 
 ### 1.4 Compression / archive / cryptography (all in-house)
 
 | Module | Implementation |
 |---|---|
 | `lz4` | block / legacy / frame decode; LZ4 block / legacy / frame encode (frame: 64 KiB blocks + XXH32 header checksum) |
+| `lz4_stream` | streaming `FrameEncoder` / `FrameDecoder` (push-based, 64 KiB blocks, linked-block decode, decompression-bomb guard); wire-compatible with liblz4, cross-verified with python-lz4 |
 | `deflate` | inflate + gzip decode; fixed Huffman + LZ77 encode (gzip writer) |
 | `bzip2` | full decoder (BWT + MTF + Huffman) and encoder (RLE1 + BWT + MTF + RLE2 + Huffman), cross-verified against Python `bz2` |
 | `xz` | xz decode + encode (LZMA2 range encoder / LZ77 hash chain / full container, verified against Python `lzma`) |
@@ -67,6 +70,7 @@ The erofs reader implements kernel `zmap.c`-style compact indexing, big pcluster
 | `cpio` | newc 070701 / 070702 (CRC), boot ramdisk parse and rewrite |
 | `zip` | Central Directory parse, `payload.bin` extraction from OTA zip |
 | `rsa` | PKCS#1 v1.5 SHA-256 signature verification, X.509 SPKI / certificate DER parsing, multi-precision modular exponentiation |
+| `siphash` | SipHash-2-4 (`SipHasher24`, `hash_inode`) for fscrypt `IV_INO_LBLK_32`, API-compatible with the `siphasher` crate's key handling |
 
 ### 1.5 OTA payload operations (`src/image/payload.rs`)
 

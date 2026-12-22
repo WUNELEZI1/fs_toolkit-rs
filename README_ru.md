@@ -49,13 +49,15 @@ READ-часть erofs реализует компактный индекс в с
 | `bootimg` | boot / recovery v0–v4; распаковка / упаковка; пересжатие ramdisk через gzip / lz4-frame / lz4-legacy / xz / zstd / raw |
 | `vboot` | vendor_boot v3/v4; распаковка / упаковка (таблица vendor_ramdisk, bootconfig) |
 | `payload` | парсинг OTA `payload.bin` + извлечение разделов (REPLACE, ZERO/DISCARD, MOVE, SOURCE_COPY, BSDIFF / SOURCE_BSDIFF, PUFFDIFF) |
-| `sha256` | собственная реализация SHA-256 (FIPS 180-4) |
+| `sha256` | собственная SHA-256 (FIPS 180-4), `digest` + потоковый `Sha256` |
+| `sha512` | собственная SHA-512 (FIPS 180-4), `digest` + потоковый `Sha512` |
 
 ### 1.4 Сжатие / архивы / криптография (всё вручную)
 
 | Модуль | Реализация |
 |---|---|
 | `lz4` | block / legacy / frame — декодирование и кодирование (frame: блоки 64 КиБ + XXH32) |
+| `lz4_stream` | потоковые `FrameEncoder` / `FrameDecoder` (64 КиБ блоки, linked-block, защита от decompression bomb); совместим с liblz4 |
 | `deflate` | inflate + gzip; fixed Huffman + LZ77 (gzip-запись) |
 | `bzip2` | полный декодер (BWT + MTF + Huffman) и кодер (RLE1 + BWT + MTF + RLE2 + Huffman), двусторонняя проверка с Python `bz2` |
 | `xz` | декодирование + кодирование (LZMA2 range encoder / LZ77 hash chain / полный контейнер) |
@@ -65,6 +67,7 @@ READ-часть erofs реализует компактный индекс в с
 | `cpio` | newc 070701 / 070702 (CRC), парсинг и правка boot ramdisk |
 | `zip` | парсинг Central Directory, извлечение `payload.bin` из OTA zip |
 | `rsa` | проверка подписи PKCS#1 v1.5 SHA-256, парсинг X.509 SPKI / сертификатов DER, модульная экспоненция |
+| `siphash` | SipHash-2-4 (`SipHasher24`, `hash_inode`) для fscrypt `IV_INO_LBLK_32`, совместим с `siphasher` |
 
 ### 1.5 Операции OTA payload (`src/image/payload.rs`)
 

@@ -143,6 +143,9 @@ impl FsImage {
     }
 
     /// Read the whole filesystem into a Node tree (for rewrite/migration consumers).
+    ///
+    /// Note: this materialises every file's content in memory. For large partitions
+    /// prefer [`FsImage::for_each_file`], which reads content lazily per callback.
     pub fn read_nodes(&self, io: &mut dyn RandomRead) -> Result<Vec<Node>> {
         let entries = self.walk(io)?;
         let mut nodes = Vec::with_capacity(entries.len());
@@ -154,6 +157,48 @@ impl FsImage {
             nodes.push(Node { entry: e, content });
         }
         Ok(nodes)
+    }
+
+    /// Visit each regular file one at a time, reading its content lazily.
+    ///
+    /// This is the low-memory alternative to [`FsImage::read_nodes`] for large
+    /// partitions: the entry list itself is bounded by inode count, and file bytes
+    /// are only materialised when the callback calls `read`. Callers can stream a
+    /// file straight to a sink (hash it, extract it, patch it) without holding the
+    /// whole filesystem in memory. Returning `Err` from the callback stops the walk
+    /// and propagates the error.
+    ///
+    /// ```
+    /// # use fs_toolkit::api::{FsImage, FsKind};
+    /// # use fs_toolkit::io::{MemImage, RandomRead};
+    /// # fn demo(io: &mut MemImage<&[u8]>) -> fs_toolkit::Result<()> {
+    /// let img = FsImage::new(FsKind::Ext4);
+    /// let mut total = 0u64;
+    /// img.for_each_file(io, |entry, read| {
+    ///     if entry.size > 0 {
+    ///         total += read()?.len() as u64;
+    ///     }
+    ///     Ok(())
+    /// })?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn for_each_file<F>(&self, io: &mut dyn RandomRead, mut visit: F) -> Result<()>
+    where
+        F: FnMut(&Entry, &mut dyn FnMut() -> Result<Vec<u8>>) -> Result<()>,
+    {
+        let kind = self.kind;
+        with_reader(kind, io, |r| {
+            for e in r.walk()? {
+                if e.kind != EntryKind::File {
+                    continue;
+                }
+                let path = e.path.clone();
+                let mut reader = || r.read(&path);
+                visit(&e, &mut reader)?;
+            }
+            Ok(())
+        })
     }
 
     /// Apply an Overlay and rebuild the image into `out`.
@@ -519,6 +564,53 @@ mod tests {
             nodes.is_empty(),
             "deleting the image root must clear all nodes"
         );
+    }
+
+    #[test]
+    fn for_each_file_matches_read_nodes() {
+        const IMG: &[u8] = include_bytes!("../tests/fixtures/erofs-system-like.img");
+        let mut io = crate::io::MemImage::new(IMG);
+        let img = FsImage::new(FsKind::Erofs);
+
+        // Baseline: read_nodes materialises all content.
+        let nodes = img.read_nodes(&mut io).unwrap();
+        let mut expected: Vec<(String, Vec<u8>)> = nodes
+            .into_iter()
+            .filter(|n| n.entry.kind == EntryKind::File)
+            .map(|n| {
+                (
+                    n.entry.path,
+                    match n.content {
+                        Content::Inline(b) => b,
+                        _ => Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        expected.sort();
+
+        // Streaming: content is read lazily inside the callback.
+        let mut io2 = crate::io::MemImage::new(IMG);
+        let mut got: Vec<(String, Vec<u8>)> = Vec::new();
+        img.for_each_file(&mut io2, |entry, read| {
+            got.push((entry.path.clone(), read()?));
+            Ok(())
+        })
+        .unwrap();
+        got.sort();
+
+        assert_eq!(got, expected);
+        assert!(!got.is_empty(), "fixture should contain regular files");
+    }
+
+    #[test]
+    fn for_each_file_callback_error_propagates() {
+        const IMG: &[u8] = include_bytes!("../tests/fixtures/erofs-system-like.img");
+        let mut io = crate::io::MemImage::new(IMG);
+        let img = FsImage::new(FsKind::Erofs);
+        let res = img.for_each_file(&mut io, |_entry, _read| Err(Error::msg("stop early")));
+        assert!(res.is_err());
+        assert!(res.unwrap_err().message().contains("stop early"));
     }
 
     #[test]

@@ -30,3 +30,9 @@ pub use api::{AttrPatch, FsImage, FsKind, Overlay, OverlayStats};
 pub use error::{Error, Result};
 pub use io::{FileImage, MemImage, RandomRead};
 pub use traits::{Content, Entry, EntryKind, FsEraser, FsReader, FsWriter, Node};
+
+// Convenience re-exports for common hashing / crypto primitives used by
+// flashing tools. Full APIs remain available under their module paths.
+pub use crypto::siphash::{SipHasher24, hash_inode};
+pub use image::sha256::{Sha256, digest as sha256_digest};
+pub use image::sha512::{Sha512, digest as sha512_digest};
