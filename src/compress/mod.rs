@@ -9,6 +9,7 @@ pub(crate) mod bzip2enc;
 pub mod crc32c;
 pub mod deflate;
 pub mod lz4;
+pub mod lz4_stream;
 pub(crate) mod lzma;
 pub(crate) mod xxhash;
 pub mod zstd;
