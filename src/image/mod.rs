@@ -4,6 +4,7 @@ pub mod bootimg;
 pub mod gpt;
 pub mod payload;
 pub mod sha256;
+pub mod sha512;
 pub mod sparse;
 pub mod superimg;
 pub mod vboot;

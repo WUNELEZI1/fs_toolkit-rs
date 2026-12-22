@@ -90,69 +90,141 @@ fn small_sigma1(x: u32) -> u32 {
     rotr(x, 17) ^ rotr(x, 19) ^ (x >> 10)
 }
 
+const H0: [u32; 8] = [
+    0x6a09_e667,
+    0xbb67_ae85,
+    0x3c6e_f372,
+    0xa54f_f53a,
+    0x510e_527f,
+    0x9b05_688c,
+    0x1f83_d9ab,
+    0x5be0_cd19,
+];
+
+fn compress_block(h: &mut [u32; 8], chunk: &[u8]) {
+    debug_assert_eq!(chunk.len(), 64);
+    let mut w = [0u32; 64];
+    for (i, word) in w[..16].iter_mut().enumerate() {
+        *word = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    for i in 16..64 {
+        w[i] = w[i - 16]
+            .wrapping_add(small_sigma0(w[i - 15]))
+            .wrapping_add(w[i - 7])
+            .wrapping_add(small_sigma1(w[i - 2]));
+    }
+    let (mut a, mut b, mut c, mut d) = (h[0], h[1], h[2], h[3]);
+    let (mut e, mut f, mut g, mut hh) = (h[4], h[5], h[6], h[7]);
+    for i in 0..64 {
+        let t1 = hh
+            .wrapping_add(big_sigma1(e))
+            .wrapping_add(ch(e, f, g))
+            .wrapping_add(K[i])
+            .wrapping_add(w[i]);
+        let t2 = big_sigma0(a).wrapping_add(maj(a, b, c));
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e);
+    h[5] = h[5].wrapping_add(f);
+    h[6] = h[6].wrapping_add(g);
+    h[7] = h[7].wrapping_add(hh);
+}
+
+/// Streaming SHA-256 hasher (`new` -> `update` -> `finalize`).
+///
+/// Mirrors the ergonomics of `sha2::Sha256` so downstream code that needs
+/// incremental hashing (e.g. large-file checksums) can drop that dependency.
+#[derive(Clone)]
+pub struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
+    pub fn new() -> Self {
+        Self {
+            state: H0,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    /// Absorb more bytes. Can be called any number of times.
+    pub fn update(&mut self, mut input: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(input.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(input.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&input[..take]);
+            self.buf_len += take;
+            input = &input[take..];
+            if self.buf_len == 64 {
+                compress_block(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        while input.len() >= 64 {
+            compress_block(&mut self.state, &input[..64]);
+            input = &input[64..];
+        }
+        if !input.is_empty() {
+            self.buf[..input.len()].copy_from_slice(input);
+            self.buf_len = input.len();
+        }
+    }
+
+    /// Finish and return the 32-byte digest. The hasher can still be reused
+    /// afterwards (state is reset on the next `update`).
+    pub fn finalize(self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        // Build the final padded block(s): buffered bytes + 0x80 + zeros + 64-bit length.
+        let mut tail = [0u8; 128];
+        tail[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+        tail[self.buf_len] = 0x80;
+        let pad_len = if self.buf_len < 56 { 56 } else { 120 };
+        tail[pad_len..pad_len + 8].copy_from_slice(&bit_len.to_be_bytes());
+        let tail_bytes = pad_len + 8;
+        let mut state = self.state;
+        for chunk in tail[..tail_bytes].chunks_exact(64) {
+            compress_block(&mut state, chunk);
+        }
+        let mut out = [0u8; 32];
+        for (i, word) in state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    /// One-shot digest over any input.
+    pub fn digest(input: impl AsRef<[u8]>) -> [u8; 32] {
+        let mut h = Self::new();
+        h.update(input.as_ref());
+        h.finalize()
+    }
+}
+
 /// Compute the SHA-256 of input and return a 32-byte digest.
 pub fn digest(input: &[u8]) -> [u8; 32] {
-    let mut h: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    let mut data = input.to_vec();
-    data.push(0x80);
-    while data.len() % 64 != 56 {
-        data.push(0);
-    }
-    data.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut w = [0u32; 64];
-    for chunk in data.chunks_exact(64) {
-        for (i, word) in w[..16].iter_mut().enumerate() {
-            *word = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
-        }
-        for i in 16..64 {
-            w[i] = w[i - 16]
-                .wrapping_add(small_sigma0(w[i - 15]))
-                .wrapping_add(w[i - 7])
-                .wrapping_add(small_sigma1(w[i - 2]));
-        }
-        let (mut a, mut b, mut c, mut d) = (h[0], h[1], h[2], h[3]);
-        let (mut e, mut f, mut g, mut hh) = (h[4], h[5], h[6], h[7]);
-        for i in 0..64 {
-            let t1 = hh
-                .wrapping_add(big_sigma1(e))
-                .wrapping_add(ch(e, f, g))
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let t2 = big_sigma0(a).wrapping_add(maj(a, b, c));
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+    Sha256::digest(input)
 }
 
 #[cfg(test)]
@@ -169,6 +241,33 @@ mod tests {
             hex(&digest(b"abc")),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        // Multi-block input (1000 x 'a'), verified against hashlib.
+        assert_eq!(
+            hex(&digest(&[b'a'; 1000])),
+            "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
+        );
+    }
+
+    #[test]
+    fn sha256_streaming_matches_oneshot() {
+        let data: Vec<u8> = (0u8..=200).collect();
+        let one = digest(&data);
+        // chunked updates across block boundaries
+        let mut h = Sha256::new();
+        for chunk in data.chunks(7) {
+            h.update(chunk);
+        }
+        assert_eq!(h.finalize(), one);
+        // single update
+        let mut h2 = Sha256::new();
+        h2.update(&data);
+        assert_eq!(h2.finalize(), one);
+        // large input > 1 block
+        let big: Vec<u8> = std::iter::repeat_n(b'x', 1000).collect();
+        let mut h3 = Sha256::new();
+        h3.update(&big[..500]);
+        h3.update(&big[500..]);
+        assert_eq!(hex(&h3.finalize()), hex(&digest(&big)));
     }
 
     fn hex(b: &[u8]) -> String {
