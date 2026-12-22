@@ -203,6 +203,22 @@ impl FsImage {
     }
 }
 
+/// Named counts of an [`Overlay`]'s modification set, for audit logs and dry-run reports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OverlayStats {
+    pub puts: usize,
+    pub deletes: usize,
+    pub mkdirs: usize,
+    pub attrs: usize,
+}
+
+impl OverlayStats {
+    /// Total number of operations across all categories.
+    pub fn total(self) -> usize {
+        self.puts + self.deletes + self.mkdirs + self.attrs
+    }
+}
+
 /// The set of incremental modifications to an image.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Overlay {
@@ -242,6 +258,13 @@ impl Overlay {
         self
     }
 
+    /// Alias of [`Overlay::delete`], matching the `remove` terminology used in the
+    /// README and common filesystem APIs. Both names are kept so downstream tools
+    /// can use whichever reads more naturally.
+    pub fn remove(&mut self, path: impl Into<String>) -> &mut Self {
+        self.delete(path)
+    }
+
     /// Create a directory.
     pub fn mkdir(&mut self, path: impl Into<String>) -> &mut Self {
         self.mkdirs.insert(normalize(path.into()));
@@ -254,27 +277,41 @@ impl Overlay {
         self
     }
 
-    /// Read the current modification set (for debugging/auditing).
+    /// Read the current modification set as an unnamed tuple `(puts, deletes, mkdirs, attrs)`.
+    ///
+    /// Kept for backward compatibility. Prefer [`Overlay::stats`] for new code, which
+    /// returns named fields suitable for audit logs.
     pub fn summary(&self) -> (usize, usize, usize, usize) {
-        (
-            self.puts.len(),
-            self.deletes.len(),
-            self.mkdirs.len(),
-            self.attrs.len(),
-        )
+        let s = self.stats();
+        (s.puts, s.deletes, s.mkdirs, s.attrs)
+    }
+
+    /// Read the current modification set with named fields (for debugging/auditing).
+    pub fn stats(&self) -> OverlayStats {
+        OverlayStats {
+            puts: self.puts.len(),
+            deletes: self.deletes.len(),
+            mkdirs: self.mkdirs.len(),
+            attrs: self.attrs.len(),
+        }
     }
 
     /// Apply to the node tree.
     fn apply(&self, nodes: &mut Vec<Node>, total_size: u64) -> Result<()> {
         let _ = total_size; // reserved: capacity check can be added later
 
-        // 1) Delete: exact path + subtree
+        // 1) Delete: exact path + subtree. Compare as byte slices so the hot path
+        //    (every node × every delete entry) allocates nothing. An empty delete
+        //    target means the image root and removes the whole tree.
         nodes.retain(|n| {
-            let p = n.entry.path.as_str();
-            !self
-                .deletes
-                .iter()
-                .any(|d| p == d || p.starts_with(&format!("{d}/")))
+            let p = n.entry.path.as_bytes();
+            !self.deletes.iter().any(|d| {
+                if d.is_empty() {
+                    return true; // deleting "" clears the entire tree
+                }
+                let db = d.as_bytes();
+                p == db || (p.len() > db.len() && p.starts_with(db) && p[db.len()] == b'/')
+            })
         });
 
         // 2) Ensure parent directories for put/mkdir exist (auto-created, mode defaults to 0755)
@@ -432,6 +469,56 @@ mod tests {
         assert!(prop.entry.xattrs.contains_key("security.selinux"));
         assert!(!nodes.iter().any(|n| n.entry.path == "system/keep"));
         assert!(nodes.iter().any(|n| n.entry.path == "system/newdir"));
+    }
+
+    #[test]
+    fn overlay_remove_alias_and_stats() {
+        let mut ov = Overlay::new();
+        ov.put("system/build.prop", b"x".to_vec());
+        ov.remove("system/old"); // alias of delete
+        ov.mkdir("system/newdir");
+        ov.attr(
+            "system/build.prop",
+            AttrPatch {
+                mode: Some(0o600),
+                ..Default::default()
+            },
+        );
+
+        let s = ov.stats();
+        assert_eq!(s.puts, 1);
+        assert_eq!(s.deletes, 1);
+        assert_eq!(s.mkdirs, 1);
+        assert_eq!(s.attrs, 1);
+        assert_eq!(s.total(), 4);
+        // Legacy tuple form stays consistent.
+        assert_eq!(ov.summary(), (1, 1, 1, 1));
+
+        // remove() must actually delete (not just be a no-op alias).
+        let mut nodes = vec![
+            Node::file("system/old", b"gone".to_vec()),
+            Node::file("system/keep", b"here".to_vec()),
+        ];
+        let mut ov2 = Overlay::new();
+        ov2.remove("system/old");
+        ov2.apply(&mut nodes, 0).unwrap();
+        assert!(!nodes.iter().any(|n| n.entry.path == "system/old"));
+        assert!(nodes.iter().any(|n| n.entry.path == "system/keep"));
+    }
+
+    #[test]
+    fn overlay_delete_root_clears_tree() {
+        let mut nodes = vec![
+            Node::file("system/a", b"1".to_vec()),
+            Node::file("vendor/b", b"2".to_vec()),
+        ];
+        let mut ov = Overlay::new();
+        ov.delete("/"); // normalizes to "" (image root)
+        ov.apply(&mut nodes, 0).unwrap();
+        assert!(
+            nodes.is_empty(),
+            "deleting the image root must clear all nodes"
+        );
     }
 
     #[test]

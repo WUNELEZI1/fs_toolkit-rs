@@ -26,7 +26,7 @@ pub mod crypto;
 pub mod fs;
 pub mod image;
 
-pub use api::{AttrPatch, FsImage, FsKind, Overlay};
+pub use api::{AttrPatch, FsImage, FsKind, Overlay, OverlayStats};
 pub use error::{Error, Result};
 pub use io::{FileImage, MemImage, RandomRead};
 pub use traits::{Content, Entry, EntryKind, FsEraser, FsReader, FsWriter, Node};

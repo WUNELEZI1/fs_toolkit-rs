@@ -22,7 +22,7 @@ FsImage::detect(io)                        определить тип обра�
 FsImage::walk(io)                          обход дерева узлов
 FsImage::read(io, path)                    чтение файла
 FsImage::commit(io, overlay, total_size, out)   применить Overlay и пересобрать образ
-Overlay::put / remove / mkdir / attr       добавить / заменить / удалить / изменить атрибуты
+Overlay::put / delete(remove) / mkdir / attr   добавить / заменить / удалить / изменить атрибуты
 ```
 
 Перезапись работает по схеме **read-modify-rebuild**: все узлы читаются, применяется Overlay, затем образ собирается заново; неизменённые узлы сохраняются побайтово. Sparse-образы — это контейнеры, их нужно сначала развернуть. `commit` доступен для ext4, f2fs и erofs.

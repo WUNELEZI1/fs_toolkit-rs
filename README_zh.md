@@ -22,7 +22,7 @@ FsImage::detect(io)                        自动探测镜像类型（ext4 / f2f
 FsImage::walk(io)                          遍历节点树
 FsImage::read(io, path)                    读文件内容
 FsImage::commit(io, overlay, total_size, out)   应用 Overlay 并重建写回
-Overlay::put / remove / mkdir / attr       新增 / 替换 / 删除 / 改属性
+Overlay::put / delete(remove) / mkdir / attr  新增 / 替换 / 删除 / 改属性
 ```
 
 改写语义为 **read-modify-rebuild**：读出原镜像全部节点，应用 Overlay，再由写侧重建成新镜像；未改动节点原样保留。sparse 是容器，需先展开。ext4 / f2fs / erofs 三种文件系统均可 `commit`。

@@ -22,7 +22,7 @@ FsImage::detect(io)                        detect image type (ext4 / f2fs / erof
 FsImage::walk(io)                          walk the node tree
 FsImage::read(io, path)                    read a file
 FsImage::commit(io, overlay, total_size, out)   apply an Overlay and rebuild
-Overlay::put / remove / mkdir / attr       add / replace / remove / chmod
+Overlay::put / delete(remove) / mkdir / attr   add / replace / remove / chmod
 ```
 
 Rewrites follow **read-modify-rebuild**: read all nodes, apply the Overlay, then rebuild via the writer; untouched nodes are preserved byte-for-byte. Sparse images are containers and must be expanded first. `commit` is available for ext4, f2fs and erofs.

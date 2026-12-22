@@ -69,7 +69,15 @@ fn main() -> Result<(), fs_toolkit::Error> {
         //    Spec lines: PUT <path> <hex> | DELETE <path> | MKDIR <path>
         let spec = b"# dry-run only\nPUT system/build.prop 726f2e62696c643d6d6f646966696564\n";
         let overlay = overlay_from_bytes(spec)?;
-        println!("overlay ops: {:?}", overlay.summary());
+        let stats = overlay.stats();
+        println!(
+            "overlay ops: {} puts, {} deletes, {} mkdirs, {} attrs (total {})",
+            stats.puts,
+            stats.deletes,
+            stats.mkdirs,
+            stats.attrs,
+            stats.total()
+        );
         // let new_img = c.build_fs_image(fs_bytes, spec)?; // -> Vec<u8>, write to your partition
         let _ = overlay;
     }
