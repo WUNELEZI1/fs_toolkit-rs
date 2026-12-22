@@ -298,7 +298,18 @@ impl PartitionUpdate {
         let new_size = match field(&f, 7) {
             Some(pf) => {
                 let nf = pb_parse(&f_bytes(pf))?;
-                field(&nf, 2).map(f_varint).unwrap_or(0)
+                // `new_partition_info` size moved across manifest revisions: older
+                // manifests store it in sub-field 2, newer ones in sub-field 1.
+                // In newer payloads sub-field 2 is a bytes signature (wire type 2),
+                // so selecting purely by field number can read it as 0. Prefer the
+                // first sub-field (1 or 2) that is actually encoded as a varint.
+                [1u32, 2]
+                    .iter()
+                    .find_map(|&n| match field(&nf, n) {
+                        Some(f) if matches!(f.val, Field::Varint(_)) => Some(f_varint(f)),
+                        _ => None,
+                    })
+                    .unwrap_or(0)
             }
             None => 0,
         };
@@ -918,6 +929,50 @@ mod tests {
         assert_eq!(man.partitions[0].name, "system");
         assert_eq!(man.partitions[0].new_size, 4);
         assert_eq!(man.partitions[0].operations[0].ty, OpType::Replace);
+    }
+
+    /// Regression: `new_partition_info.size` lives in sub-field 1 on newer manifest
+    /// revisions and sub-field 2 on older ones. On newer payloads sub-field 2 carries
+    /// a bytes signature, so reading purely by field number yields 0. PartitionUpdate
+    /// must pick the first sub-field that is actually a varint.
+    #[test]
+    fn partition_update_new_size_across_revisions() {
+        // Newer revision: size in sub-field 1 (varint), sub-field 2 is a bytes signature.
+        let mut pinfo_new = vi(1, 4096);
+        pinfo_new.extend(ld(2, b"signature-bytes"));
+        let mut pu_new = ld(1, b"system");
+        pu_new.extend(ld(7, &pinfo_new));
+        let new = PartitionUpdate::parse(&pu_new).unwrap();
+        assert_eq!(
+            new.new_size, 4096,
+            "new revision: size must come from varint sub-field 1, not the bytes signature at 2"
+        );
+
+        // Older revision: size in sub-field 2 (varint), no sub-field 1.
+        let pinfo_old = vi(2, 2048);
+        let mut pu_old = ld(1, b"vendor");
+        pu_old.extend(ld(7, &pinfo_old));
+        let old = PartitionUpdate::parse(&pu_old).unwrap();
+        assert_eq!(
+            old.new_size, 2048,
+            "old revision: size must still come from varint sub-field 2"
+        );
+
+        // Both sub-fields varint: prefer field 1 (documented first-match order).
+        let mut pinfo_both = vi(1, 8192);
+        pinfo_both.extend(vi(2, 999));
+        let mut pu_both = ld(1, b"product");
+        pu_both.extend(ld(7, &pinfo_both));
+        let both = PartitionUpdate::parse(&pu_both).unwrap();
+        assert_eq!(both.new_size, 8192, "both varint: prefer sub-field 1");
+
+        // Neither sub-field is a varint: default 0, no panic.
+        let mut pinfo_none = ld(2, b"only-signature");
+        pinfo_none.extend(ld(1, b"name-bytes"));
+        let mut pu_none = ld(1, b"boot");
+        pu_none.extend(ld(7, &pinfo_none));
+        let none = PartitionUpdate::parse(&pu_none).unwrap();
+        assert_eq!(none.new_size, 0, "no varint sub-field: default to 0");
     }
 
     /// Construct a complete payload: version 2, with a REPLACE operation containing "DATA" in the blobs.
