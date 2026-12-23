@@ -1,38 +1,42 @@
 //! # FsToolkit-rs
 //!
-//! A fully in-house Android filesystem / image read-write-erase toolchain with zero third-party dependencies.
-//! Target platform: Windows x86_64, nightly + edition 2024; regression tests can also run on the host.
+//! A fully in-house Android filesystem / image read-write-erase toolchain with zero
+//! third-party dependencies.
 //!
-//! Positioning: a filesystem/image processing library that other projects can depend on directly. Its value lies in the public API, not in an executable.
+//! This crate is the **aggregation facade**: it re-exports the five focused crates
+//! so downstream projects can either depend on the whole toolkit or pick only what
+//! they need:
 //!
-//! Layers:
-//! - [`api`]: **high-level unified entry point** (detect/read/extract/modify/write back), the preferred choice for other projects.
-//! - [`error`] / [`io`] / [`traits`] / [`xattr`]: core abstractions (random-read IO, unified read/write/erase traits).
-//! - [`image`]: image layer (sparse / gpt / super lp_metadata / bootimg / vendor_boot / payload).
-//! - [`fs`]: filesystem layer (ext4 / f2fs / erofs).
-//! - [`compress`]: in-house compression (lz4 / DEFLATE / gzip / bzip2 / xz / zstd / xxhash; lz4 and gzip include the compression write side).
-//! - [`archive`]: archive layer (cpio newc, boot ramdisk parsing/modification; zip reading).
+//! - [`ft_core`] — core error, IO, traits and CRC-32
+//! - [`ft_crypto`] — hashing, signature verification, fscrypt policy
+//! - [`ft_archive`] — compression codecs and archives
+//! - [`ft_image`] — Android image formats
+//! - [`ft_fs`] — ext4 / f2fs / erofs filesystems
+//!
+//! Preferred entry points: [`api`] for high-level image operations and
+//! [`collection`] for the bytes-boundary facade used by flashing tools.
+
+pub use ft_archive;
+pub use ft_core;
+pub use ft_crypto;
+pub use ft_fs;
+pub use ft_image;
+
+// Preserve the original module paths for existing consumers.
+pub use ft_archive::{archive, compress};
+pub use ft_core::{crc32, error, io, traits, xattr};
+pub use ft_crypto::{crypto, sha256, sha512};
+pub use ft_fs::fs;
+pub use ft_image::image;
 
 pub mod api;
 pub mod collection;
-pub mod error;
-pub mod io;
-pub mod traits;
-pub mod xattr;
-
-pub mod archive;
-pub mod compress;
-pub mod crypto;
-pub mod fs;
-pub mod image;
 
 pub use api::{AttrPatch, FsImage, FsKind, Overlay, OverlayStats};
 pub use error::{Error, Result};
 pub use io::{FileImage, MemImage, RandomRead};
 pub use traits::{Content, Entry, EntryKind, FsEraser, FsReader, FsWriter, Node};
 
-// Convenience re-exports for common hashing / crypto primitives used by
-// flashing tools. Full APIs remain available under their module paths.
 pub use crypto::siphash::{SipHasher24, hash_inode};
-pub use image::sha256::{Sha256, digest as sha256_digest};
-pub use image::sha512::{Sha512, digest as sha512_digest};
+pub use sha256::{Sha256, digest as sha256_digest};
+pub use sha512::{Sha512, digest as sha512_digest};

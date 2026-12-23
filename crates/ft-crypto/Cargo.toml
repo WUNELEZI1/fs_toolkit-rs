@@ -1,0 +1,11 @@
+[package]
+name = "ft-crypto"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+description = "Zero-dependency hashing and cryptography for Android flashing tools"
+license = "MIT"
+repository = "https://github.com/WUNELEZI1/fs_toolkit-rs"
+
+[dependencies]
+ft-core = { path = "../ft-core" }

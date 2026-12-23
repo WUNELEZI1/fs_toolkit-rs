@@ -1,3 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/ft-core",
+    "crates/ft-crypto",
+    "crates/ft-archive",
+    "crates/ft-image",
+    "crates/ft-fs",
+]
+
 [package]
 name = "fs-toolkit"
 version = "0.1.0"
@@ -20,8 +31,12 @@ path = "src/lib.rs"
 name = "fstool"
 path = "src/cli/main.rs"
 
-# 全部能力自研：无任何第三方依赖。
 [dependencies]
+ft-core = { path = "crates/ft-core" }
+ft-crypto = { path = "crates/ft-crypto" }
+ft-archive = { path = "crates/ft-archive" }
+ft-image = { path = "crates/ft-image" }
+ft-fs = { path = "crates/ft-fs" }
 
 [profile.release]
 opt-level = "z"
@@ -30,7 +45,6 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
-# debug 优先速度 + 诊断
 [profile.dev]
 opt-level = 1
 debug = 2

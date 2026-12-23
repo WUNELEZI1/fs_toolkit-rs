@@ -5,3 +5,47 @@ version = 4
 [[package]]
 name = "fs-toolkit"
 version = "0.1.0"
+dependencies = [
+ "ft-archive",
+ "ft-core",
+ "ft-crypto",
+ "ft-fs",
+ "ft-image",
+]
+
+[[package]]
+name = "ft-archive"
+version = "0.1.0"
+dependencies = [
+ "ft-core",
+]
+
+[[package]]
+name = "ft-core"
+version = "0.1.0"
+
+[[package]]
+name = "ft-crypto"
+version = "0.1.0"
+dependencies = [
+ "ft-core",
+]
+
+[[package]]
+name = "ft-fs"
+version = "0.1.0"
+dependencies = [
+ "ft-archive",
+ "ft-core",
+ "ft-crypto",
+ "ft-image",
+]
+
+[[package]]
+name = "ft-image"
+version = "0.1.0"
+dependencies = [
+ "ft-archive",
+ "ft-core",
+ "ft-crypto",
+]
