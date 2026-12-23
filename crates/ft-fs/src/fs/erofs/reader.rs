@@ -1178,12 +1178,32 @@ impl FsReader for ErofsReader<'_> {
         Ok(out)
     }
     fn read(&mut self, path: &str) -> Result<Vec<u8>> {
-        let nid = self.resolve_nid(path)?;
-        let inode = self.read_inode(nid)?;
-        if inode.mode & 0xF000 == 0x4000 {
-            return Err(Error::msg(format!("is a directory: {path}")));
+        let mut cur = path.to_string();
+        for _ in 0..8 {
+            let nid = self.resolve_nid(&cur)?;
+            let inode = self.read_inode(nid)?;
+            let mode = inode.mode & 0xF000;
+            if mode == 0x4000 {
+                return Err(Error::msg(format!("is a directory: {cur}")));
+            }
+            if mode != 0xA000 {
+                return self.read_file_data(&inode);
+            }
+            // Symlink: resolve target relative to the link's parent directory.
+            let target = String::from_utf8(self.read_file_data(&inode)?)
+                .map_err(|_| Error::msg("erofs symlink target is not UTF-8"))?;
+            cur = if target.starts_with('/') {
+                target.trim_start_matches('/').to_string()
+            } else {
+                let parent = cur.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                if parent.is_empty() {
+                    target
+                } else {
+                    format!("{parent}/{target}")
+                }
+            };
         }
-        self.read_file_data(&inode)
+        Err(Error::msg(format!("erofs symlink loop: {path}")))
     }
     fn stat(&mut self, path: &str) -> Result<Entry> {
         let nid = self.resolve_nid(path)?;

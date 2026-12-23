@@ -63,6 +63,9 @@ fn cstr(b: &[u8]) -> String {
 
 /// Parse all TAR headers. Returns `(entries, total_bytes_consumed)`.
 pub fn parse(data: &[u8]) -> Result<(Vec<TarEntry>, usize)> {
+    if data.len() < BLOCK {
+        return Err(Error::msg("TAR shorter than one 512-byte header block"));
+    }
     let mut entries = Vec::new();
     let mut global_pax: BTreeMap<String, String> = BTreeMap::new();
     let mut next_pax: BTreeMap<String, String> = BTreeMap::new();

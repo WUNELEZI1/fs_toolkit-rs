@@ -424,7 +424,7 @@ impl FsCollection {
         match c {
             CompressionCodec::Lz4Frame => Ok(compress::lz4_frame_compress(bytes)),
             CompressionCodec::Gzip => Ok(compress::gzip_compress(bytes)),
-            CompressionCodec::Deflate => Ok(compress::deflate_compress(bytes)),
+            CompressionCodec::Deflate => Ok(zlib_wrap(bytes)),
             CompressionCodec::Xz => compress::xz_compress(bytes),
             CompressionCodec::Bzip2 => compress::bzip2_compress(bytes),
             CompressionCodec::Zstd => compress::zstd_compress(bytes),
@@ -576,6 +576,23 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
         out.push(((hi << 4) | lo) as u8);
     }
     Some(out)
+}
+
+/// Wrap raw DEFLATE in a zlib container (RFC 1950) so `decompress` can auto-detect it.
+fn zlib_wrap(data: &[u8]) -> Vec<u8> {
+    let raw = compress::deflate_compress(data);
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &x in data {
+        a = (a + x as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    let adler = (b << 16) | a;
+    let mut out = Vec::with_capacity(raw.len() + 6);
+    out.extend_from_slice(&[0x78, 0x9C]); // CMF=0x78, FLG=0x9C (FCHECK valid, default level)
+    out.extend_from_slice(&raw);
+    out.extend_from_slice(&adler.to_be_bytes());
+    out
 }
 
 #[cfg(test)]

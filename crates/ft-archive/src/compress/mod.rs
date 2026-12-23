@@ -35,6 +35,13 @@ pub use zstdenc::compress as zstd_compress;
 /// explicitly via the concrete codec's `*_decompress` function and check the magic; do not treat this function as "always decompresses".
 /// For example brotli (no decoder currently) passed here is returned as uncompressed data; the caller must guard against this.
 pub fn decompress_auto(data: &[u8]) -> ft_core::error::Result<Vec<u8>> {
+    // zlib (RFC 1950): CMF & 0x0F == 8 (DEFLATE), (CMF<<8|FLG) % 31 == 0.
+    if data.len() >= 6
+        && (data[0] & 0x0F) == 8
+        && (((data[0] as u16) << 8) | data[1] as u16).is_multiple_of(31)
+    {
+        return deflate_inflate(&data[2..data.len() - 4]);
+    }
     if data.len() >= 3 && &data[0..3] == b"BZh" {
         return bzip2_decompress(data);
     }
