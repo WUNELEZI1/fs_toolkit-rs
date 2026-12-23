@@ -4,5 +4,15 @@
 pub mod image;
 
 pub use image::{
-    BootHeader, GptEntry, LpMetadataSpec, Payload, SparseChunk, SparseError, SparseImage,
+    BootHeader, DeviceTree, GptEntry, LpMetadataSpec, Payload, SparseChunk, SparseError,
+    SparseImage,
 };
+
+/// Common imports for downstream consumers.
+pub mod prelude {
+    pub use crate::image::{
+        BootHeader, DeviceTree, GptEntry, LpMetadataSpec, Payload, SparseChunk, SparseError,
+        SparseImage, bootimg, dtb, gpt, payload, sparse, superimg, vboot,
+    };
+    pub use ft_core::prelude::*;
+}

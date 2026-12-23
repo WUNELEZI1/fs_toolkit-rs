@@ -31,12 +31,26 @@ pub use ft_image::image;
 
 pub mod api;
 pub mod collection;
+pub mod session;
 
 pub use api::{AttrPatch, FsImage, FsKind, Overlay, OverlayStats};
 pub use error::{Error, Result};
 pub use io::{FileImage, MemImage, RandomRead};
+pub use session::FsSession;
 pub use traits::{Content, Entry, EntryKind, FsEraser, FsReader, FsWriter, Node};
 
 pub use crypto::siphash::{SipHasher24, hash_inode};
 pub use sha256::{Sha256, digest as sha256_digest};
 pub use sha512::{Sha512, digest as sha512_digest};
+
+/// Aggregated prelude: everything commonly needed by flashing tools.
+pub mod prelude {
+    pub use crate::{
+        FsImage, FsKind, FsSession, Overlay, OverlayStats, api, collection,
+        collection::FsCollection, session,
+    };
+    pub use ft_archive::prelude::*;
+    pub use ft_crypto::prelude::*;
+    pub use ft_fs::prelude::*;
+    pub use ft_image::prelude::*;
+}

@@ -1,6 +1,7 @@
 //! Image layer: sparse / gpt / super (lp_metadata) / bootimg.
 
 pub mod bootimg;
+pub mod dtb;
 pub mod gpt;
 pub mod payload;
 pub mod sparse;
@@ -11,6 +12,7 @@ pub use bootimg::{
     BootHeader, PART_NAMES as BOOT_PART_NAMES, Part as BootPart, Version as BootVersion,
     open as bootimg_open, repack as bootimg_repack, unpack as bootimg_unpack,
 };
+pub use dtb::{DeviceTree, DtNode, DtProperty};
 pub use ft_core::crc32::Crc32;
 pub use gpt::{GUID_EFI, GUID_LINUX_FS, GptEntry, GptTable};
 pub use payload::{

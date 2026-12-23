@@ -3,6 +3,7 @@
 pub mod erofs;
 pub mod ext4;
 pub mod f2fs;
+pub mod fat;
 
 pub use erofs::ErofsReader;
 pub use ext4::{Ext4Reader, Ext4Writer};

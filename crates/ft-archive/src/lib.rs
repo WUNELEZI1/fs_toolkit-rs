@@ -4,4 +4,16 @@
 pub mod archive;
 pub mod compress;
 
+pub use archive::{cpio, tar, zip};
 pub use compress::decompress_auto;
+
+/// Common imports for downstream consumers.
+pub mod prelude {
+    pub use crate::{
+        archive::{cpio, tar, zip},
+        compress,
+        compress::lz4_stream::{FrameDecoder, FrameEncoder},
+        decompress_auto,
+    };
+    pub use ft_core::prelude::*;
+}

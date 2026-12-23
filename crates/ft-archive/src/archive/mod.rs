@@ -1,6 +1,7 @@
 //! Archive layer: cpio newc (boot/recovery ramdisk), ZIP (OTA payload container).
 
 pub mod cpio;
+pub mod tar;
 pub mod zip;
 
 pub use cpio::{
