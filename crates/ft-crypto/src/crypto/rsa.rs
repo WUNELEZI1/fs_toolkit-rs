@@ -133,25 +133,40 @@ fn mod_reduce(product: &[u32], n: &[u32]) -> Vec<u32> {
     rem
 }
 
-/// modular exponentiation: base^exp mod n (binary square-and-multiply, high bits to low).
+/// Modular exponentiation: base^exp mod n, high bits to low.
+///
+/// Uses a constant-time Montgomery ladder: every bit performs the same fixed
+/// sequence of two squarings and one multiplication, with the outputs selected
+/// via branchless masks. No branch or memory-access pattern depends on the
+/// exponent bits.
 fn mod_pow(base: &[u32], exp: &[u32], n: &[u32]) -> Result<Vec<u32>> {
     if n.is_empty() || n[0] & 1 == 0 {
         return Err(Error::msg("RSA modulus invalid"));
     }
-    let mut result = from_be(&[1u8]);
+    let mut r0 = from_be(&[1u8]);
+    let mut r1 = base.to_vec();
     let bits = exp.len() * 32 - exp.last().copied().unwrap_or(0).leading_zeros() as usize;
     if bits == 0 {
-        return Ok(result);
+        return Ok(r0);
     }
     for i in (0..bits).rev() {
-        let sq = mul_big(&result, &result);
-        result = mod_reduce(&sq, n);
-        if (exp[i / 32] >> (i % 32)) & 1 != 0 {
-            let m = mul_big(&result, base);
-            result = mod_reduce(&m, n);
-        }
+        let bit = (exp[i / 32] >> (i % 32)) & 1 != 0;
+        let sq0 = mod_reduce(&mul_big(&r0, &r0), n);
+        let sq1 = mod_reduce(&mul_big(&r1, &r1), n);
+        let prod = mod_reduce(&mul_big(&r0, &r1), n);
+        let next0 = ct_select_vec(bit, &prod, &sq0);
+        let next1 = ct_select_vec(bit, &sq1, &prod);
+        r0 = next0;
+        r1 = next1;
     }
-    Ok(result)
+    Ok(r0)
+}
+
+#[inline]
+fn ct_select_vec(cond: bool, a: &[u32], b: &[u32]) -> Vec<u32> {
+    (0..a.len())
+        .map(|i| ft_core::ct_select_u32(cond, a[i], b.get(i).copied().unwrap_or(0)))
+        .collect()
 }
 
 // ---- X.509 SubjectPublicKeyInfo DER parsing --------------------------------
@@ -318,25 +333,50 @@ pub fn verify_pkcs1_sha256(
     let em = to_be(&m, n_bytes);
 
     // EM = 0x00 0x01 0xFF.. 0x00 || DigestInfo
-    if em[0] != 0x00 || em[1] != 0x01 {
-        return Err(Error::msg("PKCS#1 v1.5 block header error"));
+    // Validate in constant time with respect to the recovered message `em`:
+    // accumulate all mismatch bits instead of short-circuiting, so no timing
+    // oracle leaks how much of the padding / DigestInfo / digest matched.
+    let di_len = SHA256_DIGEST_INFO_PREFIX.len() + 32;
+    if em.len() < 2 + 8 + 1 + di_len {
+        return Err(Error::msg("PKCS#1 v1.5 encoding too short"));
     }
-    let mut i = 2;
-    while i < em.len() && em[i] == 0xFF {
-        i += 1;
+    let mut bad = 0usize;
+    bad |= em[0] as usize;
+    bad |= (em[1] ^ 0x01) as usize;
+    // Locate the 0x00 separator after the 0xFF run without early exit.
+    let mut sep = 0usize;
+    let mut seen_sep = 0u8;
+    for (i, &byte) in em.iter().enumerate().skip(2) {
+        let is_ff = ft_core::ct_eq(&[byte], &[0xFF]) as u8;
+        let is_zero = ft_core::ct_eq(&[byte], &[0x00]) as u8;
+        let active = 1u8 ^ seen_sep;
+        bad |= (active & !(is_ff | is_zero)) as usize; // only 0xFF then 0x00
+        let zero_here = active & is_zero;
+        sep = ft_core::ct_select_u32(zero_here != 0, i as u32, sep as u32) as usize;
+        seen_sep |= zero_here;
     }
-    if i < 2 || i >= em.len() || em[i] != 0x00 {
-        return Err(Error::msg("PKCS#1 v1.5 separator error"));
+    bad |= (1u8 ^ seen_sep) as usize; // separator must exist
+    // DigestInfo must start right after the separator and fill the rest of EM.
+    bad |= (sep + 1 + di_len) ^ em.len();
+    if sep + 1 + di_len <= em.len() {
+        let di = &em[sep + 1..sep + 1 + di_len];
+        let hash = sha256(message);
+        let mut di_bad = 0usize;
+        for (&a, &b) in di.iter().zip(SHA256_DIGEST_INFO_PREFIX.iter()) {
+            di_bad |= (a ^ b) as usize;
+        }
+        for (&a, &b) in di[SHA256_DIGEST_INFO_PREFIX.len()..]
+            .iter()
+            .zip(hash.iter())
+        {
+            di_bad |= (a ^ b) as usize;
+        }
+        bad |= di_bad;
+    } else {
+        bad |= 1;
     }
-    let di = &em[i + 1..];
-    if di.len() != SHA256_DIGEST_INFO_PREFIX.len() + 32
-        || &di[..SHA256_DIGEST_INFO_PREFIX.len()] != SHA256_DIGEST_INFO_PREFIX
-    {
-        return Err(Error::msg("PKCS#1 v1.5 DigestInfo error (not SHA-256)"));
-    }
-    let hash = sha256(message);
-    if di[SHA256_DIGEST_INFO_PREFIX.len()..] != hash[..] {
-        return Err(Error::msg("RSA signature digest mismatch"));
+    if bad != 0 {
+        return Err(Error::msg("RSA PKCS#1 v1.5 SHA-256 verification failed"));
     }
     Ok(())
 }
