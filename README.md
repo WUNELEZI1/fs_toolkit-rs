@@ -8,9 +8,9 @@ A zero-dependency, fully in-house Rust toolchain for Android filesystem and imag
 
 English · [简体中文](README_zh.md) · [Русский](README_ru.md)
 
-- **Role**: a library crate (`fs-toolkit`) intended to be depended on by other Rust projects; the public API is the product. The `fstool` CLI exists only as a regression harness, not for installation or distribution.
-- **Platform**: Windows x86_64 (nightly / edition 2024 / Rust 1.87+); host-side regression tests also run.
-- **Dependencies**: `[dependencies]` is empty — compression, cryptography, archives and filesystems are all implemented from scratch.
+- **Role**: a Cargo workspace of 5 focused crates plus the `fs-toolkit` aggregation facade. Downstream projects can depend on the whole toolkit or pick only the layers they need. The `fstool` CLI exists only as a regression harness.
+- **Platform**: Windows x86_64 and host targets (edition 2024 / Rust 1.87+).
+- **Dependencies**: zero third-party dependencies — compression, cryptography, archives and filesystems are all implemented from scratch; the workspace crates depend only on each other via local paths.
 - **License**: MIT, see [LICENSE](LICENSE).
 
 ## 1. Capability matrix

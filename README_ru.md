@@ -15,6 +15,17 @@
 
 ## 1. Возможности
 
+### Workspace
+
+| crate | Назначение |
+|---|---|
+| `ft-core` | ошибки, IO, traits, CRC-32, константное время, `SecretBuf` |
+| `ft-crypto` | SHA-256/512, HMAC, HKDF, PBKDF2, SipHash-2-4, AES, RSA, fscrypt |
+| `ft-archive` | LZ4 (включая потоковый), DEFLATE/gzip/zlib, bzip2, xz, zstd, cpio, tar, zip |
+| `ft-image` | sparse, GPT, super/LP, bootimg, vendor_boot, payload, DTB |
+| `ft-fs` | ext4, f2fs, erofs, FAT12/16/32 |
+| `fs-toolkit` | агрегирующий фасад: `api`, `collection`, `session`, `prelude` |
+
 ### 1.1 API высокого уровня (`src/api.rs`, рекомендуемая точка входа)
 
 ```

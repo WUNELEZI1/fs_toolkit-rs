@@ -8,12 +8,25 @@
 
 [English](README.md) · 简体中文 · [Русский](README_ru.md)
 
-- **定位**：可被其他 Rust 项目直接依赖的库 crate（`fs-toolkit`），价值在公开 API；`fstool` CLI 仅作回归验证入口，不安装、不分发。
+- **定位**：由 5 个专注 crate 组成的 Cargo workspace，外加 `fs-toolkit` 聚合门面；下游可整体依赖，也可按需只取所需层。`fstool` CLI 仅作回归验证入口。
 - **平台**：Windows x86_64（nightly / edition 2024 / Rust 1.87+），亦可 host 侧跑回归测试。
-- **依赖**：`[dependencies]` 为空；压缩、加密、归档、文件系统全部自研。
+- **依赖**：零第三方依赖；压缩、加密、归档、文件系统全部自研，workspace 内部仅本地路径互依。
 - **许可证**：MIT，见 [LICENSE](LICENSE)。
 
 ## 1. 能力矩阵
+
+### Workspace 结构
+
+| crate | 职责 |
+|---|---|
+| `ft-core` | 错误、随机读 IO、traits、CRC-32、常数时间原语、`SecretBuf` |
+| `ft-crypto` | SHA-256/512、HMAC、HKDF、PBKDF2、SipHash-2-4、常数时间 AES、RSA、fscrypt policy |
+| `ft-archive` | LZ4（含流式 frame）、DEFLATE/gzip/zlib、bzip2、xz、zstd、cpio、tar、zip |
+| `ft-image` | sparse、GPT、super/LP、bootimg、vendor_boot、OTA payload、DTB |
+| `ft-fs` | ext4、f2fs、erofs、FAT12/16/32 |
+| `fs-toolkit` | 聚合门面：`api`、`collection`、`session`、`prelude` 与重导出 |
+
+每个 crate 均提供 `prelude` 模块；大分区场景推荐 `FsSession`（打开 / 遍历 / 安全提取 / 改写写回）。
 
 ### 1.1 高层 API（`src/api.rs`，其他项目首选）
 
