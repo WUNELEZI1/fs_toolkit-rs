@@ -11,7 +11,7 @@
 //! file contents: plain/inline fully supported; legacy compression (LZ4) decompressed per cluster;
 //! modern compression (layout 3 / compact index) supports HEAD1/PLAIN + deflate/lz4,
 //! single pcluster (including big_pcluster), verified against real mkfs.erofs -zdeflate images.
-//! limitations: packed inode / fragment / interlaced, extent index (EXTENTS) report clear errors.
+//! limitations: SHIFTED / INTERLACED pcluster compression and multi-device chunk maps report clear errors.
 //! Zero-dependency, random access, no whole-image load.
 
 use std::collections::BTreeMap;
@@ -25,6 +25,10 @@ use ft_core::traits::{Entry, EntryKind, FsReader};
 type DirEntry = (String, Vec<u8>, u64, u8);
 
 const EROFS_MAGIC: u32 = 0xE0F5_E1E2;
+/// Z_EROFS_ADVISE_EXTENTS: extent metadata for COMPRESSED_FULL inodes.
+const Z_EROFS_ADVISE_EXTENTS: u16 = 0x0001;
+const Z_EROFS_EXTENT_PLEN_PARTIAL: u32 = 1 << 27;
+const Z_EROFS_EXTENT_PLEN_MASK: u32 = (1 << 21) - 1;
 const SUPER_OFFSET: u64 = 1024;
 
 #[derive(Debug, Clone)]
@@ -346,7 +350,12 @@ impl<'a> ErofsReader<'a> {
                     ));
                 }
                 if self.sb.feature_incompat & 0x1 != 0 {
-                    self.read_compressed_full_index(inode, size)
+                    let (advise, _, _) = self.z_map_header(inode)?;
+                    if advise & Z_EROFS_ADVISE_EXTENTS != 0 {
+                        self.read_compressed_extents(inode, size, advise)
+                    } else {
+                        self.read_compressed_full_index(inode, size)
+                    }
                 } else {
                     self.read_compressed_legacy(inode, size)
                 }
@@ -835,9 +844,162 @@ impl<'a> ErofsReader<'a> {
     ///
     /// The index is a fixed-length 8B `z_erofs_lcluster_index`, start =
     /// `round_up(inode_end, 8) + 8(map_header) + 8`, i.e. +8 after the map_header.
+    /// Decode one extent into the corresponding logical cluster range of `out`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_extent(
+        &mut self,
+        out: &mut [u8],
+        lcluster_size: usize,
+        lstart: u64,
+        pstart: u64,
+        plen: u32,
+        alg: u8,
+        partial: bool,
+    ) -> Result<()> {
+        let ls = lstart as usize;
+        if ls >= out.len() {
+            return Ok(());
+        }
+        let lend = (ls + lcluster_size).min(out.len());
+        let count = lend - ls;
+        let nblocks = (plen as usize).div_ceil(self.sb.block_size as usize);
+        if partial || alg > 3 {
+            let blk = self.read_block(pstart)?;
+            let take = count.min(blk.len());
+            out[ls..ls + take].copy_from_slice(&blk[..take]);
+            return Ok(());
+        }
+        let dec = self.z_decompress_cluster(pstart as u32, nblocks as u64, alg)?;
+        let take = count.min(dec.len());
+        out[ls..ls + take].copy_from_slice(&dec[..take]);
+        Ok(())
+    }
+
     /// HEAD record: di_advise(type), di_clusterofs, di_u.blkaddr;
     /// the first NONHEAD following it, if d0 carries CBLKCNT(bit11), its low 11 bits are the pcluster's compressed block count.
     /// With a single pcluster (HEAD1 + NONHEAD chain), one decompression of HEAD's pblk covers the whole file.
+    /// COMPRESSED_FULL with Z_EROFS_ADVISE_EXTENTS: extent metadata after the map header.
+    /// Mirrors kernel `z_erofs_map_blocks_ext()` (erofs_fs.h / zmap.c).
+    fn read_compressed_extents(
+        &mut self,
+        inode: &Inode,
+        size: usize,
+        advise: u16,
+    ) -> Result<Vec<u8>> {
+        const EROFS_NULL_ADDR: u64 = u64::MAX;
+        let recsz = 4usize << (((advise >> 1) & 3) as usize);
+        let per_block = self.sb.block_size / 32;
+        let ino_off = self.sb.meta_blkaddr * self.sb.block_size
+            + (inode.nid / per_block) * self.sb.block_size
+            + (inode.nid % per_block) * 32;
+        let header_end =
+            ino_off + self.inode_ondisk_size(inode) as u64 + self.inline_xattr_bytes(inode) as u64;
+        let map_end = (header_end + 7) & !7;
+        let h = self.io.read_at(map_end, 8)?;
+        if h.len() < 8 {
+            return Err(Error::msg("erofs extent: map header short read"));
+        }
+        if h[7] & 0x80 != 0 {
+            return Err(Error::msg("erofs extent: packed inode not supported"));
+        }
+        let extents = u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as u64
+            | ((u16::from_le_bytes([h[6], h[7]]) as u64) << 32);
+        let lclusterbits = self.sb.blkszbits as u32 + (h[7] & 0xF) as u32;
+        let lcluster_size = 1usize << lclusterbits;
+        let mut pos = (map_end + 8 + recsz as u64 - 1) & !(recsz as u64 - 1);
+        let mut out = vec![0u8; size];
+
+        let decode = |raw: &[u8], compressed: bool| -> Result<(u64, u64, u32, u8, bool)> {
+            let plen_raw = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+            let plen = plen_raw & Z_EROFS_EXTENT_PLEN_MASK;
+            let partial = plen_raw & Z_EROFS_EXTENT_PLEN_PARTIAL != 0;
+            let fmt = plen_raw >> 28;
+            if fmt == 0 {
+                return Err(Error::msg(
+                    "erofs extent: SHIFTED/INTERLACED pcluster not supported",
+                ));
+            }
+            let alg = (fmt - 1) as u8;
+            if alg > 3 {
+                return Err(Error::msg(format!("erofs extent: unknown algorithm {alg}")));
+            }
+            let pstart = if raw.len() >= 8 {
+                let lo = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as u64;
+                if raw.len() >= 12 {
+                    let hi = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as u64;
+                    lo | (hi << 32)
+                } else {
+                    lo
+                }
+            } else {
+                0
+            };
+            let lstart = if compressed && raw.len() >= 16 {
+                let lo = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as u64;
+                if raw.len() >= 20 {
+                    let hi = u32::from_le_bytes(raw[16..20].try_into().unwrap()) as u64;
+                    lo | (hi << 32)
+                } else {
+                    lo
+                }
+            } else {
+                0
+            };
+            Ok((lstart, pstart, plen, alg, partial))
+        };
+
+        if recsz <= 8 {
+            let mut pa = EROFS_NULL_ADDR;
+            if recsz <= 4 {
+                let d = self.io.read_at(pos, 8)?;
+                if d.len() < 8 {
+                    return Err(Error::msg("erofs extent: first pa short read"));
+                }
+                pa = u64::from_le_bytes(d[..8].try_into().unwrap());
+                pos += 8;
+            }
+            let n = size.div_ceil(lcluster_size).max(1);
+            for i in 0..n {
+                let raw = self.io.read_at(pos, recsz as u64)?;
+                if raw.len() < recsz {
+                    return Err(Error::msg("erofs extent: index short read"));
+                }
+                pos += recsz as u64;
+                let (_, pstart, plen, alg, partial) = decode(&raw, false)?;
+                let actual_pa = if pa != EROFS_NULL_ADDR {
+                    let v = pa;
+                    pa += (plen & Z_EROFS_EXTENT_PLEN_MASK) as u64;
+                    v
+                } else {
+                    pstart
+                };
+                self.emit_extent(
+                    &mut out,
+                    lcluster_size,
+                    (i * lcluster_size) as u64,
+                    actual_pa,
+                    plen,
+                    alg,
+                    partial,
+                )?;
+            }
+        } else {
+            for _ in 0..extents {
+                let raw = self.io.read_at(pos, recsz as u64)?;
+                if raw.len() < recsz {
+                    return Err(Error::msg("erofs extent: record short read"));
+                }
+                pos += recsz as u64;
+                let (lstart, pstart, plen, alg, partial) = decode(&raw, true)?;
+                self.emit_extent(&mut out, lcluster_size, lstart, pstart, plen, alg, partial)?;
+                if lstart as usize >= size {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn read_compressed_full_index(&mut self, inode: &Inode, size: usize) -> Result<Vec<u8>> {
         let (_advise, lclusterbits, alg_idx) = self.z_map_header(inode)?;
         if lclusterbits > 14 {
@@ -1278,5 +1440,55 @@ mod tests {
         img[1024..1028].copy_from_slice(&0x1234u32.to_le_bytes());
         let mut mem = MemImage::new(&img);
         assert!(ErofsReader::open(&mut mem).is_err());
+    }
+
+    /// Synthetic COMPRESSED_FULL + Z_EROFS_ADVISE_EXTENTS image (recsz=16, deflate).
+    #[test]
+    fn erofs_extent_metadata_read() {
+        let bs = 4096usize;
+        let mut img = vec![0u8; bs * 6];
+        // superblock @1024
+        img[1024..1028].copy_from_slice(&EROFS_MAGIC.to_le_bytes());
+        img[1024 + 12] = 12; // blkszbits
+        img[1024 + 14..1024 + 16].copy_from_slice(&0u16.to_le_bytes()); // root_nid=0
+        img[1024 + 16..1024 + 24].copy_from_slice(&2u64.to_le_bytes()); // inos=2
+        img[1024 + 40..1024 + 44].copy_from_slice(&1u32.to_le_bytes()); // meta_blkaddr=1
+        img[1024 + 0x50..1024 + 0x54].copy_from_slice(&0x1u32.to_le_bytes()); // feature_incompat bit0
+        img[1024 + 0x54..1024 + 0x56].copy_from_slice(&(1u16 << 2).to_le_bytes()); // available_compr_algs=deflate
+        // root inode @ block1: plain dir
+        let base = bs;
+        img[base..base + 2].copy_from_slice(&0u16.to_le_bytes());
+        img[base + 4..base + 6].copy_from_slice(&0x4000u16.to_le_bytes());
+        img[base + 8..base + 12].copy_from_slice(&12u32.to_le_bytes());
+        img[base + 16..base + 20].copy_from_slice(&2u32.to_le_bytes());
+        // dirent @ block2
+        let db = bs * 2;
+        img[db..db + 8].copy_from_slice(&1u64.to_le_bytes());
+        img[db + 8..db + 10].copy_from_slice(&12u16.to_le_bytes());
+        img[db + 10] = 1;
+        img[db + 12..db + 18].copy_from_slice(b"a.txt\0");
+        // inode nid=1 @ block1+32: version=1 (extended 64B), datalayout=1 (COMPRESSED_FULL)
+        let ib = bs + 32;
+        img[ib..ib + 2].copy_from_slice(&3u16.to_le_bytes());
+        img[ib + 4..ib + 6].copy_from_slice(&0x8000u16.to_le_bytes());
+        img[ib + 8..ib + 12].copy_from_slice(&5u32.to_le_bytes()); // size=5
+        // map_header @ align8(ib+64)
+        let mh = (ib + 64 + 7) & !7;
+        img[mh..mh + 4].copy_from_slice(&1u32.to_le_bytes()); // h_extents_lo = 1
+        let advise = Z_EROFS_ADVISE_EXTENTS | (2 << 1); // EXTENTS + recsz=16
+        img[mh + 4..mh + 6].copy_from_slice(&advise.to_le_bytes());
+        img[mh + 7] = 0; // lclusterbits = blkszbits
+        // extent record @ align16(mh+8), recsz=16
+        let ep = (mh + 8 + 15) & !15;
+        let plen = (3u32 << 28) | 4096; // fmt=3 -> alg=2 (deflate), plen=4096
+        img[ep..ep + 4].copy_from_slice(&plen.to_le_bytes());
+        img[ep + 4..ep + 8].copy_from_slice(&3u32.to_le_bytes()); // pstart_lo = block 3
+        // physical block 3: raw deflate of "HELLO"
+        let comp = ft_archive::compress::deflate::deflate_compress(b"HELLO");
+        img[bs * 3..bs * 3 + comp.len()].copy_from_slice(&comp);
+
+        let mut mem = MemImage::new(&img);
+        let mut r = ErofsReader::open(&mut mem).expect("open erofs extent image");
+        assert_eq!(r.read("a.txt").unwrap(), b"HELLO");
     }
 }

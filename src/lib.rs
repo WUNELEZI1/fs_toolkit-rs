@@ -34,6 +34,7 @@ pub mod collection;
 pub mod session;
 
 pub use api::{AttrPatch, FsImage, FsKind, Overlay, OverlayStats};
+pub use collection::FsCollection;
 pub use error::{Error, Result};
 pub use io::{FileImage, MemImage, RandomRead};
 pub use session::FsSession;

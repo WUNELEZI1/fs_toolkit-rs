@@ -91,7 +91,9 @@ READ-часть erofs реализует компактный индекс в с
 | MOVE (2) / SOURCE_COPY (4) | ✅ | нужен `--old`; MOVE внутри раздела, SOURCE_COPY между разделами |
 | BSDIFF (5) / SOURCE_BSDIFF (6) | ✅ | BSDIFF40, три блока ctrl/diff/extra |
 | PUFFDIFF | ✅ | структура BSDIFF40 + raw DEFLATE |
-| BROTLI_BSDIFF / ZUCCHINI / LZ4DIFF_* | ❌ | нужны внешние декодеры; явная ошибка вместо тихой порчи данных |
+| BROTLI_BSDIFF (10) | ✅ | BSDF2, потоки bzip2/brotli/без сжатия |
+| ZUCCHINI (11) | ✅* | brotli + Ensemble Patch (NoOp-элементы); ссылочные дельты отклоняются |
+| LZ4DIFF_* (12/13) | ✅* | LZ4-блоки + BSDIFF/PUFFDIFF; блоки с sha256/postfix отклоняются |
 
 ## 2. CLI `fstool`
 
@@ -143,9 +145,10 @@ Xattr политики fscrypt называется `c` и имеет индек
 
 ## 4. Известные ограничения (явный отказ, а не тихая порча)
 
-- Патч-операции, требующие внешних декодеров: BROTLI_BSDIFF / ZUCCHINI / LZ4DIFF_*
-- Компоновка erofs extent index (EXTENTS)
-- bzip2 randomized, xz-фильтры кроме LZMA2, многотомные ZIP и другие методы сжатия, sparse minor > 1
+- Ссылочные дельты Zucchini для исполняемых файлов (NoOp-элементы поддерживаются)
+- Блоки LZ4DIFF с sha256_hash / postfix_bspatch (требуется точный вывод liblz4 HC)
+- erofs SHIFTED / INTERLACED, многодульные chunk-карты
+- bzip2 randomized, многотомные ZIP / Deflate64, sparse minor > 1, кодирование Brotli
 
 Принцип: **явная ошибка лучше тихого получения неверных данных**.
 

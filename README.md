@@ -51,7 +51,9 @@ The erofs reader implements kernel `zmap.c`-style compact indexing, big pcluster
 | `superimg` | super dynamic partitions + `lp_metadata` parse and writer (logical partition table) |
 | `bootimg` | boot / recovery v0–v4 full header; unpack / repack (kernel/ramdisk/second/dtb/dtbo/signature + manifest); ramdisk recompression via gzip / lz4-frame / lz4-legacy / xz / zstd / raw |
 | `vboot` | vendor_boot v3/v4 parse; unpack / repack (vendor_ramdisk table, bootconfig) |
-| `payload` | OTA `payload.bin` parse + full/incremental partition extraction (REPLACE family, ZERO/DISCARD, MOVE, SOURCE_COPY, BSDIFF / SOURCE_BSDIFF, PUFFDIFF) |
+| `zucchini` | Zucchini Ensemble Patch 1.0 reader/applier (NoOp elements: CRC32, equivalences, extra_data, raw_deltas) |
+| `lz4diff` | LZ4DIFF patch reader/applier (block tables, BSDIFF/PUFFDIFF inner patch, LZ4 block recompression) |
+| `payload` | OTA `payload.bin` parse + full/incremental partition extraction (REPLACE family, ZERO/DISCARD, MOVE, SOURCE_COPY, BSDIFF / SOURCE_BSDIFF, BROTLI_BSDIFF (BSDF2), PUFFDIFF, ZUCCHINI, LZ4DIFF_BSDIFF / LZ4DIFF_PUFFDIFF) |
 | `sha256` | in-house SHA-256 (FIPS 180-4), one-shot `digest` + streaming `Sha256` hasher |
 | `sha512` | in-house SHA-512 (FIPS 180-4), one-shot `digest` + streaming `Sha512` hasher |
 
@@ -63,11 +65,12 @@ The erofs reader implements kernel `zmap.c`-style compact indexing, big pcluster
 | `lz4_stream` | streaming `FrameEncoder` / `FrameDecoder` (push-based, 64 KiB blocks, linked-block decode, decompression-bomb guard); wire-compatible with liblz4, cross-verified with python-lz4 |
 | `deflate` | inflate + gzip decode; fixed Huffman + LZ77 encode (gzip writer) |
 | `bzip2` | full decoder (BWT + MTF + Huffman) and encoder (RLE1 + BWT + MTF + RLE2 + Huffman), cross-verified against Python `bz2` |
-| `xz` | xz decode + encode (LZMA2 range encoder / LZ77 hash chain / full container, verified against Python `lzma`) |
+| `xz` | xz decode + encode (LZMA2, BCJ x86/ARM/ARMThumb/ARM64/PowerPC/IA64/SPARC/RISC-V and Delta filters, verified against Python `lzma`) |
 | `xxhash` | XXH64 + XXH32; zstd Content_Checksum, LZ4 frame HC checksum |
 | `crc32c` | CRC32C |
 | `cpio` | newc 070701 / 070702 (CRC), boot ramdisk parse and rewrite |
-| `zip` | Central Directory parse, `payload.bin` extraction from OTA zip |
+| `zip` | Central Directory parse, `payload.bin` extraction from OTA zip; stored / deflate / bzip2 / LZMA / zstd / xz methods |
+| `brotli` | pure-Rust RFC 7932 Brotli decoder (WBITS 10..=24, context maps, 122,784-byte static dictionary); adapted from oxiarc-brotli (Apache-2.0, see `crates/ft-archive/LICENSE-APACHE`) |
 | `rsa` | PKCS#1 v1.5 SHA-256 signature verification, X.509 SPKI / certificate DER parsing, multi-precision modular exponentiation |
 | `siphash` | SipHash-2-4 (`SipHasher24`, `hash_inode`) for fscrypt `IV_INO_LBLK_32`, API-compatible with the `siphasher` crate's key handling |
 
@@ -81,9 +84,11 @@ The erofs reader implements kernel `zmap.c`-style compact indexing, big pcluster
 | REPLACE_ZSTD (14) | ✅ | zstd |
 | ZERO / DISCARD | ✅ | |
 | MOVE (2) / SOURCE_COPY (4) | ✅ | requires `--old`; MOVE within one partition, SOURCE_COPY across partitions |
-| BSDIFF (5) / SOURCE_BSDIFF (6) | ✅ | BSDIFF40 patch, bz2-decompressed ctrl/diff/extra; SOURCE_BSDIFF requires `--old` |
+| BSDIFF (3) / SOURCE_BSDIFF (5) | ✅ | BSDIFF40 patch, bz2-decompressed ctrl/diff/extra; SOURCE_BSDIFF requires `--old` |
 | PUFFDIFF | ✅ | BSDIFF40 layout + raw DEFLATE |
-| BROTLI_BSDIFF / ZUCCHINI / LZ4DIFF_* | ❌ | requires external decoders; explicit error, never silent bad output |
+| BROTLI_BSDIFF (10) | ✅ | BSDF2 format, per-stream bzip2/brotli/none |
+| ZUCCHINI (11) | ✅* | brotli-compressed Ensemble Patch; NoOp elements supported, executable reference deltas rejected explicitly |
+| LZ4DIFF_BSDIFF (12) / LZ4DIFF_PUFFDIFF (13) | ✅* | LZ4 block tables + inner BSDIFF/PUFFDIFF; blocks with `sha256_hash`/`postfix_bspatch` rejected explicitly |
 
 ## 2. fstool CLI
 
@@ -141,9 +146,10 @@ The fscrypt policy xattr is named `c` with name index **9** (locked by constants
 
 ## 4. Known boundaries (explicit rejection, never silent corruption)
 
-- Patch ops requiring external decoders: BROTLI_BSDIFF / ZUCCHINI / LZ4DIFF_*
-- erofs extent-index (EXTENTS) layout
-- bzip2 randomized, xz filters other than LZMA2, ZIP multi-disk / other compressions, sparse minor > 1
+- Zucchini executable reference deltas (require architecture-specific disassembly; NoOp elements are fully supported)
+- LZ4DIFF blocks with `sha256_hash` / `postfix_bspatch` (require byte-exact liblz4 HC output)
+- erofs SHIFTED / INTERLACED pcluster compression, multi-device chunk maps
+- bzip2 randomized blocks, ZIP multi-disk / Deflate64, sparse minor > 1, Brotli encoding (decoder only)
 
 Design principle: **an explicit error is preferable to silently producing wrong data.**
 

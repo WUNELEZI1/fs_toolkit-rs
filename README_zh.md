@@ -81,6 +81,7 @@ erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、
 | `crc32c` | CRC32C |
 | `cpio` | newc 070701 / 070702(CRC)，boot ramdisk 解析与改写 |
 | `zip` | Central Directory 解析，OTA zip 内 `payload.bin` 提取 |
+| `brotli` | 纯 Rust RFC 7932 Brotli 解码器（WBITS 10..=24、上下文模型、122,784 字节静态字典）；改编自 oxiarc-brotli（Apache-2.0，见 `crates/ft-archive/LICENSE-APACHE`） |
 | `rsa` | PKCS#1 v1.5 SHA-256 验签、X.509 SPKI / 证书 DER 解析、多精度模幂 |
 | `siphash` | SipHash-2-4（`SipHasher24`、`hash_inode`），用于 fscrypt `IV_INO_LBLK_32`，key 处理与 `siphasher` crate 兼容 |
 
@@ -96,7 +97,9 @@ erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、
 | MOVE (2) / SOURCE_COPY (4) | ✅ | 需旧镜像；MOVE 同分区内移动、SOURCE_COPY 跨分区复制 |
 | BSDIFF (5) / SOURCE_BSDIFF (6) | ✅ | BSDIFF40 补丁，bz2 解压 ctrl/diff/extra 三块 |
 | PUFFDIFF | ✅ | BSDIFF40 结构 + raw DEFLATE |
-| BROTLI_BSDIFF / ZUCCHINI / LZ4DIFF_* | ❌ | 需外部解码器，明确报错而非静默产出错误镜像 |
+| BROTLI_BSDIFF (10) | ✅ | BSDF2 格式，控制/差分/额外段各自 bzip2/brotli/无压缩 |
+| ZUCCHINI (11) | ✅* | brotli 压缩的 Ensemble Patch；支持 NoOp 元素，可执行引用重定位明确拒绝 |
+| LZ4DIFF_BSDIFF (12) / LZ4DIFF_PUFFDIFF (13) | ✅* | LZ4 块表 + 内层 BSDIFF/PUFFDIFF；含 `sha256_hash`/`postfix_bspatch` 的块明确拒绝 |
 
 ## 2. fstool CLI
 
@@ -148,9 +151,10 @@ fscrypt policy 的扩展属性名是 `c`、name index 是 **9**。
 
 ## 4. 已知边界（明确拒绝，非静默错误）
 
-- 需外部解码器的补丁 op（BROTLI_BSDIFF / ZUCCHINI / LZ4DIFF_*）
-- erofs：extent index（EXTENTS）布局
-- bzip2 randomized、xz 非 LZMA2 过滤器、ZIP 多磁盘 / 其他压缩法、sparse minor > 1
+- Zucchini 可执行文件的引用重定位（需按架构反汇编；NoOp 元素完整支持）
+- LZ4DIFF 含 `sha256_hash` / `postfix_bspatch` 的块（需与 liblz4 HC 输出逐字节一致）
+- erofs SHIFTED / INTERLACED pcluster、多设备 chunk 映射
+- bzip2 randomized、ZIP 分卷 / Deflate64、sparse minor > 1、Brotli 编码（仅解码）
 
 设计原则：**明确报错优先于静默产出错误数据**。
 

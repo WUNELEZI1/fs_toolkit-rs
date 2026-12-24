@@ -43,6 +43,7 @@ pub enum CompressionCodec {
     Xz,
     Bzip2,
     Zstd,
+    Brotli,
 }
 
 impl CompressionCodec {
@@ -54,6 +55,7 @@ impl CompressionCodec {
             Self::Xz => "xz",
             Self::Bzip2 => "bzip2",
             Self::Zstd => "zstd",
+            Self::Brotli => "brotli",
         }
     }
 
@@ -65,6 +67,7 @@ impl CompressionCodec {
             "xz" | "lzma" => Self::Xz,
             "bzip2" | "bz2" => Self::Bzip2,
             "zstd" | "zst" => Self::Zstd,
+            "brotli" | "br" => Self::Brotli,
             _ => return None,
         })
     }
@@ -97,6 +100,7 @@ pub const CAPABILITIES: &[&str] = &[
     "extract_ota_payload",
     "compress",
     "decompress",
+    "decompress_codec",
     "parse_fscrypt_context",
 ];
 
@@ -428,12 +432,30 @@ impl FsCollection {
             CompressionCodec::Xz => compress::xz_compress(bytes),
             CompressionCodec::Bzip2 => compress::bzip2_compress(bytes),
             CompressionCodec::Zstd => compress::zstd_compress(bytes),
+            CompressionCodec::Brotli => Err(Error::kind(
+                "brotli encoding is not provided (decoder only)",
+                ErrorKind::Unsupported,
+            )),
         }
     }
 
     /// Decompress (auto-detected by magic), bytes boundary.
     pub fn decompress(&self, bytes: &[u8]) -> Result<Vec<u8>> {
         compress::decompress_auto(bytes)
+    }
+
+    /// Decompress with an explicit codec token (required for magic-less formats like brotli).
+    pub fn decompress_codec(&self, codec: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+        let c = CompressionCodec::from_token(codec).ok_or_else(|| {
+            Error::kind(
+                format!("unknown compression codec: {codec}"),
+                ErrorKind::Unsupported,
+            )
+        })?;
+        match c {
+            CompressionCodec::Brotli => compress::brotli::decompress(bytes),
+            _ => self.decompress(bytes),
+        }
     }
 
     /// Parse an fscrypt context into JSON bytes (parse only, no decryption).
