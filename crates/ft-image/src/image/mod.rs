@@ -3,10 +3,12 @@
 pub mod bootimg;
 pub mod dtb;
 pub mod gpt;
+pub mod lz4diff;
 pub mod payload;
 pub mod sparse;
 pub mod superimg;
 pub mod vboot;
+pub mod zucchini;
 
 pub use bootimg::{
     BootHeader, PART_NAMES as BOOT_PART_NAMES, Part as BootPart, Version as BootVersion,

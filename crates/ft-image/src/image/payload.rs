@@ -603,7 +603,13 @@ impl Payload {
                     }
                     write_extents(&mut target, &op.dst_extents, &src, bs)?;
                 }
-                OpType::Bsdiff | OpType::SourceBsdiff | OpType::Puffdiff => {
+                OpType::Bsdiff
+                | OpType::SourceBsdiff
+                | OpType::Puffdiff
+                | OpType::BrotliBsdiff
+                | OpType::Zucchini
+                | OpType::Lz4DiffBsdiff
+                | OpType::Lz4DiffPuffdiff => {
                     let dl = usize::try_from(op.data_length)
                         .map_err(|_| Error::msg("op data_length overflows usize"))?;
                     let blob = io.read_at(self.blobs_start + op.data_offset, dl as u64)?;
@@ -641,16 +647,23 @@ impl Payload {
                             op.ty.name()
                         )));
                     }
-                    let patched = if op.ty == OpType::Puffdiff {
-                        puffdiff_apply(&src, &blob)?
-                    } else {
-                        bsdiff_apply(&src, &blob)?
+                    let patched = match op.ty {
+                        OpType::Puffdiff => puffdiff_apply(&src, &blob)?,
+                        OpType::BrotliBsdiff => bsdf2_apply(&src, &blob)?,
+                        OpType::Zucchini => {
+                            let raw = ft_archive::compress::brotli::decompress(&blob)?;
+                            crate::image::zucchini::apply(&src, &raw)?
+                        }
+                        OpType::Lz4DiffBsdiff | OpType::Lz4DiffPuffdiff => {
+                            crate::image::lz4diff::apply(&src, &blob)?
+                        }
+                        _ => bsdiff_apply(&src, &blob)?,
                     };
                     write_extents(&mut target, &op.dst_extents, &patched, bs)?;
                 }
                 other => {
                     return Err(Error::msg(format!(
-                        "partition {name} contains unsupported patch operation {} (requires a bsdiff/puffdiff decoder)",
+                        "partition {name} contains unsupported patch operation {}",
                         other.name()
                     )));
                 }
@@ -737,55 +750,23 @@ fn bsdiff_offtin(buf: &[u8], pos: &mut usize) -> Result<i64> {
     Ok(if negative { -value } else { value })
 }
 
-/// Apply a BSDIFF40 structured patch: decompress the ctrl/diff/extra blocks with `decomp`, then rebuild the new data from the control words.
-///
-/// BSDIFF and PUFFDIFF share the same 32-byte header and off_tin control words; only the compression algorithm of the three blocks differs:
-/// BSDIFF uses bzip2, PUFFDIFF uses raw DEFLATE. This function parameterizes the decompressor to reuse the reconstruction logic.
-fn bsdiff_format_apply(
+/// Rebuild the new image from decompressed BSDIFF control/diff/extra blocks.
+fn bsdiff_reconstruct(
     old: &[u8],
-    patch: &[u8],
-    decomp: fn(&[u8]) -> Result<Vec<u8>>,
+    ctrl: &[u8],
+    diff: &[u8],
+    extra: &[u8],
+    new_size: usize,
 ) -> Result<Vec<u8>> {
-    if patch.len() < 32 || &patch[..8] != b"BSDIFF40" {
-        return Err(Error::msg("BSDIFF: invalid magic/header length"));
-    }
-    let be64 = |off: usize| -> Result<usize> {
-        let v = u64::from_be_bytes(
-            patch[off..off + 8]
-                .try_into()
-                .map_err(|_| Error::msg("BSDIFF: truncated header field"))?,
-        ) as i64;
-        if v < 0 {
-            return Err(Error::msg("BSDIFF: negative block length"));
-        }
-        usize::try_from(v).map_err(|_| Error::msg("BSDIFF: block length overflow"))
-    };
-    let ctrl_size = be64(8)?;
-    let diff_size = be64(16)?;
-    let new_size = be64(24)?;
-    let mut p = 32usize;
-    let end = p
-        .checked_add(ctrl_size)
-        .and_then(|v| v.checked_add(diff_size))
-        .ok_or_else(|| Error::msg("BSDIFF: block length overflow"))?;
-    if end > patch.len() {
-        return Err(Error::msg("BSDIFF: block length out of bounds"));
-    }
-    let ctrl = decomp(&patch[p..p + ctrl_size])?;
-    p += ctrl_size;
-    let diff = decomp(&patch[p..p + diff_size])?;
-    p += diff_size;
-    let extra = decomp(&patch[p..])?;
-
     let mut out = Vec::with_capacity(new_size.min(1 << 26));
     let mut cp = 0usize;
     let mut dp = 0usize;
     let mut ep = 0usize;
     let mut old_pos: i64 = 0;
     while cp < ctrl.len() {
-        let diff_len = bsdiff_offtin(&ctrl, &mut cp)?;
-        let extra_len = bsdiff_offtin(&ctrl, &mut cp)?;
-        let seek_adj = bsdiff_offtin(&ctrl, &mut cp)?;
+        let diff_len = bsdiff_offtin(ctrl, &mut cp)?;
+        let extra_len = bsdiff_offtin(ctrl, &mut cp)?;
+        let seek_adj = bsdiff_offtin(ctrl, &mut cp)?;
         if diff_len < 0 || extra_len < 0 {
             return Err(Error::msg("BSDIFF: negative control length"));
         }
@@ -822,15 +803,89 @@ fn bsdiff_format_apply(
     Ok(out)
 }
 
+/// Parse the 24-byte BSDIFF length header (three offtin little-endian values).
+fn bsdiff_header(patch: &[u8]) -> Result<(usize, usize, usize)> {
+    let mut pos = 8usize;
+    let ctrl_size = bsdiff_offtin(patch, &mut pos)?;
+    let diff_size = bsdiff_offtin(patch, &mut pos)?;
+    let new_size = bsdiff_offtin(patch, &mut pos)?;
+    if ctrl_size < 0 || diff_size < 0 || new_size < 0 {
+        return Err(Error::msg("BSDIFF: negative header length"));
+    }
+    let total = (ctrl_size as usize)
+        .checked_add(diff_size as usize)
+        .and_then(|v| v.checked_add(32))
+        .ok_or_else(|| Error::msg("BSDIFF: block length overflow"))?;
+    if total > patch.len() {
+        return Err(Error::msg("BSDIFF: block length out of bounds"));
+    }
+    Ok((ctrl_size as usize, diff_size as usize, new_size as usize))
+}
+
+/// Apply a BSDIFF40 / PUFFDIFF structured patch: decompress the ctrl/diff/extra
+/// blocks with `decomp`, then rebuild the new data from the control words.
+fn bsdiff_format_apply(
+    old: &[u8],
+    patch: &[u8],
+    decomp: fn(&[u8]) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    if patch.len() < 32 || &patch[..8] != b"BSDIFF40" {
+        return Err(Error::msg("BSDIFF: invalid magic/header length"));
+    }
+    let (ctrl_size, diff_size, new_size) = bsdiff_header(patch)?;
+    let mut p = 32usize;
+    let ctrl = decomp(&patch[p..p + ctrl_size])?;
+    p += ctrl_size;
+    let diff = decomp(&patch[p..p + diff_size])?;
+    p += diff_size;
+    let extra = decomp(&patch[p..])?;
+    bsdiff_reconstruct(old, &ctrl, &diff, &extra, new_size)
+}
+
+/// Apply AOSP BSDF2 (BROTLI_BSDIFF) patch: magic "BSDF2" + 3 compressor-type bytes
+/// (0=none, 1=bzip2, 2=brotli) + BSDIFF length header + per-stream compressed blocks.
+fn bsdf2_apply(old: &[u8], patch: &[u8]) -> Result<Vec<u8>> {
+    if patch.len() < 32 || &patch[..5] != b"BSDF2" {
+        return Err(Error::msg("BSDF2: invalid magic/header length"));
+    }
+    let types = [patch[5], patch[6], patch[7]];
+    let decomp = |kind: u8, data: &[u8]| -> Result<Vec<u8>> {
+        match kind {
+            0 => Ok(data.to_vec()),
+            1 => ft_archive::compress::bzip2::decompress(data),
+            2 => ft_archive::compress::brotli::decompress(data),
+            n => Err(Error::msg(format!(
+                "BSDF2: unsupported compressor type {n}"
+            ))),
+        }
+    };
+    let (ctrl_size, diff_size, new_size) = bsdiff_header(patch)?;
+    let mut p = 32usize;
+    let ctrl = decomp(types[0], &patch[p..p + ctrl_size])?;
+    p += ctrl_size;
+    let diff = decomp(types[1], &patch[p..p + diff_size])?;
+    p += diff_size;
+    let extra = decomp(types[2], &patch[p..])?;
+    bsdiff_reconstruct(old, &ctrl, &diff, &extra, new_size)
+}
+
 /// Apply a BSDIFF40 patch (ctrl/diff/extra compressed with bzip2).
 fn bsdiff_apply(old: &[u8], patch: &[u8]) -> Result<Vec<u8>> {
     bsdiff_format_apply(old, patch, ft_archive::compress::bzip2::decompress)
 }
 
-/// Apply a PUFFDIFF patch: BSDIFF40 structure, but with ctrl/diff/extra compressed using raw DEFLATE
-/// (the puffdiff format of update_engine).
-fn puffdiff_apply(old: &[u8], patch: &[u8]) -> Result<Vec<u8>> {
+/// Apply a PUFFDIFF patch: BSDIFF40 structure, but with ctrl/diff/extra compressed using raw DEFLATE.
+pub(crate) fn puffdiff_apply(old: &[u8], patch: &[u8]) -> Result<Vec<u8>> {
     bsdiff_format_apply(old, patch, ft_archive::compress::deflate::inflate)
+}
+
+/// Apply a BSDIFF40 (bzip2) or BSDF2 (per-stream bzip2/brotli/none) patch by magic.
+pub(crate) fn apply_bsdiff_auto(old: &[u8], patch: &[u8]) -> Result<Vec<u8>> {
+    if patch.len() >= 5 && &patch[..5] == b"BSDF2" {
+        bsdf2_apply(old, patch)
+    } else {
+        bsdiff_apply(old, patch)
+    }
 }
 
 // ---- unit tests ------------------------------------------------------------
@@ -1086,9 +1141,9 @@ mod tests {
     /// ctrl=(diff_len=4, extra_len=4, seek=0)，diff=b'\x19'*4（A+0x19=Z），extra=b"XXXX"。
     fn bsdiff_patch() -> Vec<u8> {
         vec![
-            0x42, 0x53, 0x44, 0x49, 0x46, 0x46, 0x34, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x29, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x27, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x08, 0x42, 0x5a, 0x68, 0x39, 0x31, 0x41, 0x59, 0x26, 0x53, 0x59,
+            0x42, 0x53, 0x44, 0x49, 0x46, 0x46, 0x34, 0x30, 0x29, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x27, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x42, 0x5a, 0x68, 0x39, 0x31, 0x41, 0x59, 0x26, 0x53, 0x59,
             0xe4, 0xf2, 0x14, 0x52, 0x00, 0x00, 0x04, 0xc0, 0x00, 0x4c, 0x08, 0x20, 0x00, 0x21,
             0x8c, 0x83, 0x34, 0xd0, 0x9a, 0xd5, 0x38, 0xbb, 0x92, 0x29, 0xc2, 0x84, 0x87, 0x27,
             0x90, 0xa2, 0x90, 0x42, 0x5a, 0x68, 0x39, 0x31, 0x41, 0x59, 0x26, 0x53, 0x59, 0xde,
@@ -1160,9 +1215,9 @@ mod tests {
         let extra = ft_archive::compress::deflate::deflate_compress(&extra_raw);
         let mut out = Vec::new();
         out.extend_from_slice(b"BSDIFF40");
-        out.extend_from_slice(&(ctrl.len() as i64).to_be_bytes());
-        out.extend_from_slice(&(diff.len() as i64).to_be_bytes());
-        out.extend_from_slice(&(8i64).to_be_bytes()); // new_size
+        out.extend_from_slice(&(ctrl.len() as i64).to_le_bytes());
+        out.extend_from_slice(&(diff.len() as i64).to_le_bytes());
+        out.extend_from_slice(&(8i64).to_le_bytes()); // new_size
         out.extend_from_slice(&ctrl);
         out.extend_from_slice(&diff);
         out.extend_from_slice(&extra);
@@ -1185,13 +1240,29 @@ mod tests {
     #[test]
     fn puffdiff_apply_python_generated_vector() {
         let patch: &[u8] = &[
-            0x42, 0x53, 0x44, 0x49, 0x46, 0x46, 0x34, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x08, 0x63, 0x61, 0x80, 0x00, 0x16, 0x06, 0x54, 0x00, 0x00, 0x93,
+            0x42, 0x53, 0x44, 0x49, 0x46, 0x46, 0x34, 0x30, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x63, 0x61, 0x80, 0x00, 0x16, 0x06, 0x54, 0x00, 0x00, 0x93,
             0x94, 0x94, 0x94, 0x04, 0x00, 0x8b, 0x88, 0x88, 0x88, 0x00, 0x00,
         ];
         let out = puffdiff_apply(b"AAAABBBB", patch).unwrap();
         assert_eq!(&out, b"ZZZZXXXX");
+    }
+
+    /// Cross-validated BSDF2 (BROTLI_BSDIFF) patch generated with Python brotli.
+    /// old="AAAABBBB" -> new="ZZZZXXXX"; control/diff/extra all brotli-compressed.
+    #[test]
+    fn bsdf2_apply_brotli_vector() {
+        let patch: &[u8] = &[
+            0x42, 0x53, 0x44, 0x46, 0x32, 0x02, 0x02, 0x02, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x1b, 0x17, 0x00, 0xf8, 0xa7, 0x00, 0x08, 0x22, 0xa8, 0x30,
+            0xa0, 0x01, 0x01, 0x8b, 0x01, 0x80, 0x19, 0x19, 0x19, 0x19, 0x03, 0x8b, 0x01, 0x80,
+            0x58, 0x58, 0x58, 0x58, 0x03,
+        ];
+        let out = bsdf2_apply(b"AAAABBBB", patch).unwrap();
+        assert_eq!(&out, b"ZZZZXXXX");
+        assert!(bsdf2_apply(b"AA", patch).is_err());
     }
 
     #[test]
