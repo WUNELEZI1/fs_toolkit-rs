@@ -1,13 +1,15 @@
 //! Pure Rust xz container parsing + LZMA2 decompression, zero external dependencies.
 //!
 //! xz stream: 12-byte stream header -> several Blocks -> Index -> 12-byte stream footer.
-//! Block header contains the filter chain; boot ramdisk uses only LZMA2 (filter id 0x21).
+//! Block header contains the filter chain: LZMA2 (0x21) plus optional BCJ / Delta filters.
 //! LZMA2 chunk: 0x00 ends; 0x01/0x02 uncompressed blocks; 0x80..=0xFF LZMA compressed blocks.
 //!
 //! Current implementation: fully parses the xz container and LZMA2 uncompressed blocks; LZMA compressed blocks are
 //! decoded by `lzma2_lzma_chunk` (see the LZMA decoder in the same file).
 
 use ft_core::error::{Error, Result};
+
+use crate::compress::bcj;
 
 const STREAM_MAGIC: &[u8; 6] = &[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00];
 const FOOTER_MAGIC: &[u8; 2] = b"YZ";
@@ -40,24 +42,56 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>> {
         let (filters, hdr_end) = parse_block_header(data, pos)?;
         pos = hdr_end;
 
-        let mut dict_size = 1u32 << 23; // default 8 MiB; overridden by LZMA2 props
-        for f in &filters {
-            if f.id == 0x21 {
-                dict_size = lzma2_dict_size(f.props.first().copied().unwrap_or(22));
-            } else {
-                return Err(Error::msg(format!(
-                    "xz: unsupported filter id 0x{:X}",
-                    f.id
-                )));
-            }
-        }
         if filters.is_empty() {
             return Err(Error::msg("xz: block has no filter"));
         }
+        let last = filters.last().unwrap();
+        if last.id != 0x21 {
+            return Err(Error::msg(format!(
+                "xz: last filter must be LZMA2, got 0x{:X}",
+                last.id
+            )));
+        }
+        if last.props.len() != 1 {
+            return Err(Error::msg("xz: LZMA2 filter properties must be 1 byte"));
+        }
+        let dict_size = lzma2_dict_size(last.props[0]);
+        // Validate non-last filters (BCJ / Delta) and their properties up front.
+        let mut pre_filters: Vec<(u64, u32, &[u8])> = Vec::with_capacity(filters.len() - 1);
+        for f in &filters[..filters.len() - 1] {
+            let fid = f.id as u64;
+            let align = bcj::alignment(fid)?;
+            let start_offset = if fid == bcj::FILTER_DELTA {
+                if f.props.len() != 1 {
+                    return Err(Error::msg("xz: delta filter properties must be 1 byte"));
+                }
+                0u32
+            } else {
+                match f.props.len() {
+                    0 => 0u32,
+                    4 => u32::from_le_bytes(f.props.as_slice().try_into().unwrap()),
+                    n => {
+                        return Err(Error::msg(format!(
+                            "xz: filter 0x{:X} properties size {n} invalid",
+                            fid
+                        )));
+                    }
+                }
+            };
+            if !start_offset.is_multiple_of(align) {
+                return Err(Error::msg(format!(
+                    "xz: filter 0x{:X} start offset {start_offset} not aligned to {align}",
+                    fid
+                )));
+            }
+            pre_filters.push((fid, start_offset, &f.props));
+        }
 
-        // compressed data up to padding/check; the boundary is decided by the size field in the block header or the Index.
-        // xz uncompressed block simplest path: parse LZMA2 chunks one by one until the 0x00 end marker.
-        let (decoded, consumed) = lzma2_decompress(&data[pos..], dict_size)?;
+        // Decoder chain order: last filter first (LZMA2), then earlier filters in reverse.
+        let (mut decoded, consumed) = lzma2_decompress(&data[pos..], dict_size)?;
+        for &(id, start_offset, props) in pre_filters.iter().rev() {
+            bcj::decode(id, start_offset, props, &mut decoded)?;
+        }
         out.extend_from_slice(&decoded);
         pos += consumed;
 

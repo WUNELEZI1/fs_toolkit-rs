@@ -4,6 +4,7 @@
 //! have both been cross-validated bidirectionally with Python `bz2` / `zstandard` libraries.
 //! boot ramdisk supports gzip / lz4-legacy / lz4-frame / xz / zstd / uncompressed.
 
+pub mod brotli;
 pub mod bzip2;
 pub(crate) mod bzip2enc;
 pub mod crc32c;
@@ -69,3 +70,5 @@ pub fn decompress_auto(data: &[u8]) -> ft_core::error::Result<Vec<u8>> {
 }
 
 pub mod xz;
+
+pub mod bcj;

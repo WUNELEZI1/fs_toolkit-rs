@@ -7,7 +7,7 @@
 //! - classic EOCD (`PK\x05\x06`) + ZIP64 EOCD locator/record (when fields overflow).
 //! - Central Directory File Header (`PK\x01\x02`) parsing: method/sizes/CRC/local offset.
 //! - Local File Header (`PK\x03\x04`): data start = header 30 + name_len + extra_len.
-//! - method 0=stored, 8=deflate; other algorithms report a clear error.
+//! - method 0=stored, 8=deflate, 12=bzip2, 14=LZMA, 93=zstd, 95=xz; others report a clear error.
 //! - CRC32 verification (triggered explicitly via `read_verified`).
 //!
 //! Parsing loads only the Central Directory (typically tens of KB), not the whole package into memory;
@@ -32,7 +32,7 @@ const ZIP64_EOCD_MIN: usize = 56;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZipEntry {
     pub name: String,
-    /// Compression method: 0=stored, 8=deflate.
+    /// Compression method: 0=stored, 8=deflate, 12=bzip2, 14=LZMA, 93=zstd, 95=xz.
     pub method: u16,
     pub flags: u16,
     pub crc32: u32,
@@ -224,6 +224,14 @@ impl ZipArchive {
             0 => raw,
             8 => crate::compress::deflate::inflate(&raw)
                 .map_err(|err| Error::msg(format!("ZIP entry {} deflate failed: {err}", e.name)))?,
+            12 => crate::compress::bzip2::decompress(&raw)
+                .map_err(|err| Error::msg(format!("ZIP entry {} bzip2 failed: {err}", e.name)))?,
+            14 => zip_lzma_decompress(&raw, e.uncompressed_size as usize)
+                .map_err(|err| Error::msg(format!("ZIP entry {} LZMA failed: {err}", e.name)))?,
+            93 => crate::compress::zstd::decompress(&raw)
+                .map_err(|err| Error::msg(format!("ZIP entry {} zstd failed: {err}", e.name)))?,
+            95 => crate::compress::xz::decompress(&raw)
+                .map_err(|err| Error::msg(format!("ZIP entry {} xz failed: {err}", e.name)))?,
             m => {
                 return Err(Error::msg(format!(
                     "ZIP entry {} compression method {m} not supported",
@@ -300,6 +308,29 @@ fn decode_name(b: &[u8], _flags: u16) -> String {
 }
 
 // ---- unit tests ------------------------------------------------------------
+
+/// ZIP LZMA (method 14): 2-byte version + 2-byte properties size + 5-byte LZMA1 props
+/// (lc/lp/pb byte + 4-byte dict size) + raw LZMA1 stream, with uncompressed size from CD.
+fn zip_lzma_decompress(data: &[u8], uncompressed_size: usize) -> Result<Vec<u8>> {
+    if data.len() < 9 {
+        return Err(Error::msg("ZIP LZMA header truncated"));
+    }
+    let props_size = u16::from_le_bytes([data[2], data[3]]) as usize;
+    if props_size < 5 || 4 + props_size > data.len() {
+        return Err(Error::msg("ZIP LZMA properties invalid"));
+    }
+    let p = data[4];
+    let lc = (p % 9) as u32;
+    let lp = ((p / 9) % 5) as u32;
+    let pb = (p / 45) as u32;
+    if lc + lp > 4 {
+        return Err(Error::msg("ZIP LZMA lc+lp > 4"));
+    }
+    let mut state = crate::compress::lzma::LzmaState::new(lc, lp, pb)?;
+    let mut out = Vec::with_capacity(uncompressed_size.min(1 << 26));
+    state.decode(&data[4 + props_size..], uncompressed_size, &mut out)?;
+    Ok(out)
+}
 
 #[cfg(test)]
 mod tests {
