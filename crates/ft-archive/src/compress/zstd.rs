@@ -61,6 +61,12 @@ pub struct ZstdFrame {
 impl ZstdFrame {
     /// Parse a zstd frame header (from offset 0).
     pub fn parse(data: &[u8]) -> Result<Self> {
+        Self::parse_at(data, 0)
+    }
+
+    /// Parse a zstd frame header starting at `off`.
+    pub fn parse_at(data: &[u8], off: usize) -> Result<Self> {
+        let data = &data[off..];
         if data.len() < 5 {
             return Err(Error::msg("zstd data smaller than 5 bytes"));
         }
@@ -151,93 +157,113 @@ impl ZstdFrame {
             dictionary_id,
             has_checksum,
             single_segment: single,
-            data_start: p,
+            data_start: off + p,
         })
     }
 }
 
-/// Parse all blocks of a single zstd frame (RAW/RLE only), returning decompressed data.
-/// Encountering a COMPRESSED block reports a clear error.
+/// Decompress all zstd frames in `data` (concatenated frames and skippable frames).
 pub fn decompress_frame(data: &[u8]) -> Result<Vec<u8>> {
-    let frame = ZstdFrame::parse(data)?;
-    let mut p = frame.data_start;
     let mut out = Vec::new();
-    let mut last = false;
-    // reuse Huffman tables / FSE tables / repeat offsets across COMPRESSED blocks.
-    let mut huff = super::zstd_block::HuffState { tree: None };
-    let mut tables: Option<super::zstd_block::SeqTables> = None;
-    let mut offsets = super::zstd_block::RepeatOffsets::default();
-    while !last {
-        if p + BLOCK_HEADER_SIZE > data.len() {
-            return Err(Error::msg("zstd Block_Header truncated"));
+    let mut pos = 0usize;
+    while pos < data.len() {
+        if pos + 4 > data.len() {
+            return Err(Error::msg("zstd trailing bytes shorter than magic"));
         }
-        let bh = data[p] as u64 | (data[p + 1] as u64) << 8 | (data[p + 2] as u64) << 16;
-        p += BLOCK_HEADER_SIZE;
-        last = bh & 1 != 0;
-        let btype = BlockType::from_bits((bh >> 1) & 0x3);
-        let bsize = (bh >> 3) as usize;
+        let magic = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+        // Skippable frames: magic 0x184D2A50..=0x184D2A5F, followed by u32 LE size and payload.
+        if (0x184D_2A50..=0x184D_2A5F).contains(&magic) {
+            if pos + 8 > data.len() {
+                return Err(Error::msg("zstd skippable frame header truncated"));
+            }
+            let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            if pos + 8 + len > data.len() {
+                return Err(Error::msg("zstd skippable frame payload truncated"));
+            }
+            pos += 8 + len;
+            continue;
+        }
+        let frame = ZstdFrame::parse_at(data, pos)?;
+        let mut p = frame.data_start;
+        let mut last = false;
+        let frame_start = out.len();
+        // reuse Huffman tables / FSE tables / repeat offsets across COMPRESSED blocks.
+        let mut huff = super::zstd_block::HuffState { tree: None };
+        let mut tables: Option<super::zstd_block::SeqTables> = None;
+        let mut offsets = super::zstd_block::RepeatOffsets::default();
+        while !last {
+            if p + BLOCK_HEADER_SIZE > data.len() {
+                return Err(Error::msg("zstd Block_Header truncated"));
+            }
+            let bh = data[p] as u64 | (data[p + 1] as u64) << 8 | (data[p + 2] as u64) << 16;
+            p += BLOCK_HEADER_SIZE;
+            last = bh & 1 != 0;
+            let btype = BlockType::from_bits((bh >> 1) & 0x3);
+            let bsize = (bh >> 3) as usize;
 
-        match btype {
-            BlockType::Raw => {
-                if bsize > MAX_BLOCK_SIZE || p + bsize > data.len() {
-                    return Err(Error::msg("zstd RAW block size invalid/truncated"));
+            match btype {
+                BlockType::Raw => {
+                    if bsize > MAX_BLOCK_SIZE || p + bsize > data.len() {
+                        return Err(Error::msg("zstd RAW block size invalid/truncated"));
+                    }
+                    out.extend_from_slice(&data[p..p + bsize]);
+
+                    p += bsize;
                 }
-                out.extend_from_slice(&data[p..p + bsize]);
-                p += bsize;
-            }
-            BlockType::Rle => {
-                if p >= data.len() {
-                    return Err(Error::msg("zstd RLE block missing byte"));
+                BlockType::Rle => {
+                    if p >= data.len() {
+                        return Err(Error::msg("zstd RLE block missing byte"));
+                    }
+                    let b = data[p];
+                    p += 1;
+                    out.extend(std::iter::repeat_n(b, bsize));
                 }
-                let b = data[p];
-                p += 1;
-                out.extend(std::iter::repeat_n(b, bsize));
-            }
-            BlockType::Compressed => {
-                // exact block size: a COMPRESSED block's bsize is the block content byte count.
-                if bsize > MAX_BLOCK_SIZE || p + bsize > data.len() {
-                    return Err(Error::msg("zstd COMPRESSED block size invalid/truncated"));
+                BlockType::Compressed => {
+                    if bsize > MAX_BLOCK_SIZE || p + bsize > data.len() {
+                        return Err(Error::msg("zstd COMPRESSED block size invalid/truncated"));
+                    }
+                    let (new_huff, new_tables, new_offsets) =
+                        super::zstd_block::decompress_compressed_block(
+                            &data[p..p + bsize],
+                            &huff,
+                            tables.as_ref(),
+                            offsets.clone(),
+                            &mut out,
+                        )?;
+                    huff = new_huff;
+                    tables = Some(new_tables);
+                    offsets = new_offsets;
+                    p += bsize;
                 }
-                let (new_huff, new_tables, new_offsets) =
-                    super::zstd_block::decompress_compressed_block(
-                        &data[p..p + bsize],
-                        &huff,
-                        tables.as_ref(),
-                        offsets.clone(),
-                        &mut out,
-                    )?;
-                huff = new_huff;
-                tables = Some(new_tables);
-                offsets = new_offsets;
-                p += bsize;
-            }
-            BlockType::Reserved => {
-                return Err(Error::msg("zstd Reserved block (invalid)"));
+                BlockType::Reserved => {
+                    return Err(Error::msg("zstd Reserved block (invalid)"));
+                }
             }
         }
-    }
-    if let Some(fcs) = frame.frame_content_size {
-        if out.len() as u64 != fcs {
-            return Err(Error::msg(format!(
-                "zstd decompressed size {} != FCS {}",
-                out.len(),
-                fcs
-            )));
+        let frame_out_len = out.len() - frame_start;
+        if let Some(fcs) = frame.frame_content_size {
+            if frame_out_len as u64 != fcs {
+                return Err(Error::msg(format!(
+                    "zstd decompressed size {} != FCS {}",
+                    frame_out_len, fcs
+                )));
+            }
         }
-    }
-    // Content_Checksum: trailing 4 bytes = low 32 bits of XXH64(content) (little-endian).
-    if frame.has_checksum {
-        if p + 4 > data.len() {
-            return Err(Error::msg("zstd Content_Checksum truncated"));
+        if frame.has_checksum {
+            if p + 4 > data.len() {
+                return Err(Error::msg("zstd Content_Checksum truncated"));
+            }
+            let want = u32::from_le_bytes(data[p..p + 4].try_into().unwrap());
+            let got = super::xxhash::content_checksum(&out[frame_start..]);
+            if got != want {
+                return Err(Error::msg(format!(
+                    "zstd Content_Checksum mismatch: {:08X} != {:08X}",
+                    got, want
+                )));
+            }
+            p += 4;
         }
-        let want = u32::from_le_bytes(data[p..p + 4].try_into().unwrap());
-        let got = super::xxhash::content_checksum(&out);
-        if got != want {
-            return Err(Error::msg(format!(
-                "zstd Content_Checksum mismatch: {:08X} != {:08X}",
-                got, want
-            )));
-        }
+        pos = p;
     }
     Ok(out)
 }

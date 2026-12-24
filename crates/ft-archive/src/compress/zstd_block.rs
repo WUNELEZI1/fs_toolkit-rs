@@ -268,7 +268,8 @@ pub(crate) fn parse_fse_distribution(
             let val = if raw > msk1fb as i32 { raw - msv } else { raw };
             val - 1
         };
-        if sym >= max_symbols {
+        // max_symbols is the inclusive maxSymbolValue (zstd spec): valid indices 0..=max_symbols.
+        if sym > max_symbols {
             return Err(Error::msg("zstd FSE symbol out of bounds"));
         }
         probs[sym] = count;
@@ -280,7 +281,7 @@ pub(crate) fn parse_fse_distribution(
             remaining -= 0;
             // 2-bit repeat flag: 0/1/2 added directly, 3 continues reading the next 2-bit
             loop {
-                if sym >= max_symbols {
+                if sym > max_symbols {
                     return Err(Error::msg("zstd FSE symbol out of bounds"));
                 }
                 let rep = br.read(2)? as usize;
@@ -293,7 +294,7 @@ pub(crate) fn parse_fse_distribution(
             remaining -= count;
         }
     }
-    if sym > max_symbols || remaining != 0 {
+    if sym > max_symbols + 1 || remaining != 0 {
         return Err(Error::msg("zstd FSE distribution not normalized"));
     }
     Ok((probs, br.consumed_bytes(), accuracy_log))

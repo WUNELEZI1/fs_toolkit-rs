@@ -64,7 +64,6 @@ The erofs reader implements kernel `zmap.c`-style compact indexing, big pcluster
 | `deflate` | inflate + gzip decode; fixed Huffman + LZ77 encode (gzip writer) |
 | `bzip2` | full decoder (BWT + MTF + Huffman) and encoder (RLE1 + BWT + MTF + RLE2 + Huffman), cross-verified against Python `bz2` |
 | `xz` | xz decode + encode (LZMA2 range encoder / LZ77 hash chain / full container, verified against Python `lzma`) |
-| `zstd` | frame container + RAW / RLE / COMPRESSED blocks + FSE + Huffman + cross-block history; RAW/RLE encoder and a COMPRESSED-block encoder, cross-verified against Python `zstandard` |
 | `xxhash` | XXH64 + XXH32; zstd Content_Checksum, LZ4 frame HC checksum |
 | `crc32c` | CRC32C |
 | `cpio` | newc 070701 / 070702 (CRC), boot ramdisk parse and rewrite |
@@ -145,7 +144,6 @@ The fscrypt policy xattr is named `c` with name index **9** (locked by constants
 - Patch ops requiring external decoders: BROTLI_BSDIFF / ZUCCHINI / LZ4DIFF_*
 - erofs extent-index (EXTENTS) layout
 - bzip2 randomized, xz filters other than LZMA2, ZIP multi-disk / other compressions, sparse minor > 1
-- zstd Huffman-literals decoding: cross-verification found cases where output length matched but bytes differed; only raw/RLE literals are guaranteed. Validate critical data with `zstd -t`.
 
 Design principle: **an explicit error is preferable to silently producing wrong data.**
 

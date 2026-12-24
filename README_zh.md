@@ -77,7 +77,6 @@ erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、
 | `deflate` | inflate + gzip 解压；fixed Huffman + LZ77 压缩（gzip 写侧） |
 | `bzip2` | 完整解码器（BWT + MTF + Huffman）+ 编码器（RLE1 + BWT + MTF + RLE2 + Huffman），与 Python `bz2` 双向交叉验证 |
 | `xz` | xz 解压 + 压缩（LZMA2 range encoder / LZ77 hash chain / 完整容器，Python `lzma` 严格校验） |
-| `zstd` | 帧容器 + RAW / RLE / COMPRESSED block + FSE + Huffman + 跨 block 历史；RAW/RLE 与 COMPRESSED 两种写侧，Python `zstandard` 交叉验证 |
 | `xxhash` | XXH64 + XXH32；zstd Content_Checksum、LZ4 frame HC 校验 |
 | `crc32c` | CRC32C |
 | `cpio` | newc 070701 / 070702(CRC)，boot ramdisk 解析与改写 |
@@ -152,7 +151,6 @@ fscrypt policy 的扩展属性名是 `c`、name index 是 **9**。
 - 需外部解码器的补丁 op（BROTLI_BSDIFF / ZUCCHINI / LZ4DIFF_*）
 - erofs：extent index（EXTENTS）布局
 - bzip2 randomized、xz 非 LZMA2 过滤器、ZIP 多磁盘 / 其他压缩法、sparse minor > 1
-- zstd Huffman literals 解压路径存在已知边界问题；只保证 raw / RLE literals 正确，关键数据请用 `zstd -t` 交叉验证
 
 设计原则：**明确报错优先于静默产出错误数据**。
 

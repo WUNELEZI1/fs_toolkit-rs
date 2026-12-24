@@ -72,7 +72,6 @@ READ-часть erofs реализует компактный индекс в с
 | `deflate` | inflate + gzip; fixed Huffman + LZ77 (gzip-запись) |
 | `bzip2` | полный декодер (BWT + MTF + Huffman) и кодер (RLE1 + BWT + MTF + RLE2 + Huffman), двусторонняя проверка с Python `bz2` |
 | `xz` | декодирование + кодирование (LZMA2 range encoder / LZ77 hash chain / полный контейнер) |
-| `zstd` | контейнер + RAW / RLE / COMPRESSED block + FSE + Huffman + история между блоками; два кодера, проверка с Python `zstandard` |
 | `xxhash` | XXH64 + XXH32; Content_Checksum для zstd, HC-контрольная сумма LZ4 frame |
 | `crc32c` | CRC32C |
 | `cpio` | newc 070701 / 070702 (CRC), парсинг и правка boot ramdisk |
@@ -147,7 +146,6 @@ Xattr политики fscrypt называется `c` и имеет индек
 - Патч-операции, требующие внешних декодеров: BROTLI_BSDIFF / ZUCCHINI / LZ4DIFF_*
 - Компоновка erofs extent index (EXTENTS)
 - bzip2 randomized, xz-фильтры кроме LZMA2, многотомные ZIP и другие методы сжатия, sparse minor > 1
-- Декодирование zstd Huffman literals имеет известные пограничные случаи; гарантированы только raw / RLE literals. Критичные данные проверяйте через `zstd -t`.
 
 Принцип: **явная ошибка лучше тихого получения неверных данных**.
 

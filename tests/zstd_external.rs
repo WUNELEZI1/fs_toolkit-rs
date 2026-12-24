@@ -60,3 +60,29 @@ fn content_checksum_verified() {
         err.message()
     );
 }
+
+#[test]
+fn huffman_ml52_fse_boundary() {
+    // Large high-level payload whose ML FSE distribution uses symbol 52 (inclusive maxSymbolValue).
+    let c = std::fs::read(fixture("huff_ml52_boundary.zst")).unwrap();
+    let e = std::fs::read(fixture("huff_ml52_boundary.plain")).unwrap();
+    assert_eq!(decompress(&c).unwrap(), e);
+}
+
+#[test]
+fn concatenated_frames() {
+    let c = std::fs::read(fixture("multiframe.zst")).unwrap();
+    let e = std::fs::read(fixture("multiframe.plain")).unwrap();
+    assert_eq!(decompress(&c).unwrap(), e);
+}
+
+#[test]
+fn skippable_frame_ignored() {
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+    stream.extend_from_slice(&5u32.to_le_bytes());
+    stream.extend_from_slice(b"hello");
+    stream.extend_from_slice(&std::fs::read(fixture("comp_hello.zst")).unwrap());
+    let expected = std::fs::read(fixture("comp_hello_expected.bin")).unwrap();
+    assert_eq!(decompress(&stream).unwrap(), expected);
+}
