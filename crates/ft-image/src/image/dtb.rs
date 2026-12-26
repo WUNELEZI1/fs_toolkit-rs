@@ -3,7 +3,7 @@
 //! Parses the FDT header, memory reservation block, structure block and strings
 //! block. Used by Android boot / vendor_boot images and dtbo partitions.
 
-use ft_core::{Error, Result};
+use ft_base::{Error, Result};
 
 const FDT_MAGIC: u32 = 0xD00D_FEED;
 
@@ -60,7 +60,7 @@ fn cstr_block(d: &[u8], off: usize) -> Result<String> {
 /// Parse a complete DTB blob.
 pub fn parse(data: &[u8]) -> Result<DeviceTree> {
     if be32(data, 0)? != FDT_MAGIC {
-        return Err(Error::kind("bad DTB magic", ft_core::ErrorKind::BadMagic));
+        return Err(Error::kind("bad DTB magic", ft_base::ErrorKind::BadMagic));
     }
     let totalsize = be32(data, 4)? as usize;
     if totalsize > data.len() || totalsize < 40 {

@@ -13,7 +13,7 @@
 //! Real-device OTA REPLACE_ZSTD is mostly COMPRESSED blocks, so this path currently errors;
 //! this module first provides frame-level parsing infrastructure, leaving an interface for a full decoder.
 
-use ft_core::error::{Error, Result};
+use ft_base::error::{Error, Result};
 
 const ZSTD_MAGIC: u32 = 0xFD2F_B528;
 const BLOCK_HEADER_SIZE: usize = 3;

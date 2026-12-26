@@ -2,7 +2,7 @@
 resolver = "2"
 members = [
     ".",
-    "crates/ft-core",
+    "crates/ft-base",
     "crates/ft-crypto",
     "crates/ft-archive",
     "crates/ft-image",
@@ -15,13 +15,14 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.87"
 description = "Zero-dependency, in-house Android filesystem and image read/write/erase toolkit (ext4, f2fs, erofs, sparse, gpt, super, boot, payload, compression)"
-license = "MIT"
+license = "Apache-2.0"
 authors = ["The fs-toolkit contributors"]
+homepage = "https://github.com/WUNELEZI1/fs_toolkit-rs"
 repository = "https://github.com/WUNELEZI1/fs_toolkit-rs"
 readme = "README.md"
 keywords = ["android", "ext4", "f2fs", "erofs", "bootimg"]
 categories = ["filesystem", "embedded", "command-line-utilities", "development-tools"]
-exclude = ["/.workbuddy", "/AGENTS.md", "/target"]
+exclude = ["/.workbuddy", "/AGENTS.md", "/target", "/assets", "/.github"]
 
 [lib]
 name = "fs_toolkit"
@@ -32,11 +33,11 @@ name = "fstool"
 path = "src/cli/main.rs"
 
 [dependencies]
-ft-core = { path = "crates/ft-core" }
-ft-crypto = { path = "crates/ft-crypto" }
-ft-archive = { path = "crates/ft-archive" }
-ft-image = { path = "crates/ft-image" }
-ft-fs = { path = "crates/ft-fs" }
+ft-base = { version = "0.1.0", path = "crates/ft-base" }
+ft-crypto = { version = "0.1.0", path = "crates/ft-crypto" }
+ft-archive = { version = "0.1.0", path = "crates/ft-archive" }
+ft-image = { version = "0.1.0", path = "crates/ft-image" }
+ft-fs = { version = "0.1.0", path = "crates/ft-fs" }
 
 [profile.release]
 opt-level = "z"

@@ -4,9 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use ft_core::error::{Error, Result};
-use ft_core::io::RandomRead;
-use ft_core::traits::{Entry, EntryKind, FsReader};
+use ft_base::error::{Error, Result};
+use ft_base::io::RandomRead;
+use ft_base::traits::{Entry, EntryKind, FsReader};
 
 const EXT4_MAGIC: u16 = 0xEF53;
 const EXTENT_HEADER_MAGIC: u16 = 0xF30A;
@@ -719,7 +719,7 @@ impl<'a> Ext4Reader<'a> {
     /// - physical extents map lblk precisely via `ee_block` (fragmented files won't be misaligned);
     /// - extent gaps (holes) and uninitialized extents (`ee_len & 0x8000`) -> `is_zero=true`,
     ///   `bytes` is an equal-length zero fill, the caller can skip decryption.
-    pub fn read_inode_data_units(&mut self, ino: u64) -> Result<Vec<ft_core::traits::DataUnit>> {
+    pub fn read_inode_data_units(&mut self, ino: u64) -> Result<Vec<ft_base::traits::DataUnit>> {
         let inode = self.read_inode_raw(ino as u32)?;
         let size = self.inode_size(&inode);
         let bs = self.sb.block_size;
@@ -741,7 +741,7 @@ impl<'a> Ext4Reader<'a> {
         extents.dedup_by_key(|e| e.0);
 
         // fill logical holes: gaps between extents, empty blocks at file tail.
-        let mut units: Vec<ft_core::traits::DataUnit> = Vec::new();
+        let mut units: Vec<ft_base::traits::DataUnit> = Vec::new();
         let mut next_lblk = 0u64;
         for (lblk, pblock, len, unwritten) in extents {
             if lblk > next_lblk {
@@ -896,7 +896,7 @@ impl FsReader for Ext4Reader<'_> {
         Ext4Reader::fs_uuid(self)
     }
 
-    fn read_inode_data_units(&mut self, ino: u64) -> Result<Vec<ft_core::traits::DataUnit>> {
+    fn read_inode_data_units(&mut self, ino: u64) -> Result<Vec<ft_base::traits::DataUnit>> {
         Ext4Reader::read_inode_data_units(self, ino)
     }
 }
@@ -904,7 +904,7 @@ impl FsReader for Ext4Reader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_core::io::MemImage;
+    use ft_base::io::MemImage;
 
     /// Construct an image containing only the superblock; blocks_hi written at 0x150 (standard location).
     fn sb_image(blocks_lo: u32, blocks_hi: u32, incompat: u32) -> Vec<u8> {

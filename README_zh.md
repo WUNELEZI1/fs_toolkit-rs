@@ -11,7 +11,7 @@
 - **定位**：由 5 个专注 crate 组成的 Cargo workspace，外加 `fs-toolkit` 聚合门面；下游可整体依赖，也可按需只取所需层。`fstool` CLI 仅作回归验证入口。
 - **平台**：Windows x86_64（nightly / edition 2024 / Rust 1.87+），亦可 host 侧跑回归测试。
 - **依赖**：零第三方依赖；压缩、加密、归档、文件系统全部自研，workspace 内部仅本地路径互依。
-- **许可证**：MIT，见 [LICENSE](LICENSE)。
+- **许可证**：Apache-2.0，见 [LICENSE](LICENSE)。
 
 ## 1. 能力矩阵
 
@@ -19,7 +19,7 @@
 
 | crate | 职责 |
 |---|---|
-| `ft-core` | 错误、随机读 IO、traits、CRC-32、常数时间原语、`SecretBuf` |
+| `ft-base` | 错误、随机读 IO、traits、CRC-32、常数时间原语、`SecretBuf` |
 | `ft-crypto` | SHA-256/512、HMAC、HKDF、PBKDF2、SipHash-2-4、常数时间 AES、RSA、fscrypt policy |
 | `ft-archive` | LZ4（含流式 frame）、DEFLATE/gzip/zlib、bzip2、xz、zstd、cpio、tar、zip |
 | `ft-image` | sparse、GPT、super/LP、bootimg、vendor_boot、OTA payload、DTB |
@@ -81,7 +81,7 @@ erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、
 | `crc32c` | CRC32C |
 | `cpio` | newc 070701 / 070702(CRC)，boot ramdisk 解析与改写 |
 | `zip` | Central Directory 解析，OTA zip 内 `payload.bin` 提取 |
-| `brotli` | 纯 Rust RFC 7932 Brotli 解码器（WBITS 10..=24、上下文模型、122,784 字节静态字典）；改编自 oxiarc-brotli（Apache-2.0，见 `crates/ft-archive/LICENSE-APACHE`） |
+| `brotli` | 纯 Rust RFC 7932 Brotli 解码器（WBITS 10..=24、上下文模型、122,784 字节静态字典） |
 | `rsa` | PKCS#1 v1.5 SHA-256 验签、X.509 SPKI / 证书 DER 解析、多精度模幂 |
 | `siphash` | SipHash-2-4（`SipHasher24`、`hash_inode`），用于 fscrypt `IV_INO_LBLK_32`，key 处理与 `siphasher` crate 兼容 |
 
@@ -152,13 +152,21 @@ fscrypt policy 的扩展属性名是 `c`、name index 是 **9**。
 ## 4. 已知边界（明确拒绝，非静默错误）
 
 - Zucchini 可执行文件的引用重定位（需按架构反汇编；NoOp 元素完整支持）
-- LZ4DIFF 含 `sha256_hash` / `postfix_bspatch` 的块（需与 liblz4 HC 输出逐字节一致）
+- LZ4DIFF 的 `sha256_hash` 校验在自研 LZ4 与生成 patch 所用 liblz4 HC 版本字节不一致时明确报错（`postfix_bspatch` 修正已支持）
 - erofs SHIFTED / INTERLACED pcluster、多设备 chunk 映射
 - bzip2 randomized、ZIP 分卷 / Deflate64、sparse minor > 1、Brotli 编码（仅解码）
 
 设计原则：**明确报错优先于静默产出错误数据**。
 
-## 5. 更多资料
+## 5. 发布
+
+六个 crate 均采用 Apache-2.0 并已补齐 crates.io 元数据。`cargo login`（或设置 `CARGO_REGISTRY_TOKEN`）后按依赖顺序发布：
+
+```bash
+./scripts/publish.sh
+```
+
+## 6. 更多资料
 
 - `RESEARCH.md`：格式规范链接与验证方法论。
 - `examples/verify_real_boot.rs` / `verify_real_ota.rs`：真机验证入口。

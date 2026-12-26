@@ -20,5 +20,5 @@ pub mod prelude {
         ecb_decrypt, ecb_encrypt, hash_inode, hkdf_sha256, hmac_sha256, pbkdf2_hmac_sha256,
         sha256_digest, sha512_digest, verify_pkcs1_sha256, xts_crypt, xts_decrypt,
     };
-    pub use ft_core::prelude::*;
+    pub use ft_base::prelude::*;
 }

@@ -13,7 +13,7 @@
 //! Note GNU cpio does not compute/verify this field for symlinks (data is the link target but checksum is 0);
 //! this implementation follows the same rule to avoid rejecting valid symlinks as corrupt.
 
-use ft_core::error::{Error, Result};
+use ft_base::error::{Error, Result};
 
 pub const NEWC_MAGIC: &[u8; 6] = b"070701";
 pub const CRC_MAGIC: &[u8; 6] = b"070702";

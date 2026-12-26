@@ -17,7 +17,11 @@ cargo clippy --all-targets -- -D warnings
 echo "==> rustdoc"
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 
-echo "==> windows target check"
-cargo check --target x86_64-pc-windows-msvc
+echo "==> windows target check (optional)"
+if rustup target list --installed | grep -q x86_64-pc-windows-msvc; then
+  cargo check --target x86_64-pc-windows-msvc
+else
+  echo "skipped: x86_64-pc-windows-msvc not installed"
+fi
 
 echo "OK: all checks passed"

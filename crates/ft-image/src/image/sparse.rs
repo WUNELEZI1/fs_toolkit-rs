@@ -703,7 +703,7 @@ impl std::fmt::Display for SparseError {
 
 impl std::error::Error for SparseError {}
 
-pub use ft_core::crc32::Crc32;
+pub use ft_base::crc32::Crc32;
 
 // ==================== byte-reading helpers ====================
 

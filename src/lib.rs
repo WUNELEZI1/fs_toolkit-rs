@@ -7,7 +7,7 @@
 //! so downstream projects can either depend on the whole toolkit or pick only what
 //! they need:
 //!
-//! - [`ft_core`] — core error, IO, traits and CRC-32
+//! - [`ft_base`] — core error, IO, traits and CRC-32
 //! - [`ft_crypto`] — hashing, signature verification, fscrypt policy
 //! - [`ft_archive`] — compression codecs and archives
 //! - [`ft_image`] — Android image formats
@@ -17,14 +17,14 @@
 //! [`collection`] for the bytes-boundary facade used by flashing tools.
 
 pub use ft_archive;
-pub use ft_core;
+pub use ft_base;
 pub use ft_crypto;
 pub use ft_fs;
 pub use ft_image;
 
 // Preserve the original module paths for existing consumers.
 pub use ft_archive::{archive, compress};
-pub use ft_core::{crc32, error, io, traits, xattr};
+pub use ft_base::{crc32, error, io, traits, xattr};
 pub use ft_crypto::{crypto, sha256, sha512};
 pub use ft_fs::fs;
 pub use ft_image::image;

@@ -8,8 +8,8 @@
 //!
 //! Algorithm references zlib `puff.c` for canonical Huffman decoding.
 
-use ft_core::crc32::Crc32;
-use ft_core::error::{Error, Result};
+use ft_base::crc32::Crc32;
+use ft_base::error::{Error, Result};
 
 // ---------------------------------------------------------------------------
 // bitstream reading (LSB first)

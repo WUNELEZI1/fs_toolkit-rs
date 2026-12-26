@@ -11,7 +11,7 @@
 - **Роль**: библиотечный crate (`fs-toolkit`) для использования другими Rust-проектами; публичный API — это продукт. CLI `fstool` служит только для регрессионных проверок, не для установки и распространения.
 - **Платформа**: Windows x86_64 (nightly / edition 2024 / Rust 1.87+); регрессионные тесты также запускаются на host-системе.
 - **Зависимости**: `[dependencies]` пуст — сжатие, криптография, архивы и файловые системы реализованы вручную.
-- **Лицензия**: MIT, см. [LICENSE](LICENSE).
+- **Лицензия**: Apache-2.0, см. [LICENSE](LICENSE).
 
 ## 1. Возможности
 
@@ -19,7 +19,7 @@
 
 | crate | Назначение |
 |---|---|
-| `ft-core` | ошибки, IO, traits, CRC-32, константное время, `SecretBuf` |
+| `ft-base` | ошибки, IO, traits, CRC-32, константное время, `SecretBuf` |
 | `ft-crypto` | SHA-256/512, HMAC, HKDF, PBKDF2, SipHash-2-4, AES, RSA, fscrypt |
 | `ft-archive` | LZ4 (включая потоковый), DEFLATE/gzip/zlib, bzip2, xz, zstd, cpio, tar, zip |
 | `ft-image` | sparse, GPT, super/LP, bootimg, vendor_boot, payload, DTB |

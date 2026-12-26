@@ -9,7 +9,7 @@
 //!
 //! Format per RFC 8878 / zstd_compression_format.md, symmetric with the `zstd_block.rs` decoder.
 
-use ft_core::error::{Error, Result};
+use ft_base::error::{Error, Result};
 
 const ZSTD_MAGIC: u32 = 0xFD2F_B528;
 const MAX_BLOCK: usize = 128 * 1024;

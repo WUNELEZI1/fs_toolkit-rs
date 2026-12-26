@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ft_core::error::{Error, Result};
-use ft_core::io::RandomRead;
+use ft_base::error::{Error, Result};
+use ft_base::io::RandomRead;
 
 const BOOT_MAGIC: &[u8; 8] = b"ANDROID!";
 const BOOT_NAME_SIZE: usize = 16;
@@ -739,7 +739,7 @@ fn put_cstr(buf: &mut [u8], off: usize, size: usize, s: &str) {
 mod tests {
     use super::*;
     use ft_archive::archive::cpio::CpioEntry;
-    use ft_core::io::MemImage;
+    use ft_base::io::MemImage;
 
     fn make_boot(ramdisk: &[u8]) -> Vec<u8> {
         let ps = 2048usize;

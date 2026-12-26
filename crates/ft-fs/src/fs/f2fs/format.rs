@@ -607,8 +607,8 @@ fn write_u64_le(buf: &mut [u8], offset: usize, val: u64) {
 
 // ── FsEraser: format an empty f2fs image ──────────────────────────────────────
 
-use ft_core::error::{Error, Result};
-use ft_core::traits::FsEraser;
+use ft_base::error::{Error, Result};
+use ft_base::traits::FsEraser;
 
 /// f2fs formatter: generate a mountable minimal f2fs (SB/CP/SIT/NAT/SSA/root inode/root directory).
 pub struct F2fsEraser;

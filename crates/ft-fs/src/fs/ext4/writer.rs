@@ -22,8 +22,8 @@ use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
-use ft_core::error::{Error, Result};
-use ft_core::traits::{Content, FsWriter, Node};
+use ft_base::error::{Error, Result};
+use ft_base::traits::{Content, FsWriter, Node};
 
 /// In-memory sparse writer: implements Seek+Write, unwritten areas stay 0. Lets the write-side core algorithm avoid changing I/O code.
 struct MemSeekWriter {
@@ -1249,8 +1249,8 @@ impl FsWriter for Ext4Writer {
         });
         for n in nodes {
             let e = &n.entry;
-            let is_dir = e.kind == ft_core::traits::EntryKind::Dir;
-            let is_symlink = e.kind == ft_core::traits::EntryKind::Symlink;
+            let is_dir = e.kind == ft_base::traits::EntryKind::Dir;
+            let is_symlink = e.kind == ft_base::traits::EntryKind::Symlink;
             let links = if is_dir { 2 } else { 1 };
             let target = e.symlink_target.clone().unwrap_or_default();
             let xattrs = e

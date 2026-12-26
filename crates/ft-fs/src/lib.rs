@@ -12,5 +12,5 @@ pub mod prelude {
     pub use crate::fs::{
         ErofsReader, Ext4Reader, Ext4Writer, F2fsEraser, F2fsReader, erofs, ext4, f2fs, fat,
     };
-    pub use ft_core::prelude::*;
+    pub use ft_base::prelude::*;
 }

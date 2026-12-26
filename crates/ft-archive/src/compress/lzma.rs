@@ -3,7 +3,7 @@
 //! For LZMA2 / xz decompression. Algorithm independently rewritten from public principles of LZMA SDK and lzma-rs.
 //! State (probability tables, rep distances, state) can continue across chunks, satisfying LZMA2 multi-block semantics.
 
-use ft_core::error::{Error, Result};
+use ft_base::error::{Error, Result};
 
 // ---------------------------------------------------------------------------
 // Range decoder (MSB-first bitstream, range=0xFFFFFFFF initial)

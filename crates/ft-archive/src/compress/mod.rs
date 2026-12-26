@@ -35,7 +35,7 @@ pub use zstdenc::compress as zstd_compress;
 /// This is not "a decompression failure silently swallowed" -- callers that require compression should first dispatch
 /// explicitly via the concrete codec's `*_decompress` function and check the magic; do not treat this function as "always decompresses".
 /// For example brotli (no decoder currently) passed here is returned as uncompressed data; the caller must guard against this.
-pub fn decompress_auto(data: &[u8]) -> ft_core::error::Result<Vec<u8>> {
+pub fn decompress_auto(data: &[u8]) -> ft_base::error::Result<Vec<u8>> {
     // zlib (RFC 1950): CMF & 0x0F == 8 (DEFLATE), (CMF<<8|FLG) % 31 == 0.
     if data.len() >= 6
         && (data[0] & 0x0F) == 8

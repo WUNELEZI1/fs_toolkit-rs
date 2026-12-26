@@ -19,8 +19,8 @@
 //!        | blobs[]  (operations[i].data_offset points here, relative to the whole payload file)
 //! ```
 
-use ft_core::error::{Error, Result};
-use ft_core::io::RandomRead;
+use ft_base::error::{Error, Result};
+use ft_base::io::RandomRead;
 use ft_crypto::sha256::digest as sha256;
 
 const PAYLOAD_MAGIC: &[u8; 4] = b"CrAU";
@@ -382,7 +382,7 @@ pub struct Payload {
 /// Read the raw bytes of `payload.bin` from a ZIP archive (OTA `.zip`).
 ///
 /// Real-device OTAs usually put payload.bin into the zip uncompressed (to allow in-place seeking);
-/// here it is uniformly decompressed and read out. The resulting bytes can be passed directly to [`Payload::parse`] + [`MemImage`](ft_core::io::MemImage).
+/// here it is uniformly decompressed and read out. The resulting bytes can be passed directly to [`Payload::parse`] + [`MemImage`](ft_base::io::MemImage).
 /// Verification is done by the SHA256 inside the payload, so ZIP CRC32 is not enforced here.
 pub fn payload_from_zip(io: &mut dyn RandomRead) -> Result<Vec<u8>> {
     let z = ft_archive::archive::zip::ZipArchive::open(io)?;
@@ -1062,7 +1062,7 @@ mod tests {
     fn parse_and_extract_full_payload() {
         let img = make_payload();
         let blobs_expect = img.len() - 4; // blobs start = offset of trailing DATA
-        let mut io = ft_core::io::MemImage::new(img);
+        let mut io = ft_base::io::MemImage::new(img);
         let p = Payload::parse(&mut io).unwrap();
         assert_eq!(p.version, 2);
         assert_eq!(p.manifest.block_size, 4096);
@@ -1078,7 +1078,7 @@ mod tests {
         // Tamper with the blob data (last byte); SHA256 must fail.
         let n = img.len();
         img[n - 1] ^= 0xFF;
-        let mut io = ft_core::io::MemImage::new(img);
+        let mut io = ft_base::io::MemImage::new(img);
         let p = Payload::parse(&mut io).unwrap();
         assert!(p.extract(&mut io, "system").is_err());
     }
@@ -1102,7 +1102,7 @@ mod tests {
         img.extend_from_slice(&(m.len() as u64).to_be_bytes());
         img.extend_from_slice(&0u32.to_be_bytes());
         img.extend_from_slice(&m);
-        let mut io = ft_core::io::MemImage::new(img);
+        let mut io = ft_base::io::MemImage::new(img);
         let p = Payload::parse(&mut io).unwrap();
         let e = p.extract(&mut io, "system").unwrap_err();
         assert!(e.message().contains("SOURCE_BSDIFF"));
@@ -1300,7 +1300,7 @@ mod tests {
         img.extend_from_slice(&m);
         img.extend_from_slice(seed);
         img.extend_from_slice(&patch);
-        let mut io = ft_core::io::MemImage::new(img);
+        let mut io = ft_base::io::MemImage::new(img);
         let p = Payload::parse(&mut io).unwrap();
         let got = p.extract_incremental(&mut io, "system", None).unwrap();
         assert_eq!(&got, b"ZZZZXXXX");
@@ -1313,7 +1313,7 @@ mod tests {
         // To match real semantics, first use a REPLACE to write old data into the target before testing BSDIFF;
         // here we test SOURCE_BSDIFF directly (more common: patch after copying from an old partition).
         let img = make_bsdiff_payload(5); // SOURCE_BSDIFF
-        let mut io = ft_core::io::MemImage::new(img);
+        let mut io = ft_base::io::MemImage::new(img);
         let p = Payload::parse(&mut io).unwrap();
         let got = p
             .extract_incremental(&mut io, "system", Some(&old))
@@ -1321,7 +1321,7 @@ mod tests {
         assert_eq!(&got, b"ZZZZXXXX");
         // Missing old partition -> explicit error
         let img = make_bsdiff_payload(5);
-        let mut io = ft_core::io::MemImage::new(img);
+        let mut io = ft_base::io::MemImage::new(img);
         let p = Payload::parse(&mut io).unwrap();
         assert!(p.extract_incremental(&mut io, "system", None).is_err());
     }
@@ -1332,7 +1332,7 @@ mod tests {
 
         // MOVE: current partition block0 -> block2
         let img = make_incremental_payload(2, 0, 2);
-        let mut io = ft_core::io::MemImage::new(img);
+        let mut io = ft_base::io::MemImage::new(img);
         let p = Payload::parse(&mut io).unwrap();
         let got = p
             .extract_incremental(&mut io, "system", Some(&old))
@@ -1341,7 +1341,7 @@ mod tests {
 
         // SOURCE_COPY: old partition block3 -> new partition block0
         let img = make_incremental_payload(4, 3, 0);
-        let mut io = ft_core::io::MemImage::new(img);
+        let mut io = ft_base::io::MemImage::new(img);
         let p = Payload::parse(&mut io).unwrap();
         let got = p
             .extract_incremental(&mut io, "system", Some(&old))
@@ -1350,7 +1350,7 @@ mod tests {
 
         // SOURCE_COPY must raise an explicit error when the old partition is missing
         let img = make_incremental_payload(4, 3, 0);
-        let mut io = ft_core::io::MemImage::new(img);
+        let mut io = ft_base::io::MemImage::new(img);
         let p = Payload::parse(&mut io).unwrap();
         assert!(p.extract_incremental(&mut io, "system", None).is_err());
     }

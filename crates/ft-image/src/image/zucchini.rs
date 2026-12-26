@@ -11,8 +11,8 @@
 //! requiring architecture-specific disassembly for reference deltas are rejected
 //! explicitly rather than silently producing a corrupted image.
 
-use ft_core::crc32::Crc32;
-use ft_core::error::{Error, Result};
+use ft_base::crc32::Crc32;
+use ft_base::error::{Error, Result};
 
 /// Magic "Zucc" (little-endian u32).
 const MAGIC: u32 = 0x6363_755A;
@@ -224,8 +224,13 @@ pub fn apply(old: &[u8], patch: &[u8]) -> Result<Vec<u8>> {
         let mut raw_delta_diff = r.buffer()?;
         let reference_delta = r.buffer()?;
         let pool_count = r.u32()?;
+        let mut seen_tags = Vec::new();
         for _ in 0..pool_count {
-            let _pool_tag = r.u8()?;
+            let tag = r.u8()?;
+            if tag == 0 || seen_tags.contains(&tag) {
+                return Err(Error::msg("zucchini: invalid or duplicate pool_tag"));
+            }
+            seen_tags.push(tag);
             let _extra_targets = r.buffer()?;
         }
 
@@ -310,19 +315,21 @@ pub fn apply(old: &[u8], patch: &[u8]) -> Result<Vec<u8>> {
             return Err(Error::msg("zucchini: trailing raw delta bytes"));
         }
 
-        // 3) Reference deltas require architecture-specific disassembly.
+        // 3) Executable elements require architecture-specific disassembly to apply
+        //    reference deltas. Reject explicitly instead of silently skipping them.
         if exe_type != EXE_NOOP {
-            if !reference_delta.done() || pool_count > 0 {
-                return Err(Error::msg(
-                    "zucchini: executable reference deltas require disassembly (unsupported)",
-                ));
-            }
-        } else if !reference_delta.done() {
+            return Err(Error::msg(format!(
+                "zucchini: executable element (tag {:?}) requires reference-delta disassembly",
+                exe_type.to_le_bytes()
+            )));
+        }
+        if !reference_delta.done() {
             return Err(Error::msg(
                 "zucchini: unexpected reference deltas for NoOp element",
             ));
         }
     }
+
     if current_dst != new_size {
         return Err(Error::msg("zucchini: elements do not cover new image"));
     }
@@ -418,5 +425,68 @@ mod tests {
         let n = bad.len();
         bad[n - 1] ^= 1;
         assert!(apply(old, &bad).is_err());
+    }
+
+    #[test]
+    fn executable_element_explicitly_rejected() {
+        let old = b"AAAABBBBCCCCDDDD";
+        let new = b"AAAABBBBCCCCDDDD";
+        let mut patch = make_patch(old, new);
+        // element header starts at 24 (PatchHeader) + 4 (element_count) = 28; exe_type at +16
+        patch[28 + 16..28 + 20].copy_from_slice(&EXE_EX64.to_le_bytes());
+        let err = apply(old, &patch).unwrap_err();
+        assert!(
+            err.message()
+                .contains("requires reference-delta disassembly")
+        );
+    }
+
+    #[test]
+    fn multi_element_with_extra_data() {
+        // Two NoOp elements: element 0 copies old[0..8] + extra gap "XXXX";
+        // element 1 copies old[8..16] with a raw delta on byte 8.
+        let old = b"AAAABBBBCCCCDDDD".to_vec();
+        let mut new = b"AAAABBBBXXXXCCCCDDDD".to_vec();
+        new[12] = b'E'; // raw delta at new element 1, copy offset 0
+        let mut p = Vec::new();
+        p.extend_from_slice(&MAGIC.to_le_bytes());
+        p.extend_from_slice(&MAJOR_VERSION.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p.extend_from_slice(&(old.len() as u32).to_le_bytes());
+        p.extend_from_slice(&crc32(&old).to_le_bytes());
+        p.extend_from_slice(&(new.len() as u32).to_le_bytes());
+        p.extend_from_slice(&crc32(&new).to_le_bytes());
+        p.extend_from_slice(&2u32.to_le_bytes());
+        // element 0: old[0..8] -> new[0..8], extra_data "XXXX" for [8..12]
+        p.extend_from_slice(&0u32.to_le_bytes());
+        p.extend_from_slice(&8u32.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes());
+        p.extend_from_slice(&12u32.to_le_bytes());
+        p.extend_from_slice(&EXE_NOOP.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p.extend_from_slice(&buf(&varint(0)));
+        p.extend_from_slice(&buf(&varuint(0)));
+        p.extend_from_slice(&buf(&varuint(8)));
+        p.extend_from_slice(&buf(b"XXXX"));
+        p.extend_from_slice(&buf(&[]));
+        p.extend_from_slice(&buf(&[]));
+        p.extend_from_slice(&buf(&[]));
+        p.extend_from_slice(&0u32.to_le_bytes());
+        // element 1: old[8..16] -> new[12..20], raw delta at copy_offset 0 ('E'-'C'=2)
+        p.extend_from_slice(&8u32.to_le_bytes());
+        p.extend_from_slice(&8u32.to_le_bytes());
+        p.extend_from_slice(&12u32.to_le_bytes());
+        p.extend_from_slice(&8u32.to_le_bytes());
+        p.extend_from_slice(&EXE_NOOP.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p.extend_from_slice(&buf(&varint(0)));
+        p.extend_from_slice(&buf(&varuint(0)));
+        p.extend_from_slice(&buf(&varuint(8)));
+        p.extend_from_slice(&buf(&[]));
+        p.extend_from_slice(&buf(&varuint(0)));
+        p.extend_from_slice(&buf(&[2u8]));
+        p.extend_from_slice(&buf(&[]));
+        p.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(apply(&old, &p).unwrap(), new);
     }
 }

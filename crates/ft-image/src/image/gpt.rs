@@ -11,8 +11,8 @@
 //! - Linux fs:     0FC63DAF-8483-4772-8E79-3D69D8477DE4
 //! - Android:      96E22DE6-B1BE-4F7D-A47D-6D6C6E1B4F4E (example; use the vendor value in practice)
 
-use ft_core::crc32::Crc32;
-use ft_core::error::{Error, Result};
+use ft_base::crc32::Crc32;
+use ft_base::error::{Error, Result};
 
 pub const GPT_MAGIC: &[u8; 8] = b"EFI PART";
 pub const SECTOR_SIZE: u64 = 512;

@@ -15,5 +15,5 @@ pub mod prelude {
         compress::lz4_stream::{FrameDecoder, FrameEncoder},
         decompress_auto,
     };
-    pub use ft_core::prelude::*;
+    pub use ft_base::prelude::*;
 }

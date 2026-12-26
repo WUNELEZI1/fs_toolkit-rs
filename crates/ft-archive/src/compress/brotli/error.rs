@@ -1,4 +1,4 @@
-//! Internal Brotli error type, mapped to `ft_core::Error` at the public boundary.
+//! Internal Brotli error type, mapped to `ft_base::Error` at the public boundary.
 // Adapted from oxiarc-brotli 0.3.6 (Apache-2.0 License).
 
 use std::fmt;
@@ -50,9 +50,9 @@ impl fmt::Display for BrotliError {
     }
 }
 
-impl From<BrotliError> for ft_core::Error {
+impl From<BrotliError> for ft_base::Error {
     fn from(e: BrotliError) -> Self {
-        ft_core::Error::msg(e.to_string())
+        ft_base::Error::msg(e.to_string())
     }
 }
 

@@ -25,7 +25,7 @@
 //! For both v1 and v2 the nonce is `FSCRYPT_FILE_NONCE_SIZE` = **16** bytes;
 //! v1's key field is an 8-byte descriptor, v2's is a 16-byte identifier.
 
-use ft_core::error::{Error, Result};
+use ft_base::error::{Error, Result};
 
 /// fscrypt policy extended attribute name (plaintext name, no prefix).
 pub const FSCRYPT_XATTR_NAME: &str = "c";

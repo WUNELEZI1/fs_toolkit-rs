@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use ft_core::{Error, ErrorKind, RandomRead, Result};
+use ft_base::{Error, ErrorKind, RandomRead, Result};
 use ft_image::image::gpt::GptEntry;
 
 const ATTR_LONG_NAME: u8 = 0x0F;
@@ -427,7 +427,7 @@ pub fn index_by_path(entries: &[FatEntry]) -> BTreeMap<&str, &FatEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_core::MemImage;
+    use ft_base::MemImage;
 
     /// Build a minimal FAT16 image with one root file and one subdirectory file.
     fn make_fat16() -> Vec<u8> {

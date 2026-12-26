@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use ft_core::{Error, Result};
+use ft_base::{Error, Result};
 
 const BLOCK: usize = 512;
 

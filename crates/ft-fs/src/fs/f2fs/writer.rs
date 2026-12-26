@@ -19,8 +19,8 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use ft_core::error::{Error, Result};
-use ft_core::traits::{Content, EntryKind, FsWriter, Node};
+use ft_base::error::{Error, Result};
+use ft_base::traits::{Content, EntryKind, FsWriter, Node};
 
 const F2FS_MAGIC: u32 = 0xF2F5_2010;
 const BLOCK_SIZE: usize = 4096;
@@ -1112,8 +1112,8 @@ impl<'a> Sink<'a> {
 mod tests {
     use super::*;
     use crate::fs::f2fs::reader::F2fsReader;
-    use ft_core::io::MemImage;
-    use ft_core::traits::FsReader;
+    use ft_base::io::MemImage;
+    use ft_base::traits::FsReader;
 
     #[test]
     fn f2fs_writer_roundtrip() {

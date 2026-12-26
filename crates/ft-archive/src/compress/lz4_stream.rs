@@ -10,7 +10,7 @@
 //! which every LZ4F decoder accepts; the decoder additionally understands linked
 //! blocks, because AOSP's encoder uses the default (linked) mode.
 
-use ft_core::error::{Error, Result};
+use ft_base::error::{Error, Result};
 
 /// Maximum uncompressed payload of one LZ4 frame block (BD = 0x40).
 pub const BLOCK_SIZE: usize = 64 * 1024;

@@ -5,13 +5,12 @@
 //!
 //! The lz4diff works on compressed partitions: it decompresses source blocks according to
 //! `src_info`, applies the inner binary diff to obtain the new decompressed partition, then
-//! re-compresses blocks according to `dst_info`. Blocks carrying `sha256_hash` or
-//! `postfix_bspatch` require byte-exact liblz4 HC output and are explicitly rejected rather
-//! than silently producing a partition whose hash no longer matches.
+//! re-compresses blocks according to `dst_info`, including `zero_padding_enabled`
+//! padding, optional SHA256 verification and `postfix_bspatch` correction.
 
-use ft_core::error::{Error, Result};
+use ft_base::error::{Error, Result};
 
-const MAGIC: &[u8; 7] = b"LZ4DIFF";
+const MAGIC: &[u8; 8] = b"LZ4DIFF\0";
 const VERSION: u32 = 1;
 /// AOSP kBlockSize used for zero-padding margin.
 const BLOCK_SIZE: usize = 4096;
@@ -261,16 +260,8 @@ fn compress_blob(data: &[u8], info: &CompressionInfo) -> Result<Vec<u8>> {
         let clen = b.compressed_length as usize;
         let block = &data[off..off + ulen];
         if !b.is_compressed() {
-            if clen != ulen {
-                return Err(Error::msg("lz4diff: uncompressed block length mismatch"));
-            }
             out.extend_from_slice(block);
             continue;
-        }
-        if !b.sha256_hash.is_empty() || !b.postfix_bspatch.is_empty() {
-            return Err(Error::msg(
-                "lz4diff: block requires byte-exact liblz4 HC output (sha256/postfix)",
-            ));
         }
         let c = ft_archive::compress::lz4::compress_block(block);
         if c.len() > clen {
@@ -279,8 +270,27 @@ fn compress_blob(data: &[u8], info: &CompressionInfo) -> Result<Vec<u8>> {
                 c.len()
             )));
         }
-        out.extend_from_slice(&c);
-        out.resize(out.len() + clen - c.len(), 0);
+        let pad = clen - c.len();
+        let mut compressed = Vec::with_capacity(clen);
+        if info.zero_padding_enabled {
+            compressed.resize(pad, 0);
+            compressed.extend_from_slice(&c);
+        } else {
+            compressed.extend_from_slice(&c);
+            compressed.resize(clen, 0);
+        }
+        if !b.sha256_hash.is_empty() {
+            let digest = ft_crypto::sha256::digest(&compressed);
+            if digest.as_slice() != b.sha256_hash.as_slice() {
+                return Err(Error::msg(
+                    "lz4diff: block SHA256 mismatch (requires matching liblz4 HC output)",
+                ));
+            }
+        }
+        if !b.postfix_bspatch.is_empty() {
+            compressed = crate::image::payload::apply_bsdiff_auto(&compressed, &b.postfix_bspatch)?;
+        }
+        out.extend_from_slice(&compressed);
     }
     Ok(out)
 }
@@ -356,8 +366,102 @@ mod tests {
     fn rejects_bad_magic_and_version() {
         assert!(apply(b"", b"BADMAGIC0000000000000000").is_err());
         let mut p = vec![0u8; 32];
-        p[..7].copy_from_slice(MAGIC);
+        p[..8].copy_from_slice(MAGIC);
         p[8..12].copy_from_slice(&2u32.to_be_bytes());
         assert!(apply(b"", &p).is_err());
+    }
+
+    fn pb_varint(v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut x = v;
+        loop {
+            let mut b = (x & 0x7F) as u8;
+            x >>= 7;
+            if x != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if x == 0 {
+                return out;
+            }
+        }
+    }
+    fn pb_bytes(field: u8, data: &[u8]) -> Vec<u8> {
+        let mut out = vec![field << 3 | 2];
+        out.extend_from_slice(&pb_varint(data.len() as u64));
+        out.extend_from_slice(data);
+        out
+    }
+    fn pb_u64(field: u8, v: u64) -> Vec<u8> {
+        let mut out = vec![field << 3];
+        out.extend_from_slice(&pb_varint(v));
+        out
+    }
+
+    /// Minimal BSDIFF40 patch: "AAAABBBB"*100 -> "ZZZZXXXX"*100 (bzip2 streams).
+    fn tiny_bsdiff() -> Vec<u8> {
+        let mut ctrl = Vec::new();
+        ctrl.extend_from_slice(&800i64.to_le_bytes());
+        ctrl.extend_from_slice(&0i64.to_le_bytes());
+        ctrl.extend_from_slice(&0i64.to_le_bytes());
+        let c = ft_archive::compress::bzip2_compress(&ctrl).unwrap();
+        let d = ft_archive::compress::bzip2_compress(&[0x19u8; 800]).unwrap();
+        let e = ft_archive::compress::bzip2_compress(&[]).unwrap();
+        let mut p = b"BSDIFF40".to_vec();
+        p.extend_from_slice(&(c.len() as i64).to_le_bytes());
+        p.extend_from_slice(&(d.len() as i64).to_le_bytes());
+        p.extend_from_slice(&(800i64).to_le_bytes());
+        p.extend_from_slice(&c);
+        p.extend_from_slice(&d);
+        p.extend_from_slice(&e);
+        p
+    }
+
+    #[test]
+    fn lz4diff_end_to_end_zero_padding() {
+        let plain = b"AAAABBBB".repeat(100);
+        let expected = b"ZZZZ[[[[".repeat(100);
+        let src_block = ft_archive::compress::lz4::compress_block(&plain);
+        let src_ci = {
+            let mut b = Vec::new();
+            b.extend_from_slice(&pb_bytes(1, &[0x08, 0x01])); // algo: LZ4, level 1
+            let mut bi = Vec::new();
+            bi.extend_from_slice(&pb_u64(1, 0));
+            bi.extend_from_slice(&pb_u64(2, plain.len() as u64));
+            bi.extend_from_slice(&pb_u64(3, src_block.len() as u64));
+            b.extend_from_slice(&pb_bytes(2, &bi));
+            b.extend_from_slice(&pb_u64(3, 0)); // zero_padding_enabled=false
+            b
+        };
+        let dst_ci = {
+            let mut b = Vec::new();
+            b.extend_from_slice(&pb_bytes(1, &[0x08, 0x01]));
+            let mut bi = Vec::new();
+            bi.extend_from_slice(&pb_u64(1, 0));
+            bi.extend_from_slice(&pb_u64(2, expected.len() as u64));
+            bi.extend_from_slice(&pb_u64(3, 64)); // compressed capacity (< 800)
+            b.extend_from_slice(&pb_bytes(2, &bi));
+            b.extend_from_slice(&pb_u64(3, 1)); // zero_padding_enabled=true
+            b
+        };
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(&pb_bytes(1, &src_ci));
+        hdr.extend_from_slice(&pb_bytes(2, &dst_ci));
+        hdr.extend_from_slice(&pb_u64(3, 0)); // inner_type=BSDIFF
+
+        let mut patch = Vec::new();
+        patch.extend_from_slice(MAGIC);
+        patch.extend_from_slice(&VERSION.to_be_bytes());
+        patch.extend_from_slice(&(hdr.len() as u32).to_be_bytes());
+        patch.extend_from_slice(&hdr);
+        patch.extend_from_slice(&tiny_bsdiff());
+
+        let mut src = src_block.clone();
+        src.resize(src_block.len() + 16, 0); // trailing bytes ignored by block table
+        let out = apply(&src, &patch).unwrap();
+        assert_eq!(out.len(), 64);
+        let c = ft_archive::compress::lz4::compress_block(&expected);
+        assert!(out[..64 - c.len()].iter().all(|&b| b == 0));
+        assert_eq!(&out[64 - c.len()..], c.as_slice());
     }
 }

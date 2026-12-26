@@ -17,7 +17,7 @@
 //! a single block covers common OTA REPLACE_BZ partition blobs; larger inputs are chunked by 900000.
 
 use super::bzip2::{BLOCK_MAGIC, EOS_MAGIC, bz_crc};
-use ft_core::error::{Error, Result};
+use ft_base::error::{Error, Result};
 
 const BLOCK_SIZE: usize = 900_000;
 

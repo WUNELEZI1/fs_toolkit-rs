@@ -17,9 +17,9 @@
 use std::collections::BTreeMap;
 
 use ft_archive::compress::lz4;
-use ft_core::error::{Error, Result};
-use ft_core::io::RandomRead;
-use ft_core::traits::{Entry, EntryKind, FsReader};
+use ft_base::error::{Error, Result};
+use ft_base::io::RandomRead;
+use ft_base::traits::{Entry, EntryKind, FsReader};
 
 /// erofs directory entry: (display name, raw name bytes, inode, file type)
 type DirEntry = (String, Vec<u8>, u64, u8);
@@ -1386,7 +1386,7 @@ impl FsReader for ErofsReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_core::io::MemImage;
+    use ft_base::io::MemImage;
 
     fn sample_erofs() -> Vec<u8> {
         let bs = 4096usize;

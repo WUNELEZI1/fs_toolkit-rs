@@ -1,10 +1,16 @@
 [package]
-name = "ft-core"
+name = "ft-base"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.87"
 description = "Core error, random-read IO, filesystem traits and CRC-32 for fs-toolkit"
-license = "MIT"
+authors = ["The fs-toolkit contributors"]
+license = "Apache-2.0"
+homepage = "https://github.com/WUNELEZI1/fs_toolkit-rs"
 repository = "https://github.com/WUNELEZI1/fs_toolkit-rs"
+
+keywords = ["filesystem", "no-std"]
+categories = ["filesystem"]
+readme = "README.md"
 
 [dependencies]

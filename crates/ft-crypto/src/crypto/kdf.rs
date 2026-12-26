@@ -1,9 +1,9 @@
 //! Zero-dependency HMAC, HKDF and PBKDF2 built on the in-house SHA-256 / SHA-512.
 //!
-//! All digest comparisons use `ft_core::ct_eq` (constant time) and key material
-//! is accepted as plain bytes so callers can hold it in `ft_core::SecretBuf`.
+//! All digest comparisons use `ft_base::ct_eq` (constant time) and key material
+//! is accepted as plain bytes so callers can hold it in `ft_base::SecretBuf`.
 
-use ft_core::{Error, Result, ct_eq};
+use ft_base::{Error, Result, ct_eq};
 
 use crate::sha256::{Sha256, digest as sha256};
 use crate::sha512::{Sha512, digest as sha512};
@@ -33,10 +33,10 @@ where
     outer.extend_from_slice(&opad);
     outer.extend_from_slice(&ih);
     let out = hash(&outer);
-    ft_core::zeroize(&mut ipad);
-    ft_core::zeroize(&mut opad);
-    ft_core::zeroize(&mut inner);
-    ft_core::zeroize(&mut outer);
+    ft_base::zeroize(&mut ipad);
+    ft_base::zeroize(&mut opad);
+    ft_base::zeroize(&mut inner);
+    ft_base::zeroize(&mut outer);
     out
 }
 
@@ -85,12 +85,12 @@ pub fn hkdf_expand_sha256(prk: &[u8], info: &[u8], okm: &mut [u8]) -> Result<()>
         input.extend_from_slice(info);
         input.push(counter);
         t = hmac_sha256(prk, &input).to_vec();
-        ft_core::zeroize(&mut input);
+        ft_base::zeroize(&mut input);
         let take = (okm.len() - done).min(t.len());
         okm[done..done + take].copy_from_slice(&t[..take]);
         done += take;
         if done == okm.len() {
-            ft_core::zeroize(&mut t);
+            ft_base::zeroize(&mut t);
             return Ok(());
         }
     }
@@ -102,7 +102,7 @@ pub fn hkdf_sha256(ikm: &[u8], salt: &[u8], info: &[u8], okm: &mut [u8]) -> Resu
     let prk = hkdf_extract_sha256(salt, ikm);
     let res = hkdf_expand_sha256(&prk, info, okm);
     let mut prk_bytes = prk;
-    ft_core::zeroize(&mut prk_bytes);
+    ft_base::zeroize(&mut prk_bytes);
     res
 }
 
@@ -135,10 +135,10 @@ pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], rounds: u32, out: &mut [
         let start = (block - 1) * hlen;
         let take = (out.len() - start).min(hlen);
         out[start..start + take].copy_from_slice(&t[..take]);
-        ft_core::zeroize(&mut salt_block);
+        ft_base::zeroize(&mut salt_block);
     }
-    ft_core::zeroize(&mut u);
-    ft_core::zeroize(&mut t);
+    ft_base::zeroize(&mut u);
+    ft_base::zeroize(&mut t);
     Ok(())
 }
 

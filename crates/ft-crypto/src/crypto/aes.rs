@@ -4,7 +4,7 @@
 //! in GF(2^8) at runtime rather than looked up in a table, so no data-dependent
 //! memory access occurs. All block modes are branch-free with respect to secret data.
 
-use ft_core::{Error, Result};
+use ft_base::{Error, Result};
 
 /// GF(2^8) multiplication with AES irreducible polynomial 0x11B.
 #[inline]

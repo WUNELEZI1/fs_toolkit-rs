@@ -10,8 +10,8 @@
 //! consistent with the behavior of mtkclient-rs fs_shell's LpTranslator.
 
 use super::sha256;
-use ft_core::error::{Error, Result};
-use ft_core::io::RandomRead;
+use ft_base::error::{Error, Result};
+use ft_base::io::RandomRead;
 
 pub const LP_GEOMETRY_MAGIC: u32 = 0x674C_4164; // "dLAg" LE = "gDla"
 pub const LP_GEOMETRY_MAGIC_ALT: u32 = 0x616C_4467;
@@ -508,7 +508,7 @@ pub fn build_super_stub() -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_core::io::MemImage;
+    use ft_base::io::MemImage;
 
     fn put_u32(b: &mut [u8], o: usize, v: u32) {
         b[o..o + 4].copy_from_slice(&v.to_le_bytes());

@@ -19,8 +19,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
-use ft_core::error::{Error, Result};
-use ft_core::traits::{Content, EntryKind, FsWriter, Node};
+use ft_base::error::{Error, Result};
+use ft_base::traits::{Content, EntryKind, FsWriter, Node};
 
 const EROFS_MAGIC: u32 = 0xE0F5_E1E2;
 const BLOCK_SIZE: usize = 4096;
@@ -465,8 +465,8 @@ impl<'a> Sink<'a> {
 mod tests {
     use super::*;
     use crate::fs::erofs::reader::ErofsReader;
-    use ft_core::io::MemImage;
-    use ft_core::traits::FsReader;
+    use ft_base::io::MemImage;
+    use ft_base::traits::FsReader;
 
     #[test]
     fn erofs_writer_roundtrip() {
@@ -550,7 +550,7 @@ mod tests {
 
     #[test]
     fn erofs_writer_via_trait() {
-        use ft_core::traits::FsWriter;
+        use ft_base::traits::FsWriter;
         let nodes = vec![Node::file("a", b"hello".to_vec())];
         let mut w = ErofsWriter::new();
         let mut out = Vec::new();

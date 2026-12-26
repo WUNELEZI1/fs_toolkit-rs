@@ -13,9 +13,9 @@
 //! Parsing loads only the Central Directory (typically tens of KB), not the whole package into memory;
 //! individual entries are read on demand from `RandomRead` at an offset.
 
-use ft_core::crc32::Crc32;
-use ft_core::error::{Error, Result};
-use ft_core::io::RandomRead;
+use ft_base::crc32::Crc32;
+use ft_base::error::{Error, Result};
+use ft_base::io::RandomRead;
 
 const EOCD_SIG: u32 = 0x0605_4b50; // PK\x05\x06
 const CD_SIG: u32 = 0x0201_4b50; // PK\x01\x02
@@ -335,7 +335,7 @@ fn zip_lzma_decompress(data: &[u8], uncompressed_size: usize) -> Result<Vec<u8>>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_core::io::MemImage;
+    use ft_base::io::MemImage;
 
     /// Construct a minimal zip: two stored entries + one deflate entry.
     fn make_zip() -> Vec<u8> {

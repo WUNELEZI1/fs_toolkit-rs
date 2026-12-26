@@ -14,7 +14,7 @@
 //! Note: building the BWT/cftab/next tables naturally requires coordinated multi-array indexing, so `needless_range_loop` is kept.
 #![allow(clippy::needless_range_loop)]
 
-use ft_core::error::{Error, Result};
+use ft_base::error::{Error, Result};
 
 pub(crate) const BLOCK_MAGIC: u64 = 0x3141_5926_5359;
 pub(crate) const EOS_MAGIC: u64 = 0x1772_4538_5090;

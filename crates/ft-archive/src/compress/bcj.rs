@@ -5,7 +5,7 @@
 //! into absolute ones to improve LZMA2 compression; decoding performs the inverse
 //! transformation. Zero dependencies.
 
-use ft_core::error::{Error, Result};
+use ft_base::error::{Error, Result};
 
 /// Known non-LZMA2 xz filter IDs.
 pub const FILTER_DELTA: u64 = 0x03;

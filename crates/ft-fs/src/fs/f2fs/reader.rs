@@ -11,9 +11,9 @@
 
 use std::collections::BTreeMap;
 
-use ft_core::error::{Error, Result};
-use ft_core::io::RandomRead;
-use ft_core::traits::{Entry, EntryKind, FsReader};
+use ft_base::error::{Error, Result};
+use ft_base::io::RandomRead;
+use ft_base::traits::{Entry, EntryKind, FsReader};
 
 const F2FS_MAGIC: u32 = 0xF2F5_2010;
 const SUPER_OFFSET: u64 = 1024;
@@ -466,7 +466,7 @@ impl FsReader for F2fsReader<'_> {
 mod tests {
     use super::*;
     use crate::fs::f2fs::create_minimal_f2fs;
-    use ft_core::io::MemImage;
+    use ft_base::io::MemImage;
 
     #[test]
     fn f2fs_read_super_and_root() {

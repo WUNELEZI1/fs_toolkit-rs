@@ -11,7 +11,7 @@
 //! Only public-key verification, no private-key operations/key generation. Big-endian bytes in and out.
 
 use crate::sha256::digest as sha256;
-use ft_core::error::{Error, Result};
+use ft_base::error::{Error, Result};
 
 // ---- multi-precision integers (little-endian u32 limbs) --------------------
 
@@ -165,7 +165,7 @@ fn mod_pow(base: &[u32], exp: &[u32], n: &[u32]) -> Result<Vec<u32>> {
 #[inline]
 fn ct_select_vec(cond: bool, a: &[u32], b: &[u32]) -> Vec<u32> {
     (0..a.len())
-        .map(|i| ft_core::ct_select_u32(cond, a[i], b.get(i).copied().unwrap_or(0)))
+        .map(|i| ft_base::ct_select_u32(cond, a[i], b.get(i).copied().unwrap_or(0)))
         .collect()
 }
 
@@ -347,12 +347,12 @@ pub fn verify_pkcs1_sha256(
     let mut sep = 0usize;
     let mut seen_sep = 0u8;
     for (i, &byte) in em.iter().enumerate().skip(2) {
-        let is_ff = ft_core::ct_eq(&[byte], &[0xFF]) as u8;
-        let is_zero = ft_core::ct_eq(&[byte], &[0x00]) as u8;
+        let is_ff = ft_base::ct_eq(&[byte], &[0xFF]) as u8;
+        let is_zero = ft_base::ct_eq(&[byte], &[0x00]) as u8;
         let active = 1u8 ^ seen_sep;
         bad |= (active & !(is_ff | is_zero)) as usize; // only 0xFF then 0x00
         let zero_here = active & is_zero;
-        sep = ft_core::ct_select_u32(zero_here != 0, i as u32, sep as u32) as usize;
+        sep = ft_base::ct_select_u32(zero_here != 0, i as u32, sep as u32) as usize;
         seen_sep |= zero_here;
     }
     bad |= (1u8 ^ seen_sep) as usize; // separator must exist

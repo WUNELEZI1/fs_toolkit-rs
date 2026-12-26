@@ -15,7 +15,7 @@ pub use bootimg::{
     open as bootimg_open, repack as bootimg_repack, unpack as bootimg_unpack,
 };
 pub use dtb::{DeviceTree, DtNode, DtProperty};
-pub use ft_core::crc32::Crc32;
+pub use ft_base::crc32::Crc32;
 pub use gpt::{GUID_EFI, GUID_LINUX_FS, GptEntry, GptTable};
 pub use payload::{
     Extent as PayloadExtent, InstallOp as PayloadInstallOp, Manifest as PayloadManifest,

@@ -4,10 +4,16 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.87"
 description = "Zero-dependency Android image format parsing: sparse, gpt, super, boot, payload"
-license = "MIT"
+authors = ["The fs-toolkit contributors"]
+license = "Apache-2.0"
+homepage = "https://github.com/WUNELEZI1/fs_toolkit-rs"
 repository = "https://github.com/WUNELEZI1/fs_toolkit-rs"
 
+keywords = ["android", "embedded"]
+categories = ["android"]
+readme = "README.md"
+
 [dependencies]
-ft-core = { path = "../ft-core" }
-ft-crypto = { path = "../ft-crypto" }
-ft-archive = { path = "../ft-archive" }
+ft-base = { version = "0.1.0", path = "../ft-base" }
+ft-crypto = { version = "0.1.0", path = "../ft-crypto" }
+ft-archive = { version = "0.1.0", path = "../ft-archive" }

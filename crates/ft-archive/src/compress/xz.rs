@@ -7,7 +7,7 @@
 //! Current implementation: fully parses the xz container and LZMA2 uncompressed blocks; LZMA compressed blocks are
 //! decoded by `lzma2_lzma_chunk` (see the LZMA decoder in the same file).
 
-use ft_core::error::{Error, Result};
+use ft_base::error::{Error, Result};
 
 use crate::compress::bcj;
 
@@ -25,7 +25,7 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>> {
     // stream flags CRC verification (CRC32 of the 2 flag bytes)
     let flags = &data[6..8];
     let want_flag_crc = u32::from_le_bytes(data[8..12].try_into().unwrap());
-    let mut fc = ft_core::crc32::Crc32::new();
+    let mut fc = ft_base::crc32::Crc32::new();
     fc.feed(flags);
     if fc.finalize() != want_flag_crc {
         return Err(Error::msg("xz: stream header flags CRC error"));
@@ -115,7 +115,7 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>> {
     }
     // footer CRC32 covers backward_size(4) + stream_flags(2), 6 bytes total.
     let want_crc = u32::from_le_bytes(data[data.len() - 12..data.len() - 8].try_into().unwrap());
-    let mut fc = ft_core::crc32::Crc32::new();
+    let mut fc = ft_base::crc32::Crc32::new();
     fc.feed(&data[data.len() - 8..data.len() - 2]);
     if fc.finalize() != want_crc {
         return Err(Error::msg("xz: footer CRC32 check failed"));
@@ -429,7 +429,7 @@ pub fn compress(data: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn crc32(data: &[u8]) -> u32 {
-    let mut c = ft_core::crc32::Crc32::new();
+    let mut c = ft_base::crc32::Crc32::new();
     c.feed(data);
     c.finalize()
 }
@@ -475,7 +475,7 @@ mod tests {
         // hand-build an xz stream (with a non-compressed LZMA2 block).
         // stream header: magic + flags(check type=0x01 CRC32) + CRC32(flags)
         let flags: [u8; 2] = [0x00, 0x01];
-        let mut fc = ft_core::crc32::Crc32::new();
+        let mut fc = ft_base::crc32::Crc32::new();
         fc.feed(&flags);
         let mut stream = Vec::new();
         stream.extend_from_slice(STREAM_MAGIC);

@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ft_core::error::{Error, Result};
-use ft_core::io::RandomRead;
+use ft_base::error::{Error, Result};
+use ft_base::io::RandomRead;
 
 pub const VENDOR_BOOT_MAGIC: &[u8; 8] = b"VNDRBOOT";
 const ARGS_SIZE: usize = 2048;
@@ -476,7 +476,7 @@ pub fn repack(dir: &Path, out_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_core::io::MemImage;
+    use ft_base::io::MemImage;
 
     fn make_vboot(version: u32, vr: &[u8], dtb: &[u8], table: &[u8], bootconfig: &[u8]) -> Vec<u8> {
         let ps = 4096usize;

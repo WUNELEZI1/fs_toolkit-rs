@@ -1,7 +1,7 @@
 //! Pure Rust LZ4 block decompression (erofs uses LZ4/LZ4HC compressed blocks, not LZ4 frame format).
 //! Zero external dependencies, supports standard LZ4 block: token(1) + literals + offset(2) + match length extension.
 
-use ft_core::error::{Error, Result};
+use ft_base::error::{Error, Result};
 
 /// Decompress an LZ4 block, returning the decompressed bytes.
 /// When `expected_size` > 0, verify the decompressed size exactly (erofs knows the original size from the inode).

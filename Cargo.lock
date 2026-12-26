@@ -7,7 +7,7 @@ name = "fs-toolkit"
 version = "0.1.0"
 dependencies = [
  "ft-archive",
- "ft-core",
+ "ft-base",
  "ft-crypto",
  "ft-fs",
  "ft-image",
@@ -17,18 +17,18 @@ dependencies = [
 name = "ft-archive"
 version = "0.1.0"
 dependencies = [
- "ft-core",
+ "ft-base",
 ]
 
 [[package]]
-name = "ft-core"
+name = "ft-base"
 version = "0.1.0"
 
 [[package]]
 name = "ft-crypto"
 version = "0.1.0"
 dependencies = [
- "ft-core",
+ "ft-base",
 ]
 
 [[package]]
@@ -36,7 +36,7 @@ name = "ft-fs"
 version = "0.1.0"
 dependencies = [
  "ft-archive",
- "ft-core",
+ "ft-base",
  "ft-crypto",
  "ft-image",
 ]
@@ -46,6 +46,6 @@ name = "ft-image"
 version = "0.1.0"
 dependencies = [
  "ft-archive",
- "ft-core",
+ "ft-base",
  "ft-crypto",
 ]

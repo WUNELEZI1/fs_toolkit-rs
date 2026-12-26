@@ -17,7 +17,7 @@
 //! the implicit weight is written at `oSize` rather than `last+1`, avoiding Huffman code table misalignment from middle zeros.
 //! Verified against authoritative zstd C symbol-by-symbol dumps + 200/200 skewed samples cross-checked with Python zstandard.
 
-use ft_core::error::{Error, Result};
+use ft_base::error::{Error, Result};
 
 // ============================================================================
 // reverse bit reader

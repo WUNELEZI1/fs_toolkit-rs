@@ -14,5 +14,5 @@ pub mod prelude {
         BootHeader, DeviceTree, GptEntry, LpMetadataSpec, Payload, SparseChunk, SparseError,
         SparseImage, bootimg, dtb, gpt, payload, sparse, superimg, vboot,
     };
-    pub use ft_core::prelude::*;
+    pub use ft_base::prelude::*;
 }

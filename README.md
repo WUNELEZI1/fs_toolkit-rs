@@ -11,7 +11,7 @@ English · [简体中文](README_zh.md) · [Русский](README_ru.md)
 - **Role**: a Cargo workspace of 5 focused crates plus the `fs-toolkit` aggregation facade. Downstream projects can depend on the whole toolkit or pick only the layers they need. The `fstool` CLI exists only as a regression harness.
 - **Platform**: Windows x86_64 and host targets (edition 2024 / Rust 1.87+).
 - **Dependencies**: zero third-party dependencies — compression, cryptography, archives and filesystems are all implemented from scratch; the workspace crates depend only on each other via local paths.
-- **License**: MIT, see [LICENSE](LICENSE).
+- **License**: Apache-2.0, see [LICENSE](LICENSE).
 
 ## 1. Capability matrix
 
@@ -70,7 +70,7 @@ The erofs reader implements kernel `zmap.c`-style compact indexing, big pcluster
 | `crc32c` | CRC32C |
 | `cpio` | newc 070701 / 070702 (CRC), boot ramdisk parse and rewrite |
 | `zip` | Central Directory parse, `payload.bin` extraction from OTA zip; stored / deflate / bzip2 / LZMA / zstd / xz methods |
-| `brotli` | pure-Rust RFC 7932 Brotli decoder (WBITS 10..=24, context maps, 122,784-byte static dictionary); adapted from oxiarc-brotli (Apache-2.0, see `crates/ft-archive/LICENSE-APACHE`) |
+| `brotli` | pure-Rust RFC 7932 Brotli decoder (WBITS 10..=24, context maps, 122,784-byte static dictionary) |
 | `rsa` | PKCS#1 v1.5 SHA-256 signature verification, X.509 SPKI / certificate DER parsing, multi-precision modular exponentiation |
 | `siphash` | SipHash-2-4 (`SipHasher24`, `hash_inode`) for fscrypt `IV_INO_LBLK_32`, API-compatible with the `siphasher` crate's key handling |
 
@@ -147,13 +147,22 @@ The fscrypt policy xattr is named `c` with name index **9** (locked by constants
 ## 4. Known boundaries (explicit rejection, never silent corruption)
 
 - Zucchini executable reference deltas (require architecture-specific disassembly; NoOp elements are fully supported)
-- LZ4DIFF blocks with `sha256_hash` / `postfix_bspatch` (require byte-exact liblz4 HC output)
+- LZ4DIFF `sha256_hash` verification when the in-house LZ4 compressor differs byte-wise from the liblz4 HC version used to generate the patch (explicit error; `postfix_bspatch` correction is supported)
 - erofs SHIFTED / INTERLACED pcluster compression, multi-device chunk maps
 - bzip2 randomized blocks, ZIP multi-disk / Deflate64, sparse minor > 1, Brotli encoding (decoder only)
 
 Design principle: **an explicit error is preferable to silently producing wrong data.**
 
-## 5. Further reading
+## 5. Publishing
+
+All six crates are licensed under Apache-2.0 and carry complete crates.io metadata.
+Publish in dependency order after `cargo login` (or setting `CARGO_REGISTRY_TOKEN`):
+
+```bash
+./scripts/publish.sh
+```
+
+## 6. Further reading
 
 - `RESEARCH.md` — firmware sources, format references and validation methodology.
 - `examples/verify_real_boot.rs` / `verify_real_ota.rs` — real-image verification harnesses.

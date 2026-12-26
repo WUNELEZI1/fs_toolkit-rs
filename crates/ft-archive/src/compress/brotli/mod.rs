@@ -14,7 +14,7 @@ pub mod error;
 pub mod huffman;
 pub mod tables;
 
-use ft_core::Result;
+use ft_base::Result;
 
 /// Decompress a Brotli stream (256 MiB safety cap).
 pub fn decompress(data: &[u8]) -> Result<Vec<u8>> {
