@@ -9,6 +9,7 @@ pub mod sparse;
 pub mod superimg;
 pub mod vboot;
 pub mod zucchini;
+pub mod zucchini_exe;
 
 pub use bootimg::{
     BootHeader, PART_NAMES as BOOT_PART_NAMES, Part as BootPart, Version as BootVersion,

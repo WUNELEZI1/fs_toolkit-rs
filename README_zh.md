@@ -98,7 +98,7 @@ erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、
 | BSDIFF (5) / SOURCE_BSDIFF (6) | ✅ | BSDIFF40 补丁，bz2 解压 ctrl/diff/extra 三块 |
 | PUFFDIFF | ✅ | BSDIFF40 结构 + raw DEFLATE |
 | BROTLI_BSDIFF (10) | ✅ | BSDF2 格式，控制/差分/额外段各自 bzip2/brotli/无压缩 |
-| ZUCCHINI (11) | ✅* | brotli 压缩的 Ensemble Patch；支持 NoOp 元素，可执行引用重定位明确拒绝 |
+| ZUCCHINI (11) | ✅* | brotli 压缩的 Ensemble Patch；支持 NoOp、`EA64`、`Ex64` 元素，其余可执行类型明确拒绝 |
 | LZ4DIFF_BSDIFF (12) / LZ4DIFF_PUFFDIFF (13) | ✅* | LZ4 块表 + 内层 BSDIFF/PUFFDIFF；含 `sha256_hash`/`postfix_bspatch` 的块明确拒绝 |
 
 ## 2. fstool CLI
@@ -151,7 +151,7 @@ fscrypt policy 的扩展属性名是 `c`、name index 是 **9**。
 
 ## 4. 已知边界（明确拒绝，非静默错误）
 
-- Zucchini 可执行文件的引用重定位（需按架构反汇编；NoOp 元素完整支持）
+- Zucchini 除 `EA64` / `Ex64` 外的可执行元素（`EA32`、`DEX `、`Px86`、`Px64`、`Ex86`、`ZTF `）
 - LZ4DIFF 的 `sha256_hash` 校验在自研 LZ4 与生成 patch 所用 liblz4 HC 版本字节不一致时明确报错（`postfix_bspatch` 修正已支持）
 - erofs SHIFTED / INTERLACED pcluster、多设备 chunk 映射
 - bzip2 randomized、ZIP 分卷 / Deflate64、sparse minor > 1、Brotli 编码（仅解码）

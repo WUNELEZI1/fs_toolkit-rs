@@ -59,3 +59,27 @@ fn zucchini_oracle_noop_patch() {
         new
     );
 }
+
+#[test]
+fn zucchini_oracle_ea64_executable_patch() {
+    let dir = format!("{}/tests/fixtures/zucchini", env!("CARGO_MANIFEST_DIR"));
+    let old = std::fs::read(format!("{dir}/ea64_oracle.old")).unwrap();
+    let new = std::fs::read(format!("{dir}/ea64_oracle.new")).unwrap();
+    let patch = std::fs::read(format!("{dir}/ea64_oracle.patch")).unwrap();
+    assert_eq!(
+        fs_toolkit::image::zucchini::apply(&old, &patch).unwrap(),
+        new
+    );
+}
+
+#[test]
+fn zucchini_oracle_ex64_executable_patch() {
+    let dir = format!("{}/tests/fixtures/zucchini", env!("CARGO_MANIFEST_DIR"));
+    let old = std::fs::read(format!("{dir}/ex64_oracle.old")).unwrap();
+    let new = std::fs::read(format!("{dir}/ex64_oracle.new")).unwrap();
+    let patch = std::fs::read(format!("{dir}/ex64_oracle.patch")).unwrap();
+    assert_eq!(
+        fs_toolkit::image::zucchini::apply(&old, &patch).unwrap(),
+        new
+    );
+}

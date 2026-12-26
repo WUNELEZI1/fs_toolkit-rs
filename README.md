@@ -62,7 +62,7 @@ The erofs reader implements kernel `zmap.c`-style compact indexing, big pcluster
 | `superimg` | super dynamic partitions + `lp_metadata` parse and writer (logical partition table) |
 | `bootimg` | boot / recovery v0–v4 full header; unpack / repack (kernel/ramdisk/second/dtb/dtbo/signature + manifest); ramdisk recompression via gzip / lz4-frame / lz4-legacy / xz / zstd / raw |
 | `vboot` | vendor_boot v3/v4 parse; unpack / repack (vendor_ramdisk table, bootconfig) |
-| `zucchini` | Zucchini Ensemble Patch 1.0 reader/applier (NoOp elements: CRC32, equivalences, extra_data, raw_deltas) |
+| `zucchini` | Zucchini Ensemble Patch 1.0/2.0 reader/applier (NoOp, ELF x86-64 `Ex64` and ELF AArch64 `EA64` elements: CRC32, equivalences, extra_data, raw_deltas, reference_deltas) |
 | `lz4diff` | LZ4DIFF patch reader/applier (block tables, BSDIFF/PUFFDIFF inner patch, LZ4 block recompression) |
 | `payload` | OTA `payload.bin` parse + full/incremental partition extraction (REPLACE family, ZERO/DISCARD, MOVE, SOURCE_COPY, BSDIFF / SOURCE_BSDIFF, BROTLI_BSDIFF (BSDF2), PUFFDIFF, ZUCCHINI, LZ4DIFF_BSDIFF / LZ4DIFF_PUFFDIFF) |
 | `sha256` | in-house SHA-256 (FIPS 180-4), one-shot `digest` + streaming `Sha256` hasher |
@@ -98,7 +98,7 @@ The erofs reader implements kernel `zmap.c`-style compact indexing, big pcluster
 | BSDIFF (3) / SOURCE_BSDIFF (5) | ✅ | BSDIFF40 patch, bz2-decompressed ctrl/diff/extra; SOURCE_BSDIFF requires `--old` |
 | PUFFDIFF | ✅ | BSDIFF40 layout + raw DEFLATE |
 | BROTLI_BSDIFF (10) | ✅ | BSDF2 format, per-stream bzip2/brotli/none |
-| ZUCCHINI (11) | ✅* | brotli-compressed Ensemble Patch; NoOp elements supported, executable reference deltas rejected explicitly |
+| ZUCCHINI (11) | ✅* | brotli-compressed Ensemble Patch; NoOp, `EA64`, `Ex64` elements supported; other executable types rejected explicitly |
 | LZ4DIFF_BSDIFF (12) / LZ4DIFF_PUFFDIFF (13) | ✅* | LZ4 block tables + inner BSDIFF/PUFFDIFF; blocks with `sha256_hash`/`postfix_bspatch` rejected explicitly |
 
 ## 2. fstool CLI
@@ -157,7 +157,7 @@ The fscrypt policy xattr is named `c` with name index **9** (locked by constants
 
 ## 4. Known boundaries (explicit rejection, never silent corruption)
 
-- Zucchini executable reference deltas (require architecture-specific disassembly; NoOp elements are fully supported)
+- Zucchini executable elements other than `EA64` / `Ex64` (`EA32`, `DEX `, `Px86`, `Px64`, `Ex86`, `ZTF `)
 - LZ4DIFF `sha256_hash` verification when the in-house LZ4 compressor differs byte-wise from the liblz4 HC version used to generate the patch (explicit error; `postfix_bspatch` correction is supported)
 - erofs SHIFTED / INTERLACED pcluster compression, multi-device chunk maps
 - bzip2 randomized blocks, ZIP multi-disk / Deflate64, sparse minor > 1, Brotli encoding (decoder only)
