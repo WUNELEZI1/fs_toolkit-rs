@@ -304,6 +304,464 @@ pub fn ramdisk_table<R: RandomRead + ?Sized>(
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// v4 fragment-level parsing / editing / repacking, bootconfig, explicit pack
+// ---------------------------------------------------------------------------
+
+use super::bootimg::{compress_cpio, detect_compression_name};
+
+/// A v4 `vendor_ramdisk` fragment with its compression format and lazy CPIO helpers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VendorRamdiskFragment {
+    pub name: String,
+    pub ty: RamdiskType,
+    pub board_id: [u32; 16],
+    /// Compression format name: `raw`, `gzip`, `lz4-frame`, `lz4-legacy`, `xz`, `zstd`.
+    pub format: String,
+    /// On-disk fragment bytes (compressed or raw CPIO).
+    pub raw: Vec<u8>,
+}
+
+impl VendorRamdiskFragment {
+    /// Return the decompressed CPIO bytes of this fragment.
+    pub fn cpio_bytes(&self) -> Result<Vec<u8>> {
+        if self.raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        let unpacked = fs_toolkit_archive::compress::decompress_auto(&self.raw)?;
+        if unpacked.len() < 6
+            || (&unpacked[..6] != fs_toolkit_archive::archive::cpio::NEWC_MAGIC
+                && &unpacked[..6] != fs_toolkit_archive::archive::cpio::CRC_MAGIC)
+        {
+            return Err(Error::msg(format!(
+                "vendor_ramdisk fragment '{}' is not a CPIO archive",
+                self.name
+            )));
+        }
+        Ok(unpacked)
+    }
+
+    /// Parse the fragment's CPIO entries.
+    pub fn parse_cpio(&self) -> Result<Vec<fs_toolkit_archive::archive::cpio::CpioEntry>> {
+        let bytes = self.cpio_bytes()?;
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        fs_toolkit_archive::archive::cpio::parse(&bytes)
+    }
+
+    /// Create a fragment from CPIO entries using the given compression format name
+    /// (`raw`, `gzip`, `lz4-frame`, `lz4-legacy`, `xz`, `zstd`).
+    pub fn from_cpio(
+        entries: &[fs_toolkit_archive::archive::cpio::CpioEntry],
+        name: impl Into<String>,
+        ty: RamdiskType,
+        board_id: [u32; 16],
+        format: &str,
+    ) -> Result<Self> {
+        let cpio = fs_toolkit_archive::archive::cpio::build(entries)?;
+        let compressed = if format == "raw" {
+            cpio
+        } else {
+            compress_cpio(&cpio, format)?
+        };
+        if compressed.len() > u32::MAX as usize {
+            return Err(Error::msg("vendor_ramdisk fragment exceeds u32 size"));
+        }
+        Ok(Self {
+            name: name.into(),
+            ty,
+            board_id,
+            format: format.to_string(),
+            raw: compressed,
+        })
+    }
+
+    /// Replace the fragment contents by re-serializing `entries` and recompressing with the
+    /// fragment's original `format` (keeps name/type/board_id).
+    pub fn replace_cpio(
+        &mut self,
+        entries: &[fs_toolkit_archive::archive::cpio::CpioEntry],
+    ) -> Result<()> {
+        let cpio = fs_toolkit_archive::archive::cpio::build(entries)?;
+        let compressed = if self.format == "raw" {
+            cpio
+        } else {
+            compress_cpio(&cpio, &self.format)?
+        };
+        if compressed.len() > u32::MAX as usize {
+            return Err(Error::msg("vendor_ramdisk fragment exceeds u32 size"));
+        }
+        self.raw = compressed;
+        Ok(())
+    }
+
+    /// Replace the fragment bytes verbatim (format is re-detected from the new bytes).
+    pub fn replace_raw(&mut self, raw: Vec<u8>) {
+        self.format = detect_compression_name(&raw).to_string();
+        self.raw = raw;
+    }
+}
+
+/// Unpack every v4 `vendor_ramdisk` fragment according to `vendor_ramdisk_table`.
+///
+/// Rejects `vendor_boot` v3 explicitly (v3 has a single monolithic `vendor_ramdisk` and no
+/// table/bootconfig; use [`part`] instead).
+pub fn unpack_ramdisk_fragments<R: RandomRead + ?Sized>(
+    io: &mut R,
+    h: &VendorBootHeader,
+) -> Result<Vec<VendorRamdiskFragment>> {
+    if h.version != 4 {
+        return Err(Error::msg(
+            "vendor_boot v3 has no ramdisk table / fragments; only v4 is fragment-editable",
+        ));
+    }
+    let entries = ramdisk_table(io, h)?;
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let vr = part(io, h, "vendor_ramdisk")?;
+    let mut out = Vec::with_capacity(entries.len());
+    for e in entries {
+        let start = e.offset as usize;
+        let len = e.size as usize;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| Error::msg("vendor_ramdisk fragment offset overflow"))?;
+        if end > vr.len() {
+            return Err(Error::msg(format!(
+                "vendor_ramdisk fragment '{}' out of bounds ({start}+{len} > {})",
+                e.name,
+                vr.len()
+            )));
+        }
+        let raw = vr[start..end].to_vec();
+        let format = detect_compression_name(&raw).to_string();
+        out.push(VendorRamdiskFragment {
+            name: e.name,
+            ty: e.ty,
+            board_id: e.board_id,
+            format,
+            raw,
+        });
+    }
+    Ok(out)
+}
+
+/// Concatenate fragment payloads (each fragment start 4-byte aligned with zero padding) and
+/// rebuild a `vendor_ramdisk_table` matching the new offsets/sizes.
+///
+/// Returns `(vendor_ramdisk_bytes, table_bytes)`. `table_entry_size` of 0 uses 108 (v4 default).
+pub fn build_vendor_ramdisk_and_table(
+    fragments: &[VendorRamdiskFragment],
+    table_entry_size: u32,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let esz = if table_entry_size == 0 {
+        TABLE_ENTRY_SIZE
+    } else {
+        table_entry_size
+    };
+    if !(TABLE_ENTRY_SIZE..=4096).contains(&esz) {
+        return Err(Error::msg(format!(
+            "invalid vendor_ramdisk_table entry size {esz}"
+        )));
+    }
+    let mut vr: Vec<u8> = Vec::new();
+    let mut table = vec![0u8; esz as usize * fragments.len()];
+    for (i, f) in fragments.iter().enumerate() {
+        let offset = align_up(vr.len() as u64, 4) as usize;
+        vr.resize(offset, 0);
+        if f.raw.len() > u32::MAX as usize || offset > u32::MAX as usize {
+            return Err(Error::msg("vendor_ramdisk exceeds 32-bit table limits"));
+        }
+        vr.extend_from_slice(&f.raw);
+        let entry = RamdiskEntry {
+            size: f.raw.len() as u32,
+            offset: offset as u32,
+            ty: f.ty,
+            name: f.name.clone(),
+            board_id: f.board_id,
+        };
+        let start = i * esz as usize;
+        entry.write(&mut table[start..start + esz as usize]);
+    }
+    Ok((vr, table))
+}
+
+/// Explicitly pack a vendor_boot v3/v4 image from in-memory parts (no filesystem mtimes).
+///
+/// - v3: `ramdisk_table` and `bootconfig` must be empty (rejected otherwise).
+/// - v4: `ramdisk_table` bytes are written as-is; header `vendor_ramdisk_table_size`,
+///   `entry_num`, `entry_size` and `bootconfig_size` are recomputed. Build the table with
+///   [`build_vendor_ramdisk_and_table`] after editing fragments.
+pub fn pack_from_parts(
+    h: &VendorBootHeader,
+    vendor_ramdisk: &[u8],
+    dtb: &[u8],
+    ramdisk_table: &[u8],
+    bootconfig: &[u8],
+) -> Result<Vec<u8>> {
+    if !(3..=4).contains(&h.version) {
+        return Err(Error::msg(format!(
+            "unsupported vendor_boot version {}",
+            h.version
+        )));
+    }
+    let page_size = h.page_size;
+    if page_size == 0 || !page_size.is_power_of_two() {
+        return Err(Error::msg(format!("invalid page_size: {page_size}")));
+    }
+    let min_hdr = if h.version == 4 {
+        V4_HEADER_SIZE
+    } else {
+        V3_HEADER_SIZE
+    };
+    let header_size = if h.header_size == 0 {
+        min_hdr
+    } else {
+        h.header_size
+    };
+    if header_size < min_hdr || header_size as usize > page_size as usize || header_size > 4096 {
+        return Err(Error::msg(format!(
+            "invalid vendor_boot header_size {header_size} (min {min_hdr}, max {})",
+            page_size.min(4096)
+        )));
+    }
+    if vendor_ramdisk.len() > u32::MAX as usize
+        || dtb.len() > u32::MAX as usize
+        || ramdisk_table.len() > u32::MAX as usize
+        || bootconfig.len() > u32::MAX as usize
+    {
+        return Err(Error::msg("vendor_boot part exceeds 32-bit size field"));
+    }
+    if h.version == 3 && (!ramdisk_table.is_empty() || !bootconfig.is_empty()) {
+        return Err(Error::msg(
+            "vendor_boot v3 does not support vendor_ramdisk_table or bootconfig",
+        ));
+    }
+    let entry_size = if h.table_entry_size == 0 {
+        TABLE_ENTRY_SIZE
+    } else {
+        h.table_entry_size
+    };
+    let entry_num = if h.version == 4 && !ramdisk_table.is_empty() {
+        if entry_size < TABLE_ENTRY_SIZE || entry_size as usize > 4096 {
+            return Err(Error::msg(format!(
+                "invalid vendor_ramdisk_table entry size {entry_size}"
+            )));
+        }
+        if !ramdisk_table.len().is_multiple_of(entry_size as usize) {
+            return Err(Error::msg(
+                "vendor_ramdisk_table size is not a multiple of entry_size",
+            ));
+        }
+        (ramdisk_table.len() / entry_size as usize) as u32
+    } else {
+        0
+    };
+
+    let ps = page_size as u64;
+    let hdr_len = align_up(header_size as u64, ps) as usize;
+    let mut hdr = vec![0u8; hdr_len];
+    hdr[0..8].copy_from_slice(VENDOR_BOOT_MAGIC);
+    hdr[8..12].copy_from_slice(&h.version.to_le_bytes());
+    hdr[12..16].copy_from_slice(&page_size.to_le_bytes());
+    hdr[16..20].copy_from_slice(&h.kernel_addr.to_le_bytes());
+    hdr[20..24].copy_from_slice(&h.ramdisk_addr.to_le_bytes());
+    hdr[24..28].copy_from_slice(&(vendor_ramdisk.len() as u32).to_le_bytes());
+    let cb = h.cmdline.as_bytes();
+    let cn = cb.len().min(ARGS_SIZE - 1);
+    hdr[28..28 + cn].copy_from_slice(&cb[..cn]);
+    hdr[2076..2080].copy_from_slice(&h.tags_addr.to_le_bytes());
+    let nb = h.name.as_bytes();
+    let nn = nb.len().min(NAME_SIZE - 1);
+    hdr[2080..2080 + nn].copy_from_slice(&nb[..nn]);
+    hdr[2096..2100].copy_from_slice(&header_size.to_le_bytes());
+    hdr[2100..2104].copy_from_slice(&(dtb.len() as u32).to_le_bytes());
+    hdr[2104..2112].copy_from_slice(&h.dtb_addr.to_le_bytes());
+    if h.version == 4 {
+        hdr[2112..2116].copy_from_slice(&(ramdisk_table.len() as u32).to_le_bytes());
+        hdr[2116..2120].copy_from_slice(&entry_num.to_le_bytes());
+        hdr[2120..2124].copy_from_slice(&entry_size.to_le_bytes());
+        hdr[2124..2128].copy_from_slice(&(bootconfig.len() as u32).to_le_bytes());
+    }
+    let mut out = hdr;
+    let push_padded = |out: &mut Vec<u8>, data: &[u8]| {
+        out.extend_from_slice(data);
+        out.resize(align_up(out.len() as u64, ps) as usize, 0);
+    };
+    push_padded(&mut out, vendor_ramdisk);
+    push_padded(&mut out, dtb);
+    if h.version == 4 {
+        push_padded(&mut out, ramdisk_table);
+        push_padded(&mut out, bootconfig);
+    }
+    Ok(out)
+}
+
+/// Editable key/value view over a `vendor_boot` v4 `bootconfig` block.
+///
+/// Accepts both newline-separated text (`key=value\n`, as written by `mkbootimg --bootconfig`)
+/// and NUL-separated parameters (`key=value\0`). Comments (`# ...`) and blank lines are
+/// preserved; duplicate keys resolve to the last occurrence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootConfig {
+    lines: Vec<String>,
+    sep: u8,
+    trailing_sep: bool,
+}
+
+impl BootConfig {
+    /// Parse bootconfig bytes (must be valid UTF-8).
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let text =
+            std::str::from_utf8(bytes).map_err(|_| Error::msg("bootconfig is not valid UTF-8"))?;
+        if bytes.is_empty() {
+            return Ok(Self {
+                lines: Vec::new(),
+                sep: b'\n',
+                trailing_sep: true,
+            });
+        }
+        let sep = if bytes.contains(&b'\n') { b'\n' } else { 0 };
+        let mut lines: Vec<String> = Vec::new();
+        let mut trailing_sep = false;
+        for raw in text.split(sep as char) {
+            lines.push(raw.strip_suffix('\r').unwrap_or(raw).to_string());
+        }
+        if lines.last().is_some_and(|s| s.is_empty()) {
+            lines.pop();
+            trailing_sep = true;
+        }
+        Ok(Self {
+            lines,
+            sep,
+            trailing_sep,
+        })
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::parse(bytes)
+    }
+
+    fn validate_key(key: &str) -> Result<()> {
+        if key.is_empty()
+            || key.contains('=')
+            || key.contains('\n')
+            || key.contains('\r')
+            || key.contains('\0')
+            || key.trim() != key
+        {
+            return Err(Error::msg("invalid bootconfig key"));
+        }
+        Ok(())
+    }
+
+    fn validate_value(value: &str) -> Result<()> {
+        if value.contains('\n') || value.contains('\r') || value.contains('\0') {
+            return Err(Error::msg("bootconfig value must be a single line"));
+        }
+        Ok(())
+    }
+
+    /// Look up a key (last occurrence wins).
+    pub fn get(&self, key: &str) -> Option<&str> {
+        for line in self.lines.iter().rev() {
+            let l = line.trim();
+            if l.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = l.split_once('=') {
+                if k.trim() == key {
+                    return Some(v.trim());
+                }
+            }
+        }
+        None
+    }
+
+    /// All values for a key in file order.
+    pub fn get_all(&self, key: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        for line in &self.lines {
+            let l = line.trim();
+            if l.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = l.split_once('=') {
+                if k.trim() == key {
+                    out.push(v.trim());
+                }
+            }
+        }
+        out
+    }
+
+    /// All keys in file order (deduplicated, keeping first occurrence order).
+    pub fn keys(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        for line in &self.lines {
+            let l = line.trim();
+            if l.starts_with('#') {
+                continue;
+            }
+            if let Some((k, _)) = l.split_once('=') {
+                let k = k.trim();
+                if !out.contains(&k) {
+                    out.push(k);
+                }
+            }
+        }
+        out
+    }
+
+    /// Set `key=value`: updates the last matching assignment in place, or appends a new line.
+    pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
+        Self::validate_key(key)?;
+        Self::validate_value(value)?;
+        let new_line = format!("{key}={value}");
+        if let Some(pos) = self.lines.iter().rposition(|line| {
+            let l = line.trim();
+            !l.starts_with('#') && l.split_once('=').is_some_and(|(k, _)| k.trim() == key)
+        }) {
+            self.lines[pos] = new_line;
+        } else {
+            self.lines.push(new_line);
+            self.trailing_sep = true;
+        }
+        Ok(())
+    }
+
+    /// Remove all assignments for `key`; returns how many lines were removed.
+    pub fn remove(&mut self, key: &str) -> usize {
+        let before = self.lines.len();
+        self.lines.retain(|line| {
+            let l = line.trim();
+            l.starts_with('#') || !l.split_once('=').is_some_and(|(k, _)| k.trim() == key)
+        });
+        before - self.lines.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.iter().all(|l| l.trim().is_empty())
+    }
+
+    /// Serialize back to bytes preserving separator style and trailing separator behavior.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        if self.lines.is_empty() {
+            return Vec::new();
+        }
+        let mut out = self
+            .lines
+            .join(&(self.sep as char).to_string())
+            .into_bytes();
+        if self.trailing_sep {
+            out.push(self.sep);
+        }
+        out
+    }
+}
+
 const MANIFEST: &str = "vendor_boot.manifest";
 
 /// Unpack vendor_boot into a directory: raw bytes of each partition + manifest; for v4, also split out fragments per table entry.
@@ -605,5 +1063,212 @@ mod tests {
         let img = vec![0u8; 4096];
         let mut io = MemImage::new(&img);
         assert!(open(&mut io).is_err());
+    }
+
+    fn sample_v4_with_fragments() -> (Vec<u8>, Vec<Vec<u8>>) {
+        use fs_toolkit_archive::archive::cpio::{self, CpioEntry};
+        let c1 = cpio::build(&[
+            CpioEntry::file("init", b"#!/system/bin/sh\n".to_vec()),
+            CpioEntry::dir("etc"),
+            CpioEntry::file("etc/fstab", b"system / ext4 ro\n".to_vec()),
+        ])
+        .unwrap();
+        let c2 = cpio::build(&[CpioEntry::file("vendor_mod.ko", vec![0x7F; 1024])]).unwrap();
+        let c3 = cpio::build(&[CpioEntry::file("recovery_only", b"1".to_vec())]).unwrap();
+        let f1 = compress_cpio(&c1, "gzip").unwrap();
+        let f2 = compress_cpio(&c2, "lz4-frame").unwrap();
+        let f3 = c3.clone(); // raw cpio
+        let frags = vec![
+            VendorRamdiskFragment {
+                name: "platform".into(),
+                ty: RamdiskType::Platform,
+                board_id: [1; 16],
+                format: "gzip".into(),
+                raw: f1.clone(),
+            },
+            VendorRamdiskFragment {
+                name: "dlkm".into(),
+                ty: RamdiskType::Dlkm,
+                board_id: [2; 16],
+                format: "lz4-frame".into(),
+                raw: f2.clone(),
+            },
+            VendorRamdiskFragment {
+                name: "recovery".into(),
+                ty: RamdiskType::Recovery,
+                board_id: [3; 16],
+                format: "raw".into(),
+                raw: f3.clone(),
+            },
+        ];
+        let (vr, table) = build_vendor_ramdisk_and_table(&frags, 0).unwrap();
+        let dtb = vec![0xD0; 256];
+        let bc = b"androidboot.hardware=qcom\nandroidboot.serialno=ABC123\n";
+        let h = VendorBootHeader {
+            version: 4,
+            page_size: 4096,
+            header_size: V4_HEADER_SIZE,
+            kernel_addr: 0x8000,
+            ramdisk_addr: 0x1000000,
+            tags_addr: 0x100,
+            dtb_addr: 0x1F00000,
+            name: "vndr".into(),
+            cmdline: "console=ttyMSM0".into(),
+            vendor_ramdisk: Part::default(),
+            dtb: Part::default(),
+            table: Part::default(),
+            bootconfig: Part::default(),
+            table_entry_num: 0,
+            table_entry_size: 0,
+        };
+        let img = pack_from_parts(&h, &vr, &dtb, &table, bc).unwrap();
+        (img, vec![f1, f2, f3])
+    }
+
+    #[test]
+    fn v4_fragment_edit_rebuild_table_and_pack() {
+        use fs_toolkit_archive::archive::cpio::CpioEditor;
+        let (img, orig_raw) = sample_v4_with_fragments();
+        let mut io = MemImage::new(&img);
+        let h = open(&mut io).unwrap();
+        assert_eq!(h.table_entry_num, 3);
+        let frags = unpack_ramdisk_fragments(&mut io, &h).unwrap();
+        assert_eq!(frags.len(), 3);
+        assert_eq!(frags[0].format, "gzip");
+        assert_eq!(frags[1].format, "lz4-frame");
+        assert_eq!(frags[2].format, "raw");
+        assert_eq!(frags[0].raw, orig_raw[0]);
+        assert_eq!(frags[1].raw, orig_raw[1]);
+        assert_eq!(frags[2].raw, orig_raw[2]);
+        let entries = frags[0].parse_cpio().unwrap();
+        assert_eq!(entries.len(), 3);
+
+        // Edit platform fragment in place with CpioEditor, preserving gzip format.
+        let mut frags = frags;
+        let cpio = frags[0].cpio_bytes().unwrap();
+        let mut ed = CpioEditor::from_bytes(&cpio).unwrap();
+        ed.add_file("adb_enable", b"1".to_vec()).unwrap();
+        ed.append_text_once("init", "# adb", "\nsetprop service.adb.tcp.port 5555\n")
+            .unwrap();
+        frags[0].replace_cpio(ed.entries()).unwrap();
+        assert_eq!(frags[0].format, "gzip");
+        assert!(
+            frags[0]
+                .parse_cpio()
+                .unwrap()
+                .iter()
+                .any(|e| e.name == "adb_enable")
+        );
+        assert_eq!(frags[0].name, "platform");
+        assert_eq!(frags[0].board_id, [1; 16]);
+
+        // Rebuild table + vendor_ramdisk, edit bootconfig, pack v4 again.
+        let (vr, table) = build_vendor_ramdisk_and_table(&frags, 0).unwrap();
+        let mut bc = BootConfig::parse(&part(&mut io, &h, "bootconfig").unwrap()).unwrap();
+        assert_eq!(bc.get("androidboot.serialno"), Some("ABC123"));
+        bc.set("androidboot.adb_port", "5555").unwrap();
+        bc.set("androidboot.serialno", "NEW999").unwrap();
+        let bc_bytes = bc.to_bytes();
+        let mut h2 = h.clone();
+        h2.table_entry_num = 3;
+        h2.table_entry_size = TABLE_ENTRY_SIZE;
+        let dtb = part(&mut io, &h, "dtb").unwrap();
+        let img2 = pack_from_parts(&h2, &vr, &dtb, &table, &bc_bytes).unwrap();
+        let mut io2 = MemImage::new(&img2);
+        let h2 = open(&mut io2).unwrap();
+        assert_eq!(h2.table_entry_num, 3);
+        assert_eq!(h2.table_entry_size, TABLE_ENTRY_SIZE);
+        let frags2 = unpack_ramdisk_fragments(&mut io2, &h2).unwrap();
+        assert_eq!(frags2.len(), 3);
+        assert_eq!(frags2[0].format, "gzip");
+        assert_eq!(frags2[1].format, "lz4-frame");
+        assert_eq!(frags2[2].format, "raw");
+        let e2 = frags2[0].parse_cpio().unwrap();
+        assert_eq!(
+            e2.iter().find(|e| e.name == "adb_enable").unwrap().data,
+            b"1"
+        );
+        assert!(
+            String::from_utf8_lossy(&e2.iter().find(|e| e.name == "init").unwrap().data)
+                .contains("service.adb.tcp.port 5555")
+        );
+        let bc2 = BootConfig::parse(&part(&mut io2, &h2, "bootconfig").unwrap()).unwrap();
+        assert_eq!(bc2.get("androidboot.serialno"), Some("NEW999"));
+        assert_eq!(bc2.get("androidboot.adb_port"), Some("5555"));
+        // table entry offsets/sizes updated and consistent
+        for (e, f) in ramdisk_table(&mut io2, &h2).unwrap().iter().zip(&frags2) {
+            assert_eq!(e.size as usize, f.raw.len());
+            assert_eq!(e.offset % 4, 0);
+        }
+    }
+
+    #[test]
+    fn v3_rejected_explicitly_for_fragments_and_v4_fields() {
+        let img = make_vboot(3, &[1, 2, 3], &[4, 5], &[], &[]);
+        let mut io = MemImage::new(&img);
+        let h = open(&mut io).unwrap();
+        let err = unpack_ramdisk_fragments(&mut io, &h).unwrap_err();
+        assert!(err.to_string().contains("v3"));
+        let hdr = VendorBootHeader {
+            version: 3,
+            page_size: 4096,
+            header_size: V3_HEADER_SIZE,
+            kernel_addr: 0,
+            ramdisk_addr: 0,
+            tags_addr: 0,
+            dtb_addr: 0,
+            name: String::new(),
+            cmdline: String::new(),
+            vendor_ramdisk: Part::default(),
+            dtb: Part::default(),
+            table: Part::default(),
+            bootconfig: Part::default(),
+            table_entry_num: 0,
+            table_entry_size: 0,
+        };
+        assert!(pack_from_parts(&hdr, &[1], &[2], &[0u8; 108], &[]).is_err());
+        assert!(pack_from_parts(&hdr, &[1], &[2], &[], b"k=v\n").is_err());
+        let ok = pack_from_parts(&hdr, &[1, 2, 3], &[4, 5], &[], &[]).unwrap();
+        let mut io2 = MemImage::new(&ok);
+        let h2 = open(&mut io2).unwrap();
+        assert_eq!(h2.version, 3);
+        assert_eq!(
+            part(&mut io2, &h2, "vendor_ramdisk").unwrap(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(part(&mut io2, &h2, "dtb").unwrap(), vec![4, 5]);
+    }
+
+    #[test]
+    fn bootconfig_parse_query_set_remove() {
+        let bc = BootConfig::parse(
+            b"# comment\nandroidboot.foo=1\nandroidboot.bar = hello\nfoo=dup\nfoo=last\n",
+        )
+        .unwrap();
+        assert_eq!(bc.get("androidboot.foo"), Some("1"));
+        assert_eq!(bc.get("androidboot.bar"), Some("hello"));
+        assert_eq!(bc.get("foo"), Some("last"));
+        assert_eq!(bc.get_all("foo"), vec!["dup", "last"]);
+        assert_eq!(bc.keys(), vec!["androidboot.foo", "androidboot.bar", "foo"]);
+        let mut bc = bc;
+        bc.set("androidboot.tcp", "5555").unwrap();
+        bc.set("foo", "replaced").unwrap();
+        assert_eq!(bc.get("foo"), Some("replaced"));
+        assert_eq!(bc.remove("foo"), 2);
+        assert_eq!(bc.get("foo"), None);
+        let out = bc.to_bytes();
+        assert!(out.starts_with(b"# comment\n"));
+        assert!(out.ends_with(b"\n"));
+        assert!(String::from_utf8_lossy(&out).contains("androidboot.tcp=5555"));
+
+        // NUL-separated format roundtrip
+        let nul = BootConfig::parse(b"a=1\0b=2\0").unwrap();
+        assert_eq!(nul.get("b"), Some("2"));
+        assert_eq!(nul.to_bytes(), b"a=1\0b=2\0");
+        // invalid inputs rejected
+        assert!(BootConfig::parse(&[0xFF, 0xFE]).is_err());
+        let mut bad = BootConfig::parse(b"").unwrap();
+        assert!(bad.set("a=b", "1").is_err());
+        assert!(bad.set("a", "x\ny").is_err());
     }
 }

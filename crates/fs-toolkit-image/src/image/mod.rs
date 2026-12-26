@@ -1,7 +1,12 @@
 //! Image layer: sparse / gpt / super (lp_metadata) / bootimg.
 
+pub mod avb;
+/// Alias module path for Android vbmeta / AVB operations.
+pub use avb as vbmeta;
 pub mod bootimg;
 pub mod dtb;
+/// Alias module path (`image::fdt`).
+pub use dtb as fdt;
 pub mod gpt;
 pub mod lz4diff;
 pub mod payload;
@@ -9,13 +14,17 @@ pub mod sparse;
 pub mod superimg;
 pub mod vboot;
 pub mod zucchini;
+mod zucchini_dex;
+mod zucchini_elf32;
 pub mod zucchini_exe;
+mod zucchini_pe;
+mod zucchini_ztf;
 
 pub use bootimg::{
     BootHeader, PART_NAMES as BOOT_PART_NAMES, Part as BootPart, Version as BootVersion,
     open as bootimg_open, repack as bootimg_repack, unpack as bootimg_unpack,
 };
-pub use dtb::{DeviceTree, DtNode, DtProperty};
+pub use dtb::{DeviceTree, DtNode, DtProperty, OverlayFragment};
 pub use fs_toolkit_base::crc32::Crc32;
 pub use gpt::{GUID_EFI, GUID_LINUX_FS, GptEntry, GptTable};
 pub use payload::{

@@ -381,6 +381,135 @@ pub fn verify_pkcs1_sha256(
     Ok(())
 }
 
+// ---- AVB / generic PKCS#1 v1.5 helpers (SHA-256 and SHA-512) ----------------
+
+const SHA512_DIGEST_INFO_PREFIX: &[u8; 19] = &[
+    0x30, 0x51, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05,
+    0x00, 0x04, 0x40,
+];
+
+fn build_em(digest: &[u8], em_len: usize, use_sha512: bool) -> Result<Vec<u8>> {
+    let prefix = if use_sha512 {
+        SHA512_DIGEST_INFO_PREFIX.as_slice()
+    } else {
+        SHA256_DIGEST_INFO_PREFIX.as_slice()
+    };
+    let expected_digest_len = if use_sha512 { 64 } else { 32 };
+    if digest.len() != expected_digest_len {
+        return Err(Error::msg("digest length mismatch for hash algorithm"));
+    }
+    let t_len = prefix.len() + digest.len();
+    if em_len < t_len + 11 {
+        return Err(Error::msg("RSA modulus too small for DigestInfo"));
+    }
+    let mut em = vec![0xFFu8; em_len];
+    em[0] = 0x00;
+    em[1] = 0x01;
+    let sep = em_len - t_len - 1;
+    em[sep] = 0x00;
+    em[sep + 1..sep + 1 + prefix.len()].copy_from_slice(prefix);
+    em[em_len - digest.len()..].copy_from_slice(digest);
+    Ok(em)
+}
+
+/// Verify an RSASSA-PKCS1-v1_5 signature over an already computed digest.
+///
+/// `exponent` for AVB vbmeta public keys is fixed to 65537 (`[0x01, 0x00, 0x01]`).
+pub fn verify_pkcs1_digest(
+    digest: &[u8],
+    signature: &[u8],
+    modulus: &[u8],
+    exponent: &[u8],
+    use_sha512: bool,
+) -> Result<()> {
+    let n_bytes = modulus.len();
+    if signature.len() != n_bytes || n_bytes < 64 {
+        return Err(Error::msg("RSA signature or modulus size invalid"));
+    }
+    let n = from_be(modulus);
+    let e = from_be(exponent);
+    let s = from_be(signature);
+    if cmp_big(&s, &n) != std::cmp::Ordering::Less {
+        return Err(Error::msg("RSA signature >= modulus"));
+    }
+    let m = mod_pow(&s, &e, &n)?;
+    let got_em = to_be(&m, n_bytes);
+    let exp_em = build_em(digest, n_bytes, use_sha512)?;
+    if !fs_toolkit_base::ct_eq(&got_em, &exp_em) {
+        return Err(Error::msg("PKCS#1 v1.5 signature verification failed"));
+    }
+    Ok(())
+}
+
+/// Produce an RSASSA-PKCS1-v1_5 signature over an already computed digest.
+pub fn sign_pkcs1_digest(
+    digest: &[u8],
+    modulus: &[u8],
+    private_exponent: &[u8],
+    use_sha512: bool,
+) -> Result<Vec<u8>> {
+    let n_bytes = modulus.len();
+    if n_bytes < 64 {
+        return Err(Error::msg("RSA modulus too short"));
+    }
+    let em = build_em(digest, n_bytes, use_sha512)?;
+    let n = from_be(modulus);
+    let d = from_be(private_exponent);
+    let m = from_be(&em);
+    if cmp_big(&m, &n) != std::cmp::Ordering::Less {
+        return Err(Error::msg("encoded message >= RSA modulus"));
+    }
+    let s = mod_pow(&m, &d, &n)?;
+    Ok(to_be(&s, n_bytes))
+}
+
+/// Modular exponentiation `base^exp mod modulus` on big-endian byte strings.
+pub fn mod_exp_be(base: &[u8], exp: &[u8], modulus: &[u8]) -> Result<Vec<u8>> {
+    let n = from_be(modulus);
+    if n.is_empty() {
+        return Err(Error::msg("empty RSA modulus"));
+    }
+    let b = mod_reduce(&from_be(base), &n);
+    let r = mod_pow(&b, &from_be(exp), &n)?;
+    Ok(to_be(&r, modulus.len()))
+}
+
+/// Parse RSA `(n, e, d)` from a PKCS#1 `RSAPrivateKey` or PKCS#8 `PrivateKeyInfo` DER.
+pub fn parse_rsa_private_key_der(der: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let mut p = 0;
+    let (tag, seq) = read_tlv(der, &mut p)?;
+    if tag != 0x30 {
+        return Err(Error::msg("private key DER top-level is not SEQUENCE"));
+    }
+    let mut q = 0;
+    let (t, ver) = read_tlv(seq, &mut q)?;
+    if t != 0x02 {
+        return Err(Error::msg("private key version INTEGER missing"));
+    }
+    let _ = ver;
+    // Peek next TLV: PKCS#8 has AlgorithmIdentifier SEQUENCE next, PKCS#1 has n INTEGER.
+    if q < seq.len() && seq[q] == 0x30 {
+        let (_, alg_seq) = read_tlv(seq, &mut q)?;
+        let _ = alg_seq;
+        let (ot, oct) = read_tlv(seq, &mut q)?;
+        if ot != 0x04 {
+            return Err(Error::msg("PKCS#8 privateKey OCTET STRING missing"));
+        }
+        return parse_rsa_private_key_der(oct);
+    }
+    let (nt, n) = read_tlv(seq, &mut q)?;
+    let (et, e) = read_tlv(seq, &mut q)?;
+    let (dt, d) = read_tlv(seq, &mut q)?;
+    if nt != 0x02 || et != 0x02 || dt != 0x02 {
+        return Err(Error::msg("PKCS#1 n/e/d INTEGER fields missing"));
+    }
+    Ok((
+        strip_zero(n).to_vec(),
+        strip_zero(e).to_vec(),
+        strip_zero(d).to_vec(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -248,6 +248,70 @@ impl<'a> SparseImage<'a> {
         Ok(())
     }
 
+    /// Stream-expand the sparse image into raw partition bytes written to `out`.
+    ///
+    /// `RAW` chunks are copied straight from the parsed slice; `FILL` / `DONT_CARE` chunks are
+    /// written in 64 KiB blocks (no whole-partition buffer). When a CRC32 chunk is present, the
+    /// CRC-32 of all expanded bytes is verified and a mismatch returns [`SparseError::CrcMismatch`].
+    ///
+    /// Returns the number of raw bytes written. Writing the stream to Fastboot/DA remains the
+    /// caller's responsibility.
+    pub fn expand_to<W: std::io::Write + ?Sized>(&self, out: &mut W) -> Result<u64, SparseError> {
+        const BLOCK: usize = 64 * 1024;
+        let mut total: u64 = 0;
+        let has_crc = self.has_crc();
+        let mut crc = Crc32::new();
+        let mut fill_block = vec![0u8; BLOCK];
+        let zero_block = vec![0u8; BLOCK];
+        let write_block = |out: &mut W,
+                           data: &[u8],
+                           crc: &mut Crc32,
+                           total: &mut u64|
+         -> Result<(), SparseError> {
+            out.write_all(data)
+                .map_err(|e| SparseError::Io(e.to_string()))?;
+            if has_crc {
+                crc.feed(data);
+            }
+            *total += data.len() as u64;
+            Ok(())
+        };
+        for chunk in self.chunks() {
+            match chunk {
+                SparseChunk::Raw(data) => {
+                    for part in data.chunks(BLOCK) {
+                        write_block(out, part, &mut crc, &mut total)?;
+                    }
+                }
+                SparseChunk::Fill { value, bytes } => {
+                    let pat = value.to_le_bytes();
+                    for b in fill_block.chunks_exact_mut(4) {
+                        b.copy_from_slice(&pat);
+                    }
+                    let mut remaining = bytes;
+                    while remaining > 0 {
+                        let n = remaining.min(BLOCK as u64) as usize;
+                        write_block(out, &fill_block[..n], &mut crc, &mut total)?;
+                        remaining -= n as u64;
+                    }
+                }
+                SparseChunk::DontCare(bytes) => {
+                    let mut remaining = bytes;
+                    while remaining > 0 {
+                        let n = remaining.min(BLOCK as u64) as usize;
+                        write_block(out, &zero_block[..n], &mut crc, &mut total)?;
+                        remaining -= n as u64;
+                    }
+                }
+                SparseChunk::Crc(_) => {}
+            }
+        }
+        if has_crc && crc.finalize() != self.expected_crc().unwrap_or(0) {
+            return Err(SparseError::CrcMismatch);
+        }
+        Ok(total)
+    }
+
     /// Re-split a large sparse image into multiple complete sparse pieces of <= `max_bytes` (aligned with AOSP `sparse_file_resparse`).
     ///
     /// Each returned piece is an **independently flashable** sparse byte stream: the piece header declares the absolute block count at the end of that piece,
@@ -681,6 +745,8 @@ pub enum SparseError {
     UnknownChunkType(u16),
     /// CRC-32 verification failed (the image may be corrupt)
     CrcMismatch,
+    /// Underlying writer failed while expanding.
+    Io(String),
 }
 
 impl std::fmt::Display for SparseError {
@@ -697,6 +763,7 @@ impl std::fmt::Display for SparseError {
                 f,
                 "sparse image CRC-32 check failed (the image may be corrupt)"
             ),
+            SparseError::Io(e) => write!(f, "sparse image write failed: {e}"),
         }
     }
 }
@@ -939,5 +1006,51 @@ mod tests {
             }
         }
         assert_eq!(partition, raw);
+    }
+
+    #[test]
+    fn expand_to_matches_raw_and_checks_crc() {
+        // Build raw with all-zero, fill, and random regions so write() emits DONT_CARE/FILL/RAW.
+        let bs = 4096usize;
+        let mut raw = vec![0u8; bs * 12];
+        raw[bs * 2..bs * 5].fill(0x5A);
+        for (i, b) in raw[bs * 8..bs * 12].iter_mut().enumerate() {
+            *b = (i * 17 + 3) as u8;
+        }
+        let mut sparse_bytes = Vec::new();
+        SparseImage::write(&raw, bs as u32, &mut sparse_bytes).unwrap();
+        let img = SparseImage::parse(&sparse_bytes).unwrap();
+        let mut out = Vec::new();
+        let n = img.expand_to(&mut out).unwrap();
+        assert_eq!(n, raw.len() as u64);
+        assert_eq!(out, raw);
+        // CRC mismatch: corrupt the last 4 bytes (CRC chunk value) when a CRC chunk exists.
+        if img.has_crc() {
+            let mut bad = sparse_bytes.clone();
+            let len = bad.len();
+            bad[len - 1] ^= 0xFF;
+            // Reparse may still succeed; expanding must report CRC mismatch.
+            if let Ok(img2) = SparseImage::parse(&bad) {
+                let mut sink = Vec::new();
+                assert!(matches!(
+                    img2.expand_to(&mut sink),
+                    Err(SparseError::CrcMismatch)
+                ));
+            }
+        }
+        // Write error propagates as SparseError::Io
+        struct FailWriter;
+        impl std::io::Write for FailWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("boom"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(matches!(
+            img.expand_to(&mut FailWriter),
+            Err(SparseError::Io(_))
+        ));
     }
 }

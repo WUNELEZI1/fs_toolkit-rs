@@ -322,12 +322,47 @@ pub fn build(entries: &[CpioEntry]) -> Result<Vec<u8>> {
 }
 
 /// Pack with options; for `CpioFormat::Crc`, write 070702 and fill in the correct checksum.
+///
+/// Fidelity rules:
+/// - A non-zero `entry.ino` is preserved on disk; only entries with `ino == 0` get a fresh
+///   inode number (smallest unused positive value).
+/// - Hard-link members (`nlink > 1`, regular file, sharing `(devmajor, devminor, ino)`) only
+///   store the file data on the first member with non-empty data; later members are written
+///   with `filesize = 0` (matching GNU cpio / magiskboot conventions and Android init).
 pub fn build_with(entries: &[CpioEntry], opts: BuildOptions) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    let mut ino = 1u32;
+    let mut used_inos: std::collections::HashSet<u32> = entries
+        .iter()
+        .filter(|e| e.ino != 0)
+        .map(|e| e.ino)
+        .collect();
+    let mut next_ino = 1u32;
+    let mut emitted_links: std::collections::HashSet<(u32, u32, u32)> =
+        std::collections::HashSet::new();
     for e in entries {
-        write_entry(&mut out, e, ino, opts.format);
-        ino = ino.wrapping_add(1);
+        let ino = if e.ino != 0 {
+            e.ino
+        } else {
+            while used_inos.contains(&next_ino) || next_ino == 0 {
+                next_ino = next_ino.wrapping_add(1);
+            }
+            let chosen = next_ino;
+            used_inos.insert(chosen);
+            next_ino = next_ino.wrapping_add(1);
+            chosen
+        };
+        let is_hardlink = e.nlink > 1 && !e.is_dir() && !e.is_symlink();
+        let data: &[u8] = if is_hardlink && !e.data.is_empty() {
+            let key = (e.devmajor, e.devminor, ino);
+            if emitted_links.insert(key) {
+                &e.data
+            } else {
+                &[]
+            }
+        } else {
+            &e.data
+        };
+        write_entry(&mut out, e, ino, opts.format, data);
     }
     // TRAILER: name=TRAILER!!!, rest 0; GNU cpio requires nlink=1 for crc format.
     write_entry(
@@ -349,6 +384,7 @@ pub fn build_with(entries: &[CpioEntry], opts: BuildOptions) -> Result<Vec<u8>> 
         },
         0,
         opts.format,
+        &[],
     );
     if opts.block_pad > 0 {
         let pad = (opts.block_pad - (out.len() % opts.block_pad)) % opts.block_pad;
@@ -368,11 +404,11 @@ pub fn build_crc(entries: &[CpioEntry]) -> Result<Vec<u8>> {
     )
 }
 
-fn write_entry(out: &mut Vec<u8>, e: &CpioEntry, ino: u32, format: CpioFormat) {
+fn write_entry(out: &mut Vec<u8>, e: &CpioEntry, ino: u32, format: CpioFormat, data: &[u8]) {
     let name_bytes = e.name.as_bytes();
     let namesize = name_bytes.len() + 1; // includes trailing NUL
     let check = if format == CpioFormat::Crc && !e.is_symlink() {
-        sum32(&e.data)
+        sum32(data)
     } else {
         0
     };
@@ -384,7 +420,7 @@ fn write_entry(out: &mut Vec<u8>, e: &CpioEntry, ino: u32, format: CpioFormat) {
     push_hex(&mut header, e.gid);
     push_hex(&mut header, e.nlink);
     push_hex(&mut header, e.mtime);
-    push_hex(&mut header, e.data.len() as u32);
+    push_hex(&mut header, data.len() as u32);
     push_hex(&mut header, e.devmajor);
     push_hex(&mut header, e.devminor);
     push_hex(&mut header, e.rdevmajor);
@@ -399,7 +435,7 @@ fn write_entry(out: &mut Vec<u8>, e: &CpioEntry, ino: u32, format: CpioFormat) {
     while !out.len().is_multiple_of(4) {
         out.push(0);
     }
-    out.extend_from_slice(&e.data);
+    out.extend_from_slice(data);
     while !out.len().is_multiple_of(4) {
         out.push(0);
     }
@@ -412,6 +448,357 @@ fn push_hex(out: &mut Vec<u8>, v: u32) {
 
 fn align4(n: usize) -> usize {
     (n + 3) & !3
+}
+
+// ---------------------------------------------------------------------------
+// CpioEditor: safe editing layer with fidelity-preserving rebuild
+// ---------------------------------------------------------------------------
+
+/// Maximum filename byte length accepted by the editor (namesize includes trailing NUL
+/// and must stay <= 4096 for the parser / magiskboot compatibility).
+pub const MAX_CPIO_NAME_LEN: usize = 4095;
+
+/// Normalize a cpio entry path and reject unsafe names.
+///
+/// Rules:
+/// - empty / overlong / containing NUL, `\n` or `\r` are rejected;
+/// - absolute paths (leading `/`) are rejected;
+/// - any `..` component is rejected (no escaping the ramdisk root);
+/// - `.` components and duplicate `/` are removed;
+/// - trailing `/` is stripped;
+/// - the reserved `TRAILER!!!` name is rejected.
+pub fn normalize_cpio_path(name: &str) -> Result<String> {
+    if name.is_empty() || name.len() > MAX_CPIO_NAME_LEN {
+        return Err(Error::msg(format!(
+            "cpio: invalid entry name length ({})",
+            name.len()
+        )));
+    }
+    if name.contains('\0') || name.contains('\n') || name.contains('\r') {
+        return Err(Error::msg("cpio: entry name contains control characters"));
+    }
+    if name.starts_with('/') {
+        return Err(Error::msg(format!(
+            "cpio: absolute entry path rejected: {name}"
+        )));
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in name.split('/') {
+        match comp {
+            "" | "." => continue,
+            ".." => {
+                return Err(Error::msg(format!(
+                    "cpio: parent traversal rejected: {name}"
+                )));
+            }
+            c => parts.push(c),
+        }
+    }
+    if parts.is_empty() {
+        return Err(Error::msg("cpio: entry path resolves to empty"));
+    }
+    let joined = parts.join("/");
+    if joined == "TRAILER!!!" {
+        return Err(Error::msg("cpio: TRAILER!!! is a reserved entry name"));
+    }
+    Ok(joined)
+}
+
+/// Editable cpio archive that keeps entry order, metadata, inodes and hard-link groups.
+#[derive(Debug, Clone)]
+pub struct CpioEditor {
+    entries: Vec<CpioEntry>,
+    format: CpioFormat,
+    block_pad: usize,
+}
+
+impl CpioEditor {
+    /// Parse an archive (detects `070701` / `070702` format from the magic).
+    pub fn from_bytes(raw: &[u8]) -> Result<Self> {
+        if raw.len() < 6 {
+            return Err(Error::msg("cpio: archive too short"));
+        }
+        let format = if &raw[..6] == CRC_MAGIC {
+            CpioFormat::Crc
+        } else if &raw[..6] == NEWC_MAGIC {
+            CpioFormat::Newc
+        } else {
+            return Err(Error::msg("cpio: unknown archive magic"));
+        };
+        Ok(Self {
+            entries: parse(raw)?,
+            format,
+            block_pad: 512,
+        })
+    }
+
+    /// Build an editor from entries; format follows the first entry's `crc_format`.
+    pub fn from_entries(entries: Vec<CpioEntry>) -> Self {
+        let format = if entries.first().is_some_and(|e| e.crc_format) {
+            CpioFormat::Crc
+        } else {
+            CpioFormat::Newc
+        };
+        Self {
+            entries,
+            format,
+            block_pad: 512,
+        }
+    }
+
+    pub fn format(&self) -> CpioFormat {
+        self.format
+    }
+
+    pub fn set_format(&mut self, format: CpioFormat) {
+        self.format = format;
+    }
+
+    pub fn block_pad(&self) -> usize {
+        self.block_pad
+    }
+
+    pub fn set_block_pad(&mut self, pad: usize) {
+        self.block_pad = pad;
+    }
+
+    pub fn entries(&self) -> &[CpioEntry] {
+        &self.entries
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Find an entry by path (normalized).
+    pub fn get(&self, name: &str) -> Result<Option<&CpioEntry>> {
+        let name = normalize_cpio_path(name)?;
+        Ok(self.entries.iter().find(|e| e.name == name))
+    }
+
+    fn find_index(&self, normalized: &str) -> Option<usize> {
+        self.entries.iter().position(|e| e.name == normalized)
+    }
+
+    /// Reject when an existing non-directory entry is a path prefix of `name`
+    /// (e.g. adding `foo/bar` while `foo` is a regular file).
+    fn check_parent_conflict(&self, normalized: &str) -> Result<()> {
+        let mut prefix_end = 0usize;
+        while let Some(pos) = normalized[prefix_end..].find('/') {
+            prefix_end += pos;
+            let prefix = &normalized[..prefix_end];
+            if let Some(idx) = self.find_index(prefix) {
+                if !self.entries[idx].is_dir() {
+                    return Err(Error::msg(format!(
+                        "cpio: path conflict: '{prefix}' exists and is not a directory"
+                    )));
+                }
+            }
+            prefix_end += 1;
+        }
+        Ok(())
+    }
+
+    fn sync_hardlink_group_data(&mut self, idx: usize) {
+        let e = &self.entries[idx];
+        if e.nlink <= 1 || e.is_dir() || e.is_symlink() {
+            return;
+        }
+        let key = (e.devmajor, e.devminor, e.ino);
+        let data = e.data.clone();
+        for other in &mut self.entries {
+            if other.nlink > 1
+                && !other.is_dir()
+                && !other.is_symlink()
+                && (other.devmajor, other.devminor, other.ino) == key
+                && other.data != data
+            {
+                other.data = data.clone();
+            }
+        }
+    }
+
+    fn check_no_duplicate(&self, normalized: &str) -> Result<()> {
+        if self.find_index(normalized).is_some() {
+            return Err(Error::msg(format!("cpio: duplicate entry '{normalized}'")));
+        }
+        Ok(())
+    }
+
+    /// Add a fully specified entry (normalizes `entry.name`); rejects duplicates and conflicts.
+    pub fn add_entry(&mut self, mut entry: CpioEntry) -> Result<()> {
+        let name = normalize_cpio_path(&entry.name)?;
+        self.check_no_duplicate(&name)?;
+        self.check_parent_conflict(&name)?;
+        entry.name = name;
+        entry.crc_format = self.format == CpioFormat::Crc;
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    /// Add a regular file (mode 0644 unless caller uses [`add_entry`]).
+    pub fn add_file(&mut self, name: &str, data: impl Into<Vec<u8>>) -> Result<()> {
+        self.add_entry(CpioEntry::file(name, data.into()))
+    }
+
+    /// Replace an existing regular file's content in place (metadata, order and inode preserved).
+    pub fn replace_file(&mut self, name: &str, data: impl Into<Vec<u8>>) -> Result<()> {
+        let name = normalize_cpio_path(name)?;
+        let idx = self
+            .find_index(&name)
+            .ok_or_else(|| Error::msg(format!("cpio: entry '{name}' not found")))?;
+        let e = &mut self.entries[idx];
+        if e.is_dir() {
+            return Err(Error::msg(format!(
+                "cpio: cannot replace directory '{name}' with a file"
+            )));
+        }
+        if e.is_symlink() {
+            return Err(Error::msg(format!(
+                "cpio: '{name}' is a symlink, use replace_entry"
+            )));
+        }
+        e.data = data.into();
+        self.sync_hardlink_group_data(idx);
+        Ok(())
+    }
+
+    /// Replace an existing entry wholesale (keeping its position), or append it when absent.
+    ///
+    /// The replacement inherits the old entry's inode when the new entry has `ino == 0` and the
+    /// old entry had a non-zero inode, so hard-link groups are not accidentally broken.
+    pub fn replace_entry(&mut self, mut entry: CpioEntry) -> Result<()> {
+        let name = normalize_cpio_path(&entry.name)?;
+        entry.name = name.clone();
+        if let Some(idx) = self.find_index(&name) {
+            if entry.ino == 0 {
+                entry.ino = self.entries[idx].ino;
+            }
+            if !entry.is_dir() && entry.nlink > 1 {
+                // keep device ids of the group when swapping content-like entries
+                if entry.devmajor == 0 && entry.devminor == 0 {
+                    entry.devmajor = self.entries[idx].devmajor;
+                    entry.devminor = self.entries[idx].devminor;
+                }
+            }
+            entry.crc_format = self.format == CpioFormat::Crc;
+            self.entries[idx] = entry;
+            self.sync_hardlink_group_data(idx);
+        } else {
+            self.add_entry(entry)?;
+        }
+        Ok(())
+    }
+
+    /// Remove an entry by path. Returns `true` when an entry was removed.
+    pub fn remove(&mut self, name: &str) -> Result<bool> {
+        let name = normalize_cpio_path(name)?;
+        if let Some(idx) = self.find_index(&name) {
+            let removed = self.entries.remove(idx);
+            if removed.nlink > 1 {
+                // decrement nlink of the remaining hard-link group members
+                for e in &mut self.entries {
+                    if e.ino == removed.ino
+                        && e.devmajor == removed.devmajor
+                        && e.devminor == removed.devminor
+                        && e.nlink > 1
+                    {
+                        e.nlink -= 1;
+                    }
+                }
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Add a directory (mode 0755). Fails on duplicates or parent conflicts.
+    pub fn mkdir(&mut self, name: &str) -> Result<()> {
+        let mut e = CpioEntry::dir(name);
+        e.crc_format = self.format == CpioFormat::Crc;
+        self.add_entry(e)
+    }
+
+    /// Add a symlink entry pointing at `target` (target may be relative or absolute).
+    pub fn add_symlink(&mut self, name: &str, target: &str) -> Result<()> {
+        if target.is_empty() || target.contains('\0') {
+            return Err(Error::msg("cpio: invalid symlink target"));
+        }
+        let mut e = CpioEntry::symlink(name, target);
+        e.crc_format = self.format == CpioFormat::Crc;
+        self.add_entry(e)
+    }
+
+    /// Replace all occurrences of `from` with `to` in a UTF-8 text file entry.
+    /// Returns `true` when the content changed; `false` if nothing matched (idempotent).
+    pub fn replace_text(&mut self, name: &str, from: &str, to: &str) -> Result<bool> {
+        let name = normalize_cpio_path(name)?;
+        let idx = self
+            .find_index(&name)
+            .ok_or_else(|| Error::msg(format!("cpio: entry '{name}' not found")))?;
+        let e = &mut self.entries[idx];
+        if e.is_dir() || e.is_symlink() {
+            return Err(Error::msg(format!(
+                "cpio: entry '{name}' is not a regular file"
+            )));
+        }
+        if from.is_empty() {
+            return Err(Error::msg("cpio: replace_text pattern must not be empty"));
+        }
+        let text = std::str::from_utf8(&e.data)
+            .map_err(|_| Error::msg(format!("cpio: entry '{name}' is not valid UTF-8")))?;
+        if !text.contains(from) {
+            return Ok(false);
+        }
+        e.data = text.replace(from, to).into_bytes();
+        self.sync_hardlink_group_data(idx);
+        Ok(true)
+    }
+
+    /// Append `addition` to a UTF-8 text file unless `marker` is already present.
+    ///
+    /// Returns `Ok(true)` when the file was modified, `Ok(false)` when `marker` was already
+    /// found (nothing changed). Useful for "inject init.rc once" logic while leaving the actual
+    /// injected text/marker choice to the caller.
+    pub fn append_text_once(&mut self, name: &str, marker: &str, addition: &str) -> Result<bool> {
+        let name = normalize_cpio_path(name)?;
+        let idx = self
+            .find_index(&name)
+            .ok_or_else(|| Error::msg(format!("cpio: entry '{name}' not found")))?;
+        let e = &mut self.entries[idx];
+        if e.is_dir() || e.is_symlink() {
+            return Err(Error::msg(format!(
+                "cpio: entry '{name}' is not a regular file"
+            )));
+        }
+        let text = std::str::from_utf8(&e.data)
+            .map_err(|_| Error::msg(format!("cpio: entry '{name}' is not valid UTF-8")))?;
+        if !marker.is_empty() && text.contains(marker) {
+            return Ok(false);
+        }
+        if !text.is_empty() && !text.ends_with('\n') {
+            e.data.push(b'\n');
+        }
+        e.data.extend_from_slice(addition.as_bytes());
+        self.sync_hardlink_group_data(idx);
+        Ok(true)
+    }
+
+    /// Serialize the archive with preserved format, padding, metadata, inodes and hard-links.
+    pub fn build(&self) -> Result<Vec<u8>> {
+        build_with(
+            &self.entries,
+            BuildOptions {
+                format: self.format,
+                block_pad: self.block_pad,
+            },
+        )
+    }
 }
 
 #[cfg(test)]
@@ -620,5 +1007,147 @@ mod tests {
         let mut raw = raw_entry(NEWC_MAGIC, "a", b"x", 0);
         raw.extend_from_slice(&t);
         assert!(parse(&raw).is_err());
+    }
+
+    #[test]
+    fn editor_preserves_order_metadata_inodes_and_hardlinks() {
+        let mut a = CpioEntry::file("init.rc", b"on early-init\n".to_vec());
+        a.mode = 0o100750;
+        a.uid = 2000;
+        a.gid = 2000;
+        a.mtime = 1_700_000_000;
+        a.ino = 10;
+        a.nlink = 2;
+        a.devmajor = 3;
+        a.devminor = 4;
+        let mut b = CpioEntry::hardlink("sbin/init.rc", &a);
+        b.data = a.data.clone();
+        b.mode = a.mode;
+        b.uid = a.uid;
+        b.gid = a.gid;
+        b.mtime = a.mtime;
+        let dir = CpioEntry::dir("sbin");
+        let link = CpioEntry::symlink("bin/sh", "/system/bin/sh");
+        let mut raw_entries = vec![dir, a.clone(), b, link];
+        // Make archive 070702 to check CRC format preservation.
+        let raw = build_with(
+            &raw_entries,
+            BuildOptions {
+                format: CpioFormat::Crc,
+                block_pad: 512,
+            },
+        )
+        .unwrap();
+        // GNU-style: only one link carries data on disk; parse backfills both.
+        let mut ed = CpioEditor::from_bytes(&raw).unwrap();
+        assert_eq!(ed.format(), CpioFormat::Crc);
+        assert_eq!(ed.len(), 4);
+        assert_eq!(ed.get("init.rc").unwrap().unwrap().ino, 10);
+
+        ed.replace_file("init.rc", b"on early-init\n# injected\n".to_vec())
+            .unwrap();
+        ed.replace_text("init.rc", "early-init", "early-init")
+            .unwrap();
+        assert!(!ed.replace_text("init.rc", "nope", "x").unwrap());
+        assert!(
+            !ed.append_text_once("init.rc", "# injected", "# injected\n")
+                .unwrap()
+        );
+        assert!(
+            ed.append_text_once("init.rc", "# marker-2", "# marker-2\n")
+                .unwrap()
+        );
+        assert!(
+            !ed.append_text_once("init.rc", "# marker-2", "# marker-2\n")
+                .unwrap()
+        );
+        ed.add_file("overlay.d/sbin/adbd.sh", b"#!/system/bin/sh\n".to_vec())
+            .unwrap();
+        ed.mkdir(".backup").unwrap();
+        ed.add_file(".backup/.magisk", b"KEEPVERITY=true\n".to_vec())
+            .unwrap();
+        ed.add_symlink("overlay.d/sbin/lnk", "../init.rc").unwrap();
+        assert!(ed.add_file("init.rc", b"dup".to_vec()).is_err());
+        assert!(ed.mkdir("init.rc").is_err());
+
+        let rebuilt = ed.build().unwrap();
+        assert_eq!(&rebuilt[..6], CRC_MAGIC);
+        let back = parse(&rebuilt).unwrap();
+        assert_eq!(back.len(), 8);
+        assert_eq!(
+            back.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            vec![
+                "sbin",
+                "init.rc",
+                "sbin/init.rc",
+                "bin/sh",
+                "overlay.d/sbin/adbd.sh",
+                ".backup",
+                ".backup/.magisk",
+                "overlay.d/sbin/lnk"
+            ]
+        );
+        // Hard-link group: both members share new content + inode/nlink/dev ids.
+        let e0 = back.iter().find(|e| e.name == "init.rc").unwrap();
+        let e1 = back.iter().find(|e| e.name == "sbin/init.rc").unwrap();
+        assert_eq!(e0.data, b"on early-init\n# injected\n# marker-2\n");
+        assert_eq!(e1.data, e0.data);
+        assert_eq!(e0.ino, 10);
+        assert_eq!(e1.ino, 10);
+        assert_eq!(e0.nlink, 2);
+        assert_eq!(e0.mode, 0o100750);
+        assert_eq!(e0.uid, 2000);
+        assert_eq!(e0.gid, 2000);
+        assert_eq!(e0.mtime, 1_700_000_000);
+        // Unmodified order & symlink preserved
+        assert_eq!(back[0].name, "sbin");
+        assert!(back[0].is_dir());
+        let sh = back.iter().find(|e| e.name == "bin/sh").unwrap();
+        assert_eq!(sh.data, b"/system/bin/sh");
+        let e2 = back
+            .iter()
+            .find(|e| e.name == "overlay.d/sbin/lnk")
+            .unwrap();
+        assert!(e2.is_symlink());
+        assert_eq!(e2.data, b"../init.rc");
+        raw_entries.clear();
+        let _ = raw_entries;
+    }
+
+    #[test]
+    fn editor_rejects_unsafe_paths_and_conflicts() {
+        assert!(normalize_cpio_path("/abs").is_err());
+        assert!(normalize_cpio_path("../up").is_err());
+        assert!(normalize_cpio_path("a/../../b").is_err());
+        assert!(normalize_cpio_path("").is_err());
+        assert!(normalize_cpio_path(&"a".repeat(MAX_CPIO_NAME_LEN + 1)).is_err());
+        assert!(normalize_cpio_path("TRAILER!!!").is_err());
+        assert_eq!(normalize_cpio_path("./a//b/./c/").unwrap(), "a/b/c");
+        let mut ed = CpioEditor::from_entries(vec![CpioEntry::file("foo", b"x".to_vec())]);
+        assert!(ed.add_file("foo/bar", b"y".to_vec()).is_err());
+        assert!(ed.mkdir("foo").is_err());
+        assert!(ed.add_symlink("good", "/system/bin/sh").is_ok());
+        assert!(ed.remove("foo").unwrap());
+        assert!(!ed.remove("foo").unwrap());
+        assert!(ed.replace_file("missing", b"z".to_vec()).is_err());
+        assert!(ed.append_text_once("missing", "m", "x").is_err());
+    }
+
+    #[test]
+    fn build_preserves_original_inode_numbers_and_zero_links() {
+        let mut e1 = CpioEntry::file("x", b"data".to_vec());
+        e1.ino = 4242;
+        e1.nlink = 2;
+        let mut e2 = CpioEntry::hardlink("y", &e1);
+        e2.data = b"stale".to_vec();
+        let raw = build(&[e1.clone(), e2.clone()]).unwrap();
+        // Second entry should be written with size 0 on disk
+        let back = parse(&raw).unwrap();
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].ino, 4242);
+        assert_eq!(back[1].ino, 4242);
+        // find "y" occurrence in raw: filesize field at offset of its header +54 must be zero
+        let y_pos = raw.windows(2).rposition(|w| w == b"y\0").unwrap() - 110;
+        assert_eq!(&raw[y_pos + 54..y_pos + 62], b"00000000");
     }
 }

@@ -6,10 +6,10 @@
 //! relocation fixes). The brotli-compressed payload is decoded by the caller
 //! before passing to [`apply`].
 //!
-//! Scope: full support for `NoOp` (raw data) and ELF AArch64 (`EA64`) executable
-//! elements, including CRC32 verification, equivalences, extra_data, raw_deltas
-//! and reference_delta relocation fixes. Other executable types are rejected
-//! explicitly rather than silently producing a corrupted image.
+//! Scope: `NoOp` (raw data) and all executable element types defined by Zucchini
+//! 2.0: `EA64`, `Ex64`, `EA32`, `Ex86`, `Px86`, `Px64`, `DEX ` and `ZTF `, including
+//! CRC32 verification, equivalences, extra_data, raw_deltas, reference_deltas and
+//! per-pool extra targets.
 
 use fs_toolkit_base::crc32::Crc32;
 use fs_toolkit_base::error::{Error, Result};
@@ -21,14 +21,14 @@ const MAJOR_VERSION_2: u16 = 2;
 
 /// Executable types (4-byte little-endian tags).
 pub(super) const EXE_NOOP: u32 = u32::from_le_bytes(*b"NoOp");
-const EXE_PX86: u32 = u32::from_le_bytes(*b"Px86");
-const EXE_PX64: u32 = u32::from_le_bytes(*b"Px64");
-const EXE_EX86: u32 = u32::from_le_bytes(*b"Ex86");
-const EXE_EX64: u32 = u32::from_le_bytes(*b"Ex64");
-const EXE_EA32: u32 = u32::from_le_bytes(*b"EA32");
-const EXE_EA64: u32 = u32::from_le_bytes(*b"EA64");
-const EXE_DEX: u32 = u32::from_le_bytes(*b"DEX ");
-const EXE_ZTF: u32 = u32::from_le_bytes(*b"ZTF ");
+pub(super) const EXE_PX86: u32 = u32::from_le_bytes(*b"Px86");
+pub(super) const EXE_PX64: u32 = u32::from_le_bytes(*b"Px64");
+pub(super) const EXE_EX86: u32 = u32::from_le_bytes(*b"Ex86");
+pub(super) const EXE_EX64: u32 = u32::from_le_bytes(*b"Ex64");
+pub(super) const EXE_EA32: u32 = u32::from_le_bytes(*b"EA32");
+pub(super) const EXE_EA64: u32 = u32::from_le_bytes(*b"EA64");
+pub(super) const EXE_DEX: u32 = u32::from_le_bytes(*b"DEX ");
+pub(super) const EXE_ZTF: u32 = u32::from_le_bytes(*b"ZTF ");
 
 fn valid_exe_type(t: u32) -> bool {
     matches!(
@@ -428,16 +428,15 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_executable_element_explicitly_rejected() {
+    fn invalid_executable_type_explicitly_rejected() {
         let old = b"AAAABBBBCCCCDDDD";
         let new = b"AAAABBBBCCCCDDDD";
         let mut patch = make_patch(old, new);
         // element header starts at 24 (PatchHeader) + 4 (element_count) = 28; exe_type at +16
-        patch[28 + 16..28 + 20].copy_from_slice(&EXE_EA32.to_le_bytes());
+        patch[28 + 16..28 + 20].copy_from_slice(&0x12345678u32.to_le_bytes());
         let err = apply(old, &patch).unwrap_err();
         assert!(
-            err.message()
-                .contains("unsupported executable element type"),
+            err.message().contains("invalid executable type"),
             "{}",
             err.message()
         );

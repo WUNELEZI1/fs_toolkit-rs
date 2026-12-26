@@ -26,8 +26,11 @@ The library crate (`fs-toolkit`) is the product; the `fstool` CLI is a regressio
 | sparse | ✅ | parse / expand / CRC32 / resparse / write |
 | GPT | ✅ | parse / list / GUID |
 | super / lp_metadata | ✅ | parse + logical→physical translator + writer spec |
-| boot / recovery v0–v4 | ✅ | info / unpack / repack, ramdisk recompression |
-| vendor_boot v3/v4 | ✅ | info / unpack / repack |
+| boot / recovery v0–v4 + init_boot v4 | ✅ | info / unpack / repack, `pack_from_parts` explicit API, ramdisk recompression, `ramdisk_cpio_bytes` |
+| vendor_boot v3/v4 | ✅ | info / unpack / repack; v4 fragment decompress/CPIO edit/recompress, table rebuild, `pack_from_parts`, `BootConfig` editing |
+| AVB / vbmeta | ✅ | AVB0 header + auth/aux bounds, descriptors, AVBf footer, `patch_flags`, AVB RSA verify + re-sign |
+| FDT (`image::fdt`) | ✅ | DTB parse/serialize, `/chosen` bootargs, `skip_initramfs`, overlay apply |
+| Zucchini elements | ✅ | all 9 types: NoOp, EA32/EA64, Ex86/Ex64, Px86/Px64, DEX, ZTF |
 | OTA payload full ops | ✅ | REPLACE / REPLACE_BZ / REPLACE_XZ / REPLACE_ZSTD / ZERO / DISCARD |
 | OTA payload delta ops | ✅ | MOVE / SOURCE_COPY / BSDIFF / SOURCE_BSDIFF / PUFFDIFF |
 

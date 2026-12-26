@@ -77,6 +77,34 @@ impl<'a> BitReader<'a> {
 }
 
 // ---------------------------------------------------------------------------
+// Bit input abstraction (slice-backed and chunked streaming)
+// ---------------------------------------------------------------------------
+
+trait BitInput {
+    fn get_bit(&mut self) -> Result<u32>;
+    fn get_bits(&mut self, n: u8) -> Result<u32>;
+    fn align_byte(&mut self);
+    fn read_bytes_into(&mut self, n: usize, out: &mut Vec<u8>) -> Result<()>;
+}
+
+impl BitInput for BitReader<'_> {
+    fn get_bit(&mut self) -> Result<u32> {
+        BitReader::get_bit(self)
+    }
+    fn get_bits(&mut self, n: u8) -> Result<u32> {
+        BitReader::get_bits(self, n)
+    }
+    fn align_byte(&mut self) {
+        BitReader::align_byte(self)
+    }
+    fn read_bytes_into(&mut self, n: usize, out: &mut Vec<u8>) -> Result<()> {
+        let s = self.read_bytes(n)?;
+        out.extend_from_slice(s);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Canonical Huffman decoding
 // ---------------------------------------------------------------------------
 
@@ -121,7 +149,7 @@ impl Huffman {
         Ok(Self { count, symbol })
     }
 
-    fn decode(&self, br: &mut BitReader<'_>) -> Result<u16> {
+    fn decode<B: BitInput>(&self, br: &mut B) -> Result<u16> {
         let mut code = 0i32;
         let mut first = 0i32;
         let mut index = 0i32;
@@ -181,7 +209,7 @@ fn fixed_tables() -> Result<(Huffman, Huffman)> {
     Ok((Huffman::new(&lit)?, Huffman::new(&dist)?))
 }
 
-fn dynamic_tables(br: &mut BitReader<'_>) -> Result<(Huffman, Huffman)> {
+fn dynamic_tables<B: BitInput>(br: &mut B) -> Result<(Huffman, Huffman)> {
     let hlit = br.get_bits(5)? as usize + 257;
     let hdist = br.get_bits(5)? as usize + 1;
     let hclen = br.get_bits(4)? as usize + 4;
@@ -297,6 +325,296 @@ fn inflate_stream(br: &mut BitReader<'_>) -> Result<Vec<u8>> {
         }
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Pull-based streaming inflate (chunked compressed input, 32 KiB history)
+// ---------------------------------------------------------------------------
+
+/// Chunked bit reader over a sequential byte source (`fetch(offset, max_len)`).
+struct ChunkBitReader<'a> {
+    fetch: Box<dyn FnMut(u64, usize) -> Result<Vec<u8>> + 'a>,
+    total: u64,
+    buf: Vec<u8>,
+    buf_start: u64,
+    pos: usize,
+    bit: u8,
+}
+
+impl<'a> ChunkBitReader<'a> {
+    fn new<F>(total: u64, fetch: F) -> Self
+    where
+        F: FnMut(u64, usize) -> Result<Vec<u8>> + 'a,
+    {
+        Self {
+            fetch: Box::new(fetch),
+            total,
+            buf: Vec::new(),
+            buf_start: 0,
+            pos: 0,
+            bit: 0,
+        }
+    }
+
+    fn ensure(&mut self, need: usize) -> Result<()> {
+        if self.buf.len() - self.pos >= need {
+            return Ok(());
+        }
+        if self.pos > 0 {
+            self.buf.drain(..self.pos);
+            self.buf_start += self.pos as u64;
+            self.pos = 0;
+        }
+        while self.buf.len() < need {
+            let next = self.buf_start + self.buf.len() as u64;
+            if next >= self.total {
+                return Err(Error::msg("DEFLATE: bitstream ended prematurely"));
+            }
+            let avail = (self.total - next) as usize;
+            let want = (need - self.buf.len()).max(avail.min(64 * 1024)).min(avail);
+            let chunk = (self.fetch)(next, want)?;
+            if chunk.is_empty() {
+                return Err(Error::msg("DEFLATE: compressed source ended prematurely"));
+            }
+            self.buf.extend_from_slice(&chunk);
+        }
+        Ok(())
+    }
+}
+
+impl BitInput for ChunkBitReader<'_> {
+    fn get_bit(&mut self) -> Result<u32> {
+        self.ensure(1)?;
+        let b = self.buf[self.pos];
+        let v = ((b >> self.bit) & 1) as u32;
+        self.bit += 1;
+        if self.bit == 8 {
+            self.bit = 0;
+            self.pos += 1;
+        }
+        Ok(v)
+    }
+    fn get_bits(&mut self, n: u8) -> Result<u32> {
+        let mut v = 0u32;
+        for i in 0..n {
+            v |= self.get_bit()? << i;
+        }
+        Ok(v)
+    }
+    fn align_byte(&mut self) {
+        if self.bit != 0 {
+            self.bit = 0;
+            self.pos += 1;
+        }
+    }
+    fn read_bytes_into(&mut self, n: usize, out: &mut Vec<u8>) -> Result<()> {
+        if self.bit != 0 {
+            return Err(Error::msg("DEFLATE: not aligned before reading raw bytes"));
+        }
+        let start = out.len();
+        let mut left = n;
+        while left > 0 {
+            let take = left.min(16 * 1024);
+            self.ensure(take)?;
+            out.extend_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            left -= take;
+        }
+        debug_assert_eq!(out.len() - start, n);
+        Ok(())
+    }
+}
+
+enum InflateState {
+    NeedBlock,
+    StoredHeader {
+        is_final: bool,
+    },
+    StoredData {
+        remaining: usize,
+        is_final: bool,
+    },
+    Huffman {
+        is_final: bool,
+        lit: Box<Huffman>,
+        dist: Box<Huffman>,
+    },
+    Done,
+}
+
+/// Pull-based streaming raw-DEFLATE decoder.
+///
+/// Compressed input is pulled from `fetch(offset, max_len)` in <=64 KiB chunks, and output keeps
+/// only a 32 KiB history window plus pending bytes, so memory stays bounded regardless of the
+/// uncompressed size.
+pub struct InflateReader<'a> {
+    br: ChunkBitReader<'a>,
+    buf: Vec<u8>,
+    consumed: usize,
+    state: InflateState,
+}
+
+impl<'a> InflateReader<'a> {
+    /// Create a streaming inflater pulling compressed bytes via `fetch(offset, max_len)`.
+    pub fn new<F>(total_compressed: u64, fetch: F) -> Self
+    where
+        F: FnMut(u64, usize) -> Result<Vec<u8>> + 'a,
+    {
+        Self {
+            br: ChunkBitReader::new(total_compressed, fetch),
+            buf: Vec::new(),
+            consumed: 0,
+            state: InflateState::NeedBlock,
+        }
+    }
+
+    fn compact(&mut self) {
+        if self.consumed > 32 * 1024 {
+            let drop_n = self.consumed - 32 * 1024;
+            self.buf.drain(..drop_n);
+            self.consumed -= drop_n;
+        }
+    }
+
+    /// Produce at least one pending byte when possible. Returns `false` at stream end.
+    fn produce(&mut self) -> Result<bool> {
+        loop {
+            if self.buf.len() > self.consumed {
+                return Ok(true);
+            }
+            match &mut self.state {
+                InflateState::Done => return Ok(false),
+                InflateState::NeedBlock => {
+                    let is_final = self.br.get_bit()? != 0;
+                    let btype = self.br.get_bits(2)?;
+                    match btype {
+                        0 => self.state = InflateState::StoredHeader { is_final },
+                        1 => {
+                            let (lit, dist) = fixed_tables()?;
+                            self.state = InflateState::Huffman {
+                                is_final,
+                                lit: Box::new(lit),
+                                dist: Box::new(dist),
+                            };
+                        }
+                        2 => {
+                            let (lit, dist) = dynamic_tables(&mut self.br)?;
+                            self.state = InflateState::Huffman {
+                                is_final,
+                                lit: Box::new(lit),
+                                dist: Box::new(dist),
+                            };
+                        }
+                        _ => return Err(Error::msg("DEFLATE: reserved block type 3")),
+                    }
+                }
+                InflateState::StoredHeader { is_final } => {
+                    let is_final = *is_final;
+                    self.br.align_byte();
+                    let len = self.br.get_bits(16)? as usize;
+                    let nlen = self.br.get_bits(16)? as usize;
+                    if (len ^ 0xFFFF) != nlen {
+                        return Err(Error::msg("DEFLATE: stored block LEN/NLEN check failed"));
+                    }
+                    self.state = InflateState::StoredData {
+                        remaining: len,
+                        is_final,
+                    };
+                }
+                InflateState::StoredData {
+                    remaining,
+                    is_final,
+                } => {
+                    let is_final = *is_final;
+                    if *remaining == 0 {
+                        self.state = if is_final {
+                            InflateState::Done
+                        } else {
+                            InflateState::NeedBlock
+                        };
+                        continue;
+                    }
+                    let take = (*remaining).min(16 * 1024);
+                    self.br.read_bytes_into(take, &mut self.buf)?;
+                    *remaining -= take;
+                    if *remaining == 0 {
+                        self.state = if is_final {
+                            InflateState::Done
+                        } else {
+                            InflateState::NeedBlock
+                        };
+                    }
+                    return Ok(true);
+                }
+                InflateState::Huffman {
+                    is_final,
+                    lit,
+                    dist,
+                } => {
+                    let is_final = *is_final;
+                    loop {
+                        let sym = lit.decode(&mut self.br)? as usize;
+                        if sym < 256 {
+                            self.buf.push(sym as u8);
+                        } else if sym == 256 {
+                            self.state = if is_final {
+                                InflateState::Done
+                            } else {
+                                InflateState::NeedBlock
+                            };
+                            break;
+                        } else if sym <= 285 {
+                            let li = sym - 257;
+                            let len =
+                                LEN_BASE[li] as usize + self.br.get_bits(LEN_EXTRA[li])? as usize;
+                            let ds = dist.decode(&mut self.br)? as usize;
+                            if ds >= 30 {
+                                return Err(Error::msg("DEFLATE: invalid distance code"));
+                            }
+                            let distance =
+                                DIST_BASE[ds] as usize + self.br.get_bits(DIST_EXTRA[ds])? as usize;
+                            if distance == 0 || distance > self.buf.len() {
+                                return Err(Error::msg(format!(
+                                    "DEFLATE: distance {distance} exceeds decompressed window {}",
+                                    self.buf.len()
+                                )));
+                            }
+                            let start = self.buf.len() - distance;
+                            for i in 0..len {
+                                let b = self.buf[start + i];
+                                self.buf.push(b);
+                            }
+                        } else {
+                            return Err(Error::msg("DEFLATE: invalid length code"));
+                        }
+                        if self.buf.len() - self.consumed >= 16 * 1024 {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Read up to `out.len()` decompressed bytes. Returns 0 at end of stream.
+    pub fn read_into(&mut self, out: &mut [u8]) -> Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let pending = self.buf.len() - self.consumed;
+            if pending > 0 {
+                let n = pending.min(out.len());
+                out[..n].copy_from_slice(&self.buf[self.consumed..self.consumed + n]);
+                self.consumed += n;
+                self.compact();
+                return Ok(n);
+            }
+            if !self.produce()? {
+                return Ok(0);
+            }
+        }
+    }
 }
 
 /// Decompress raw DEFLATE data (no gzip container).
@@ -556,6 +874,92 @@ pub fn gzip_compress(data: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inflate_reader_streaming_chunks() {
+        for data in [
+            Vec::<u8>::new(),
+            b"hello stream".to_vec(),
+            (0..180_000u32)
+                .map(|i| ((i.wrapping_mul(2654435761)) >> 24) as u8)
+                .collect::<Vec<_>>(),
+            b"repeat repeat repeat repeat
+"
+            .repeat(5000),
+        ] {
+            let compressed = deflate_compress(&data);
+            let mut reader =
+                InflateReader::new(compressed.len() as u64, |off: u64, want: usize| {
+                    let start = off as usize;
+                    let end = (start + want.min(7)).min(compressed.len());
+                    Ok(compressed[start..end].to_vec())
+                });
+            let mut got = Vec::new();
+            let mut buf = [0u8; 13];
+            loop {
+                let n = reader.read_into(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(got, data);
+        }
+        // stored block (BTYPE=0) streamed through chunk boundaries
+        let raw = b"stored block payload data";
+        let mut stored = vec![
+            0x01u8,
+            raw.len() as u8,
+            0,
+            (!raw.len() as u16).to_le_bytes()[0],
+            (!raw.len() as u16).to_le_bytes()[1],
+        ];
+        stored.extend_from_slice(raw);
+        let mut reader = InflateReader::new(stored.len() as u64, |off: u64, want: usize| {
+            let s = off as usize;
+            let e = (s + want.min(3)).min(stored.len());
+            Ok(stored[s..e].to_vec())
+        });
+        let mut got = Vec::new();
+        let mut buf = [0u8; 5];
+        loop {
+            let n = reader.read_into(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, raw);
+        // truncated compressed input reports an error
+        let compressed = deflate_compress(&b"abcdefghij".repeat(1000));
+        let cut = compressed.len() / 2;
+        let truncated = compressed[..cut].to_vec();
+        let mut reader =
+            InflateReader::new(truncated.len() as u64, move |off: u64, want: usize| {
+                let s = off as usize;
+                let e = (s + want).min(truncated.len());
+                Ok(truncated[s..e].to_vec())
+            });
+        let mut buf = [0u8; 64];
+        let mut total = 0usize;
+        let mut saw_err = false;
+        loop {
+            match reader.read_into(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    if total > 100_000 {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    saw_err = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_err);
+    }
 
     #[test]
     fn stored_block() {

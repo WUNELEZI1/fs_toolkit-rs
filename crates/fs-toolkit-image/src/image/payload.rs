@@ -676,6 +676,270 @@ impl Payload {
         Ok(target)
     }
 
+    /// Stream-extract a partition image to `out` (full payloads only).
+    ///
+    /// Unlike [`Payload::extract`] (which allocates the entire partition in memory), this writes
+    /// the partition image sequentially:
+    /// - `REPLACE` ops stream directly from the payload blob in 64 KiB chunks (SHA256 verified
+    ///   incrementally if the manifest carries `data_sha256`);
+    /// - `REPLACE_XZ` / `REPLACE_BZ` / `REPLACE_ZSTD` decode one operation blob at a time (bounded
+    ///   by the per-operation chunk size) and stream it to `out`;
+    /// - `ZERO` / `DISCARD` emit zeros from a fixed 64 KiB block;
+    /// - sparse holes between destination extents become zeros.
+    ///
+    /// Operations that require an old partition image (MOVE / SOURCE_COPY / BSDIFF / ZUCCHINI /
+    /// LZ4DIFF / ...) are rejected explicitly. The destination extents must be monotonic
+    /// non-overlapping (true for full OTA payloads); otherwise an explicit error is returned.
+    ///
+    /// Returns the total number of partition bytes written (`new_size`).
+    pub fn extract_to(
+        &self,
+        io: &mut dyn RandomRead,
+        name: &str,
+        out: &mut dyn std::io::Write,
+    ) -> Result<u64> {
+        use fs_toolkit_crypto::sha256::Sha256;
+        static ZEROS: [u8; 64 * 1024] = [0u8; 64 * 1024];
+        struct BlobStream<'a> {
+            io: &'a mut dyn RandomRead,
+            base: u64,
+            len: u64,
+            consumed: u64,
+            hasher: Sha256,
+            sha_expected: &'a [u8],
+        }
+        impl<'a> BlobStream<'a> {
+            fn read_chunk(&mut self, max: usize) -> Result<Vec<u8>> {
+                let rem = self.len - self.consumed;
+                if rem == 0 {
+                    return Ok(Vec::new());
+                }
+                let n = (max as u64).min(rem) as usize;
+                let b = self.io.read_at(self.base + self.consumed, n as u64)?;
+                if b.len() != n {
+                    return Err(Error::msg("short read of payload blob"));
+                }
+                self.hasher.update(&b);
+                self.consumed += n as u64;
+                Ok(b)
+            }
+            fn finish(&mut self) -> Result<()> {
+                while self.consumed < self.len {
+                    let _ = self.read_chunk(64 * 1024)?;
+                }
+                if !self.sha_expected.is_empty() {
+                    let got = std::mem::replace(&mut self.hasher, Sha256::new()).finalize();
+                    if got.as_slice() != self.sha_expected {
+                        return Err(Error::msg("payload op SHA256 check failed"));
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        fn write_zeros(out: &mut dyn std::io::Write, mut count: u64) -> Result<()> {
+            while count > 0 {
+                let n = count.min(ZEROS.len() as u64) as usize;
+                out.write_all(&ZEROS[..n])
+                    .map_err(|e| Error::msg(format!("payload: write failed: {e}")))?;
+                count -= n as u64;
+            }
+            Ok(())
+        }
+
+        fn write_slice_at(
+            out: &mut dyn std::io::Write,
+            cursor: &mut u64,
+            new_size: u64,
+            start: u64,
+            bytes: &[u8],
+        ) -> Result<()> {
+            if start < *cursor {
+                return Err(Error::msg(
+                    "payload: extract_to requires monotonically ascending destination extents (use extract() for non-sequential layouts)",
+                ));
+            }
+            if start > *cursor {
+                write_zeros(out, start - *cursor)?;
+                *cursor = start;
+            }
+            let n = (bytes.len() as u64).min(new_size.saturating_sub(start)) as usize;
+            if n > 0 {
+                out.write_all(&bytes[..n])
+                    .map_err(|e| Error::msg(format!("payload: write failed: {e}")))?;
+                *cursor += n as u64;
+            }
+            Ok(())
+        }
+
+        let pu = self
+            .manifest
+            .partitions
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| Error::msg(format!("no partition {name} in payload")))?;
+        let bs = self.manifest.block_size;
+        let new_size = pu.new_size;
+        let mut cursor: u64 = 0;
+
+        for op in &pu.operations {
+            match op.ty {
+                OpType::Replace => {
+                    let mut stream = BlobStream {
+                        io,
+                        base: self.blobs_start + op.data_offset,
+                        len: op.data_length,
+                        consumed: 0,
+                        hasher: Sha256::new(),
+                        sha_expected: &op.data_sha256,
+                    };
+                    for e in &op.dst_extents {
+                        if stream.consumed >= op.data_length {
+                            break;
+                        }
+                        let span = e.byte_len(bs);
+                        let remaining = op.data_length - stream.consumed;
+                        let take = span.min(remaining);
+                        if e.is_sparse() {
+                            // Consume target bytes without emitting them (holes stay zero).
+                            let mut left = take;
+                            while left > 0 {
+                                let n = left.min(64 * 1024) as usize;
+                                let _ = stream.read_chunk(n)?;
+                                left -= n as u64;
+                            }
+                            continue;
+                        }
+                        let start = e.start_block.saturating_mul(bs);
+                        let emit = take.min(new_size.saturating_sub(start));
+                        // Stream the emitted part, discard any excess beyond new_size.
+                        let mut left_emit = emit;
+                        let mut left_discard = take - emit;
+                        let mut first = true;
+                        while left_emit > 0 {
+                            let n = left_emit.min(64 * 1024) as usize;
+                            let buf = stream.read_chunk(n)?;
+                            if first {
+                                write_slice_at(out, &mut cursor, new_size, start, &buf)?;
+                                first = false;
+                            } else {
+                                // Subsequent chunks continue at cursor sequentially.
+                                out.write_all(&buf[..buf.len().min(left_emit as usize)])
+                                    .map_err(|e| {
+                                        Error::msg(format!("payload: write failed: {e}"))
+                                    })?;
+                                cursor += buf.len().min(left_emit as usize) as u64;
+                            }
+                            left_emit -= buf.len() as u64;
+                        }
+                        while left_discard > 0 {
+                            let n = left_discard.min(64 * 1024) as usize;
+                            let _ = stream.read_chunk(n)?;
+                            left_discard -= n as u64;
+                        }
+                    }
+                    stream.finish()?;
+                }
+                OpType::ReplaceXz | OpType::ReplaceBz | OpType::Zstd => {
+                    let dl = usize::try_from(op.data_length)
+                        .map_err(|_| Error::msg("op data_length overflows usize"))?;
+                    let blob = io.read_at(self.blobs_start + op.data_offset, op.data_length)?;
+                    if blob.len() != dl {
+                        return Err(Error::msg(format!(
+                            "short read of blob for partition {name}"
+                        )));
+                    }
+                    if !op.data_sha256.is_empty()
+                        && sha256(&blob).as_slice() != op.data_sha256.as_slice()
+                    {
+                        return Err(Error::msg(format!(
+                            "partition {name} op SHA256 check failed (offset={})",
+                            op.data_offset
+                        )));
+                    }
+                    let chunk = match op.ty {
+                        OpType::ReplaceXz => fs_toolkit_archive::compress::xz::decompress(&blob)?,
+                        OpType::ReplaceBz => {
+                            fs_toolkit_archive::compress::bzip2::decompress(&blob)?
+                        }
+                        OpType::Zstd => fs_toolkit_archive::compress::zstd::decompress(&blob)?,
+                        _ => unreachable!(),
+                    };
+                    let mut pos = 0usize;
+                    for e in &op.dst_extents {
+                        if pos >= chunk.len() {
+                            break;
+                        }
+                        let span = e.byte_len(bs) as usize;
+                        let take = span.min(chunk.len() - pos);
+                        if !e.is_sparse() {
+                            let start = e.start_block.saturating_mul(bs);
+                            write_slice_at(
+                                out,
+                                &mut cursor,
+                                new_size,
+                                start,
+                                &chunk[pos..pos + take],
+                            )?;
+                        }
+                        pos += take;
+                    }
+                }
+                OpType::Zero | OpType::Discard => {
+                    for e in &op.dst_extents {
+                        if e.is_sparse() {
+                            continue;
+                        }
+                        let start = e.start_block.saturating_mul(bs);
+                        let span = e.byte_len(bs);
+                        let emit = span.min(new_size.saturating_sub(start));
+                        if start < cursor {
+                            return Err(Error::msg(
+                                "payload: extract_to requires monotonically ascending destination extents",
+                            ));
+                        }
+                        if start > cursor {
+                            write_zeros(out, start - cursor)?;
+                            cursor = start;
+                        }
+                        write_zeros(out, emit)?;
+                        cursor += emit;
+                    }
+                }
+                other => {
+                    return Err(Error::msg(format!(
+                        "partition {name} contains incremental operation {}; extract_to only supports full payloads (use extract_incremental / extract_incremental_to with an old image)",
+                        other.name()
+                    )));
+                }
+            }
+        }
+        if cursor < new_size {
+            write_zeros(out, new_size - cursor)?;
+            cursor = new_size;
+        }
+        Ok(cursor)
+    }
+
+    /// Incremental extraction that writes the final image to `out` in chunks.
+    ///
+    /// Incremental patch algorithms operate on the source partition in memory; this wrapper
+    /// avoids holding a second copy of the result when callers only need to stream it onward.
+    pub fn extract_incremental_to(
+        &self,
+        io: &mut dyn RandomRead,
+        name: &str,
+        old: Option<&[u8]>,
+        out: &mut dyn std::io::Write,
+    ) -> Result<u64> {
+        let target = self.extract_incremental(io, name, old)?;
+        for part in target.chunks(64 * 1024) {
+            out.write_all(part)
+                .map_err(|e| Error::msg(format!("payload: write failed: {e}")))?;
+        }
+        Ok(target.len() as u64)
+    }
+
     /// List partition names.
     pub fn partition_names(&self) -> Vec<&str> {
         self.manifest

@@ -284,6 +284,227 @@ pub fn build(entries: &[GptEntry], disk_sectors: u64, sector_size: u64) -> Resul
     Ok(img)
 }
 
+/// Detailed GPT integrity report from [`verify`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GptValidation {
+    pub sector_size: u64,
+    /// Protective MBR: 0x55AA signature, single 0xEE partition starting at LBA1 covering the disk.
+    pub protective_mbr_ok: bool,
+    pub primary_header_magic_ok: bool,
+    pub primary_header_crc_ok: bool,
+    pub primary_entries_crc_ok: bool,
+    pub entry_bounds_ok: bool,
+    pub backup_present: bool,
+    pub backup_header_crc_ok: bool,
+    pub backup_entries_crc_ok: bool,
+    pub backup_entries_match: bool,
+    pub errors: Vec<String>,
+}
+
+impl GptValidation {
+    pub fn is_valid(&self) -> bool {
+        self.protective_mbr_ok
+            && self.primary_header_magic_ok
+            && self.primary_header_crc_ok
+            && self.primary_entries_crc_ok
+            && self.entry_bounds_ok
+            && self.backup_present
+            && self.backup_header_crc_ok
+            && self.backup_entries_crc_ok
+            && self.backup_entries_match
+            && self.errors.is_empty()
+    }
+}
+
+fn crc32_bytes(bytes: &[u8]) -> u32 {
+    let mut c = Crc32::new();
+    c.feed(bytes);
+    c.finalize()
+}
+
+/// Validate protective MBR, primary GPT header/entries and backup GPT header/entries.
+///
+/// Returns a granular report (never panics). Fails with `Err` only when no GPT header magic
+/// can be found at LBA1 for 512/4096-byte sectors.
+pub fn verify(data: &[u8]) -> Result<GptValidation> {
+    let sector_size = detect_sector_size(data)?;
+    let ss = sector_size as usize;
+    let disk_sectors = data.len() as u64 / sector_size;
+    let mut errors = Vec::new();
+
+    // Protective MBR (always located at byte 0, 512-byte structure).
+    let mut protective_mbr_ok = false;
+    if data.len() < 512 {
+        errors.push("image shorter than protective MBR".into());
+    } else {
+        let sig_ok = data[510] == 0x55 && data[511] == 0xAA;
+        let rec = &data[0x1BE..0x1BE + 16];
+        let status = rec[0];
+        let ptype = rec[4];
+        let start_lba = u32le(rec, 8) as u64;
+        let size = u32le(rec, 12) as u64;
+        let expect_size = disk_sectors.saturating_sub(1).min(u32::MAX as u64);
+        let fields_ok = (status == 0x00 || status == 0x80)
+            && ptype == 0xEE
+            && start_lba == 1
+            && size == expect_size;
+        protective_mbr_ok = sig_ok && fields_ok;
+        if !protective_mbr_ok {
+            errors.push(format!(
+                "protective MBR invalid (sig={sig_ok}, status={status:#x}, type={ptype:#x}, start={start_lba}, size={size})"
+            ));
+        }
+    }
+
+    // Primary header at LBA1.
+    let mut primary_header_magic_ok = false;
+    let mut primary_header_crc_ok = false;
+    let mut primary_entries_crc_ok = false;
+    let mut entry_bounds_ok = false;
+    let mut primary_alt_lba = 0u64;
+    let mut primary_entries_bytes: Vec<u8> = Vec::new();
+    let mut primary_num_entries = 0u64;
+    let mut primary_entry_size = 0u64;
+
+    let hdr_off = ss;
+    if data.len() < hdr_off + HEADER_SIZE as usize {
+        errors.push("primary GPT header truncated".into());
+    } else if &data[hdr_off..hdr_off + 8] != GPT_MAGIC {
+        errors.push("primary GPT header magic mismatch".into());
+    } else {
+        primary_header_magic_ok = true;
+        let hdr = &data[hdr_off..];
+        let header_size = u32le(hdr, 12) as usize;
+        if header_size < HEADER_SIZE as usize || header_size > ss {
+            errors.push(format!("primary GPT header_size {header_size} invalid"));
+        } else {
+            let stored_crc = u32le(hdr, 16);
+            let mut copy = hdr[..header_size].to_vec();
+            copy[16..20].fill(0);
+            primary_header_crc_ok = crc32_bytes(&copy) == stored_crc;
+            if !primary_header_crc_ok {
+                errors.push("primary GPT header CRC32 mismatch".into());
+            }
+            let primary_alt_lba_val = u64le(hdr, 32);
+            primary_alt_lba = primary_alt_lba_val;
+            let primary_first_usable = u64le(hdr, 40);
+            let primary_last_usable = u64le(hdr, 48);
+            let primary_table_lba = u64le(hdr, 72);
+            primary_num_entries = u32le(hdr, 80) as u64;
+            primary_entry_size = u32le(hdr, 84) as u64;
+            let entries_crc_stored = u32le(hdr, 88);
+            let table_bytes = primary_num_entries
+                .checked_mul(primary_entry_size)
+                .and_then(|v| usize::try_from(v).ok());
+            let table_off = usize::try_from(primary_table_lba.saturating_mul(sector_size)).ok();
+            match (table_bytes, table_off) {
+                (Some(tb), Some(to)) if primary_entry_size >= 128 && to + tb <= data.len() => {
+                    primary_entries_bytes = data[to..to + tb].to_vec();
+                    primary_entries_crc_ok =
+                        crc32_bytes(&primary_entries_bytes) == entries_crc_stored;
+                    if !primary_entries_crc_ok {
+                        errors.push("primary GPT entries CRC32 mismatch".into());
+                    }
+                    // Bound sanity for non-empty entries.
+                    let mut bounds_ok = primary_first_usable <= primary_last_usable
+                        && primary_last_usable < disk_sectors;
+                    if bounds_ok && primary_entry_size >= 128 {
+                        for e in primary_entries_bytes.chunks_exact(primary_entry_size as usize) {
+                            if e.iter().all(|&b| b == 0) {
+                                continue;
+                            }
+                            let first = u64le(e, 32);
+                            let last = u64le(e, 40);
+                            if first > last
+                                || first < primary_first_usable
+                                || last > primary_last_usable
+                            {
+                                bounds_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    entry_bounds_ok = bounds_ok;
+                    if !bounds_ok {
+                        errors.push("GPT partition entry bounds invalid".into());
+                    }
+                }
+                _ => errors.push("primary GPT partition table out of bounds".into()),
+            }
+        }
+    }
+
+    // Backup header at alternate_lba.
+    let mut backup_present = false;
+    let mut backup_header_crc_ok = false;
+    let mut backup_entries_crc_ok = false;
+    let mut backup_entries_match = false;
+    if primary_alt_lba == 0 || primary_alt_lba >= disk_sectors {
+        errors.push("backup GPT header LBA out of range".into());
+    } else {
+        let boff = usize::try_from(primary_alt_lba * sector_size).unwrap_or(usize::MAX);
+        if data.len() < boff + HEADER_SIZE as usize || &data[boff..boff + 8] != GPT_MAGIC {
+            errors.push("backup GPT header missing or bad magic".into());
+        } else {
+            backup_present = true;
+            let bh = &data[boff..];
+            let header_size = u32le(bh, 12) as usize;
+            if header_size < HEADER_SIZE as usize || header_size > ss {
+                errors.push(format!("backup GPT header_size {header_size} invalid"));
+            } else {
+                let stored = u32le(bh, 16);
+                let mut copy = bh[..header_size].to_vec();
+                copy[16..20].fill(0);
+                backup_header_crc_ok = crc32_bytes(&copy) == stored;
+                if !backup_header_crc_ok {
+                    errors.push("backup GPT header CRC32 mismatch".into());
+                }
+                if u64le(bh, 24) != primary_alt_lba || u64le(bh, 32) != 1 {
+                    errors.push("backup GPT self/alternate LBA fields mismatch".into());
+                }
+                let b_table_lba = u64le(bh, 72);
+                let b_num = u32le(bh, 80) as u64;
+                let b_esz = u32le(bh, 84) as u64;
+                let b_crc_stored = u32le(bh, 88);
+                let tb = b_num
+                    .checked_mul(b_esz)
+                    .and_then(|v| usize::try_from(v).ok());
+                let to = usize::try_from(b_table_lba.saturating_mul(sector_size)).ok();
+                match (tb, to) {
+                    (Some(tb), Some(to)) if b_esz >= 128 && to + tb <= data.len() => {
+                        let b_entries = &data[to..to + tb];
+                        backup_entries_crc_ok = crc32_bytes(b_entries) == b_crc_stored;
+                        if !backup_entries_crc_ok {
+                            errors.push("backup GPT entries CRC32 mismatch".into());
+                        }
+                        backup_entries_match = b_num == primary_num_entries
+                            && b_esz == primary_entry_size
+                            && b_entries == primary_entries_bytes.as_slice();
+                        if !backup_entries_match {
+                            errors.push("backup GPT entries differ from primary".into());
+                        }
+                    }
+                    _ => errors.push("backup GPT partition table out of bounds".into()),
+                }
+            }
+        }
+    }
+
+    Ok(GptValidation {
+        sector_size,
+        protective_mbr_ok,
+        primary_header_magic_ok,
+        primary_header_crc_ok,
+        primary_entries_crc_ok,
+        entry_bounds_ok,
+        backup_present,
+        backup_header_crc_ok,
+        backup_entries_crc_ok,
+        backup_entries_match,
+        errors,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,5 +545,44 @@ mod tests {
         let mut img = vec![0u8; SECTOR_SIZE as usize * 40];
         img[SECTOR_SIZE as usize..SECTOR_SIZE as usize + 8].copy_from_slice(b"BADMAGIC");
         assert!(parse(&img).is_err());
+    }
+
+    #[test]
+    fn gpt_verify_full_and_corruptions() {
+        let disk_sectors = 4096u64;
+        let img = build(
+            &[sample_entry("system_a", 100, 1000)],
+            disk_sectors,
+            SECTOR_SIZE,
+        )
+        .unwrap();
+        let ok = verify(&img).unwrap();
+        assert!(ok.is_valid(), "errors: {:?}", ok.errors);
+        // corrupt protective MBR type byte
+        let mut bad_mbr = img.clone();
+        bad_mbr[0x1BE + 4] = 0x83;
+        let v = verify(&bad_mbr).unwrap();
+        assert!(!v.protective_mbr_ok);
+        assert!(v.primary_header_crc_ok && v.backup_header_crc_ok);
+        // corrupt primary header CRC field
+        let mut bad_hdr = img.clone();
+        bad_hdr[SECTOR_SIZE as usize + 16] ^= 0xFF;
+        let v = verify(&bad_hdr).unwrap();
+        assert!(!v.primary_header_crc_ok);
+        // corrupt primary entries array (LBA2)
+        let mut bad_entries = img.clone();
+        bad_entries[(2 * SECTOR_SIZE) as usize + 40] ^= 0x01;
+        let v = verify(&bad_entries).unwrap();
+        assert!(!v.primary_entries_crc_ok);
+        assert!(v.backup_entries_crc_ok);
+        assert!(!v.backup_entries_match);
+        // corrupt backup header magic
+        let mut bad_backup = img.clone();
+        let boff = ((disk_sectors - 1) * SECTOR_SIZE) as usize;
+        bad_backup[boff] ^= 0x01;
+        let v = verify(&bad_backup).unwrap();
+        assert!(v.primary_header_crc_ok && v.primary_entries_crc_ok);
+        assert!(!v.backup_present);
+        assert!(!v.is_valid());
     }
 }

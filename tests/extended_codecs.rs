@@ -83,3 +83,26 @@ fn zucchini_oracle_ex64_executable_patch() {
         new
     );
 }
+
+#[test]
+fn zucchini_oracle_remaining_executable_patches() {
+    let dir = format!("{}/tests/fixtures/zucchini", env!("CARGO_MANIFEST_DIR"));
+    for name in [
+        "ex86_oracle",
+        "ea32_oracle",
+        "ea32t_oracle",
+        "px86_oracle",
+        "px64_oracle",
+        "dex_oracle",
+        "ztf_oracle",
+    ] {
+        let old = std::fs::read(format!("{dir}/{name}.old")).unwrap();
+        let new = std::fs::read(format!("{dir}/{name}.new")).unwrap();
+        let patch = std::fs::read(format!("{dir}/{name}.patch")).unwrap();
+        assert_eq!(
+            fs_toolkit::image::zucchini::apply(&old, &patch).unwrap(),
+            new,
+            "{name} executable patch mismatch"
+        );
+    }
+}

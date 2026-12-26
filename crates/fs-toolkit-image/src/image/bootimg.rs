@@ -65,7 +65,7 @@ impl Version {
         matches!(self, Self::V0 | Self::V1 | Self::V2)
     }
 
-    fn default_header_size(self) -> u32 {
+    pub fn default_header_size(self) -> u32 {
         match self {
             Self::V0 => V0_HEADER_SIZE,
             Self::V1 => 1648,
@@ -364,16 +364,32 @@ pub fn part<R: RandomRead + ?Sized>(io: &mut R, h: &BootHeader, name: &str) -> R
     io.read_at(p.offset, p.size)
 }
 
-/// Extract the ramdisk's cpio entries: read the ramdisk partition -> auto-decompress -> parse newc.
-pub fn ramdisk_cpio<R: RandomRead + ?Sized>(
-    io: &mut R,
-    h: &BootHeader,
-) -> Result<Vec<fs_toolkit_archive::archive::cpio::CpioEntry>> {
+/// Extract the decompressed CPIO bytes of the ramdisk, regardless of whether the ramdisk
+/// was stored compressed (gzip / lz4 / lz4-legacy / xz / zstd) or as raw (uncompressed) CPIO.
+pub fn ramdisk_cpio_bytes<R: RandomRead + ?Sized>(io: &mut R, h: &BootHeader) -> Result<Vec<u8>> {
     let raw = part(io, h, "ramdisk")?;
     if raw.is_empty() {
         return Ok(Vec::new());
     }
     let unpacked = fs_toolkit_archive::compress::decompress_auto(&raw)?;
+    if unpacked.len() < 6
+        || (&unpacked[..6] != fs_toolkit_archive::archive::cpio::NEWC_MAGIC
+            && &unpacked[..6] != fs_toolkit_archive::archive::cpio::CRC_MAGIC)
+    {
+        return Err(Error::msg("ramdisk is not a CPIO archive"));
+    }
+    Ok(unpacked)
+}
+
+/// Extract the ramdisk's cpio entries: read the ramdisk partition -> auto-decompress -> parse newc.
+pub fn ramdisk_cpio<R: RandomRead + ?Sized>(
+    io: &mut R,
+    h: &BootHeader,
+) -> Result<Vec<fs_toolkit_archive::archive::cpio::CpioEntry>> {
+    let unpacked = ramdisk_cpio_bytes(io, h)?;
+    if unpacked.is_empty() {
+        return Ok(Vec::new());
+    }
     fs_toolkit_archive::archive::cpio::parse(&unpacked)
 }
 
@@ -484,9 +500,12 @@ pub fn unpack<R: RandomRead + ?Sized>(io: &mut R, dir: &Path) -> Result<BootHead
         let raw = part(io, &h, "ramdisk")?;
         let fmt = detect_format(&raw);
         m.insert("ramdisk_format".to_string(), fmt.to_string());
-        if fmt != "raw" {
-            // write the cpio only if decompression succeeded, to avoid polluting the directory.
-            if let Ok(cpio) = fs_toolkit_archive::compress::decompress_auto(&raw) {
+        // Write ramdisk.cpio whenever the ramdisk (compressed or raw) decodes to a CPIO archive.
+        if let Ok(cpio) = fs_toolkit_archive::compress::decompress_auto(&raw) {
+            if cpio.len() >= 6
+                && (&cpio[..6] == fs_toolkit_archive::archive::cpio::NEWC_MAGIC
+                    || &cpio[..6] == fs_toolkit_archive::archive::cpio::CRC_MAGIC)
+            {
                 fs::write(dir.join("ramdisk.cpio"), cpio)?;
             }
         }
@@ -531,7 +550,64 @@ fn read_opt(path: &PathBuf) -> Vec<u8> {
     fs::read(path).unwrap_or_default()
 }
 
-/// Recompress the ramdisk. Supports gzip / lz4-frame / raw; other formats report a clear error after modifying the cpio.
+/// Ramdisk compression selection for explicit packing (`pack_from_parts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RamdiskCompression {
+    /// Use `BootParts::ramdisk` bytes verbatim (already compressed or intentionally raw).
+    #[default]
+    Keep,
+    /// Store CPIO bytes without compression.
+    Raw,
+    Gzip,
+    Lz4Frame,
+    Lz4Legacy,
+    Xz,
+    Zstd,
+}
+
+impl RamdiskCompression {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Raw => "raw",
+            Self::Gzip => "gzip",
+            Self::Lz4Frame => "lz4-frame",
+            Self::Lz4Legacy => "lz4-legacy",
+            Self::Xz => "xz",
+            Self::Zstd => "zstd",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Result<Self> {
+        Ok(match name {
+            "keep" | "none" | "" => Self::Keep,
+            "raw" => Self::Raw,
+            "gzip" => Self::Gzip,
+            "lz4-frame" => Self::Lz4Frame,
+            "lz4-legacy" => Self::Lz4Legacy,
+            "xz" => Self::Xz,
+            "zstd" => Self::Zstd,
+            other => {
+                return Err(Error::msg(format!(
+                    "unsupported ramdisk compression: {other}"
+                )));
+            }
+        })
+    }
+}
+
+/// Detect the compression format of a ramdisk blob (`gzip` / `lz4-frame` / `lz4-legacy` /
+/// `xz` / `zstd` / `raw`).
+pub fn detect_compression_name(raw: &[u8]) -> &'static str {
+    detect_format(raw)
+}
+
+/// Compress uncompressed CPIO bytes with the named format.
+pub fn compress_cpio(cpio: &[u8], fmt: &str) -> Result<Vec<u8>> {
+    compress_ramdisk(cpio, fmt)
+}
+
+/// Recompress the ramdisk. Supports gzip / lz4-frame / lz4-legacy / xz / zstd / raw.
 fn compress_ramdisk(cpio: &[u8], fmt: &str) -> Result<Vec<u8>> {
     match fmt {
         "gzip" => Ok(fs_toolkit_archive::compress::gzip_compress(cpio)),
@@ -633,6 +709,204 @@ pub fn repack(dir: &Path, out_path: &Path) -> Result<()> {
     let img = build_image(&hdr, &kernel, &ramdisk, &second, &dtbo, &dtb, &signature)?;
     fs::write(out_path, &img)?;
     Ok(())
+}
+
+/// In-memory boot image parts for [`pack_from_parts`].
+///
+/// When `PackOptions::ramdisk_compression` is a compression format (or `Raw`), `ramdisk`
+/// must contain **uncompressed CPIO bytes**; when it is `Keep`, `ramdisk` is written verbatim
+/// (already compressed or raw).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BootParts {
+    pub kernel: Vec<u8>,
+    pub ramdisk: Vec<u8>,
+    pub second: Vec<u8>,
+    pub dtb: Vec<u8>,
+    pub dtbo: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+impl BootParts {
+    /// Read every existing part from an image as raw bytes.
+    pub fn from_image<R: RandomRead + ?Sized>(io: &mut R, h: &BootHeader) -> Result<Self> {
+        Ok(Self {
+            kernel: part(io, h, "kernel")?,
+            ramdisk: part(io, h, "ramdisk")?,
+            second: part(io, h, "second")?,
+            dtb: part(io, h, "dtb")?,
+            dtbo: part(io, h, "dtbo")?,
+            signature: part(io, h, "signature")?,
+        })
+    }
+
+    /// Build parts with only the ramdisk set (raw CPIO bytes), e.g. for init_boot v4.
+    pub fn from_ramdisk_cpio(cpio: impl Into<Vec<u8>>) -> Self {
+        Self {
+            ramdisk: cpio.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Explicit packing controls for [`pack_from_parts`]; no filesystem mtimes involved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackOptions {
+    /// Compression applied to `BootParts::ramdisk` (which holds CPIO bytes unless `Keep`).
+    pub ramdisk_compression: RamdiskCompression,
+    /// Keep boot v4 `signature` section (default true). When false the signature is dropped.
+    pub keep_signature: bool,
+    /// Keep `BootHeader::header_size` instead of resetting to the version default.
+    pub preserve_header_size: bool,
+    /// Zero the v0-v2 legacy `id` field in the serialized header.
+    pub clear_boot_id: bool,
+    /// Zero the v3/v4 `reserved[4]` field in the serialized header.
+    pub zero_reserved: bool,
+    /// Optional upper bound for the final image size in bytes.
+    pub max_output_size: Option<usize>,
+    /// Drop the trailing page padding after the last non-empty section (section start
+    /// offsets stay page-aligned exactly as produced by `build_image`).
+    pub trim_trailing_padding: bool,
+}
+
+impl Default for PackOptions {
+    fn default() -> Self {
+        Self {
+            ramdisk_compression: RamdiskCompression::Keep,
+            keep_signature: true,
+            preserve_header_size: false,
+            clear_boot_id: false,
+            zero_reserved: false,
+            max_output_size: None,
+            trim_trailing_padding: false,
+        }
+    }
+}
+
+/// Explicitly pack a boot / init_boot image from a header and in-memory parts.
+///
+/// Unlike [`repack`], this never inspects file modification times: every byte that ends up in
+/// the image is supplied by the caller. Header size fields for kernel/ramdisk/second/dtbo/dtb/
+/// signature are always recomputed from the actual part lengths. Section layout is the standard
+/// page-aligned layout produced by [`build_image`] (deterministic; trailing page padding is
+/// preserved unless `PackOptions::trim_trailing_padding` is set).
+///
+/// For `init_boot` v4, pass an empty `kernel` and the ramdisk in `parts.ramdisk`.
+pub fn pack_from_parts(h: &BootHeader, parts: &BootParts, opts: &PackOptions) -> Result<Vec<u8>> {
+    let mut hdr = h.clone();
+    let page_size = if h.version.is_legacy() {
+        if h.page_size == 0 || !h.page_size.is_power_of_two() {
+            return Err(Error::msg(format!("invalid page_size: {}", h.page_size)));
+        }
+        h.page_size
+    } else {
+        if h.page_size != 0 && h.page_size != V3_PAGE_SIZE {
+            return Err(Error::msg(
+                "boot v3/v4 images require page_size 4096 (not stored in header)",
+            ));
+        }
+        V3_PAGE_SIZE
+    };
+    hdr.page_size = page_size;
+    if !opts.preserve_header_size || h.header_size == 0 {
+        hdr.header_size = h.version.default_header_size();
+    }
+    if hdr.header_size as usize > page_size as usize {
+        return Err(Error::msg(format!(
+            "header_size {} exceeds page_size {page_size}",
+            hdr.header_size
+        )));
+    }
+    if opts.clear_boot_id {
+        hdr.id = [0; 8];
+    }
+    if opts.zero_reserved {
+        hdr.reserved = [0; 4];
+    }
+
+    let ramdisk = match opts.ramdisk_compression {
+        RamdiskCompression::Keep => parts.ramdisk.clone(),
+        RamdiskCompression::Raw => parts.ramdisk.clone(),
+        other => compress_cpio(&parts.ramdisk, other.as_str())?,
+    };
+    let signature: &[u8] = if opts.keep_signature && h.version == Version::V4 {
+        &parts.signature
+    } else {
+        &[]
+    };
+
+    // Pre-check output size bound before allocating the final buffer.
+    let ps = page_size as u64;
+    let header_len = align_up(hdr.version.default_header_size() as u64, ps) as usize;
+    let mut estimate = header_len;
+    let mut push_len = |len: usize| {
+        if len > 0 {
+            estimate = estimate.saturating_add(align_up(len as u64, ps) as usize);
+        }
+    };
+    push_len(parts.kernel.len());
+    push_len(ramdisk.len());
+    if h.version.is_legacy() {
+        push_len(parts.second.len());
+        if !matches!(h.version, Version::V0) {
+            push_len(parts.dtbo.len());
+        }
+        if h.version == Version::V2 {
+            push_len(parts.dtb.len());
+        }
+    } else if h.version == Version::V4 {
+        push_len(signature.len());
+    }
+    if let Some(limit) = opts.max_output_size {
+        if estimate > limit {
+            return Err(Error::msg(format!(
+                "packed boot image size {estimate} exceeds max_output_size {limit}"
+            )));
+        }
+    }
+
+    let mut img = build_image(
+        &hdr,
+        &parts.kernel,
+        &ramdisk,
+        &parts.second,
+        &parts.dtbo,
+        &parts.dtb,
+        signature,
+    )?;
+
+    if opts.trim_trailing_padding {
+        let mut cur = header_len;
+        let mut last_end = cur;
+        let mut mark = |len: usize| {
+            if len > 0 {
+                last_end = cur + len;
+                cur += align_up(len as u64, ps) as usize;
+            }
+        };
+        mark(parts.kernel.len());
+        mark(ramdisk.len());
+        if h.version.is_legacy() {
+            mark(parts.second.len());
+            if !matches!(h.version, Version::V0) {
+                mark(parts.dtbo.len());
+            }
+            if h.version == Version::V2 {
+                mark(parts.dtb.len());
+            }
+        } else if h.version == Version::V4 {
+            mark(signature.len());
+        }
+        img.truncate(last_end);
+    }
+    if let Some(limit) = opts.max_output_size {
+        if img.len() > limit {
+            return Err(Error::msg(format!(
+                "packed boot image size {} exceeds max_output_size {limit}",
+                img.len()
+            )));
+        }
+    }
+    Ok(img)
 }
 
 /// Build the complete image bytes according to the version's layout.
@@ -926,5 +1200,194 @@ mod tests {
         let entries = ramdisk_cpio(&mut io2, &h2).unwrap();
         assert_eq!(entries[0].name, "init");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn hdr_for(version: Version, page_size: u32) -> BootHeader {
+        BootHeader {
+            version,
+            page_size,
+            header_size: version.default_header_size(),
+            kernel: Part::default(),
+            ramdisk: Part::default(),
+            second: Part::default(),
+            dtb: Part::default(),
+            dtbo: Part::default(),
+            signature: Part::default(),
+            name: "testboot".into(),
+            cmdline: "console=ttyMSM0".into(),
+            extra_cmdline: "".into(),
+            os_version: 0x1E00_0000,
+            kernel_addr: 0x8000,
+            ramdisk_addr: 0x1000000,
+            second_addr: 0xf00000,
+            tags_addr: 0x100,
+            dtb_addr: 0x1f00000,
+            recovery_dtbo_offset: 0,
+            id: [7; 8],
+            reserved: [5; 4],
+        }
+    }
+
+    fn cpio_of(name: &str, body: &[u8]) -> Vec<u8> {
+        fs_toolkit_archive::archive::cpio::build(&[CpioEntry::file(name, body.to_vec())]).unwrap()
+    }
+
+    #[test]
+    fn pack_from_parts_v0_v1_v2_layout_and_dtbo_dtb_offsets() {
+        let cpio = cpio_of("init", b"#!/system/bin/sh\necho hi\n");
+        for version in [Version::V0, Version::V1, Version::V2] {
+            let h = hdr_for(version, 2048);
+            let parts = BootParts {
+                kernel: vec![0xAA; 5000],
+                ramdisk: cpio.clone(),
+                second: vec![0xBB; 100],
+                dtbo: if version == Version::V0 {
+                    vec![]
+                } else {
+                    vec![0xCC; 300]
+                },
+                dtb: if version == Version::V2 {
+                    vec![0xDD; 700]
+                } else {
+                    vec![]
+                },
+                signature: vec![],
+            };
+            let opts = PackOptions {
+                ramdisk_compression: RamdiskCompression::Gzip,
+                ..PackOptions::default()
+            };
+            let img = pack_from_parts(&h, &parts, &opts).unwrap();
+            let h2 = parse_header(&img).unwrap();
+            assert_eq!(h2.version, version);
+            assert_eq!(h2.kernel.size, 5000);
+            assert_eq!(h2.second.size, 100);
+            assert_eq!(h2.kernel.offset, 2048);
+            assert_eq!(h2.ramdisk.offset, 2048 + align_up(5000, 2048));
+            assert_eq!(
+                h2.second.offset,
+                h2.ramdisk.offset + align_up(h2.ramdisk.size, 2048)
+            );
+            if version != Version::V0 {
+                assert_eq!(h2.dtbo.size, 300);
+                assert_eq!(h2.dtbo.offset, h2.second.offset + align_up(100, 2048));
+            }
+            if version == Version::V2 {
+                assert_eq!(h2.dtb.size, 700);
+                assert_eq!(h2.dtb.offset, h2.dtbo.offset + align_up(300, 2048));
+                assert_eq!(h2.dtb_addr, 0x1f00000);
+            }
+            // extract via unified API regardless of gzip compression
+            let mut io = MemImage::new(&img);
+            let raw = part(&mut io, &h2, "ramdisk").unwrap();
+            assert_eq!(detect_compression_name(&raw), "gzip");
+            let cpio_back = ramdisk_cpio_bytes(&mut io, &h2).unwrap();
+            let entries = fs_toolkit_archive::archive::cpio::parse(&cpio_back).unwrap();
+            assert_eq!(entries[0].name, "init");
+            assert_eq!(entries[0].data, b"#!/system/bin/sh\necho hi\n");
+        }
+    }
+
+    #[test]
+    fn pack_from_parts_init_boot_v4_page_and_signature_policy() {
+        let cpio = cpio_of("init", b"init");
+        let mut h = hdr_for(Version::V4, 0);
+        h.cmdline = "androidboot.hardware=qcom".into();
+        let mut parts = BootParts::from_ramdisk_cpio(cpio.clone());
+        parts.signature = vec![0x5A; 256];
+        let opts = PackOptions {
+            ramdisk_compression: RamdiskCompression::Lz4Frame,
+            keep_signature: true,
+            ..PackOptions::default()
+        };
+        let img = pack_from_parts(&h, &parts, &opts).unwrap();
+        assert_eq!(img.len() % 4096, 0);
+        let h2 = parse_header(&img).unwrap();
+        assert_eq!(h2.version, Version::V4);
+        assert_eq!(h2.page_size, 4096);
+        assert_eq!(h2.header_size, 1584);
+        assert_eq!(h2.kernel.size, 0);
+        assert_eq!(h2.kernel.offset, 4096);
+        assert_eq!(h2.ramdisk.offset, 4096);
+        assert_eq!(h2.signature.size, 256);
+        assert_eq!(
+            h2.signature.offset,
+            h2.ramdisk.offset + align_up(h2.ramdisk.size, 4096)
+        );
+        assert_eq!(h2.cmdline, "androidboot.hardware=qcom");
+
+        // keep_signature=false drops signature
+        let opts_drop = PackOptions {
+            keep_signature: false,
+            ..opts.clone()
+        };
+        let img2 = pack_from_parts(&h, &parts, &opts_drop).unwrap();
+        let h3 = parse_header(&img2).unwrap();
+        assert_eq!(h3.signature.size, 0);
+        assert_eq!(h3.ramdisk.offset, 4096);
+        // trim_trailing_padding keeps offsets but shortens final padding
+        let opts_trim = PackOptions {
+            trim_trailing_padding: true,
+            ..opts.clone()
+        };
+        let img3 = pack_from_parts(&h, &parts, &opts_trim).unwrap();
+        assert!(img3.len() < img.len());
+        assert_eq!(img3.len(), h2.signature.offset as usize + 256);
+        // max_output_size limit rejected before packing
+        let mut opts_small = opts.clone();
+        opts_small.max_output_size = Some(1024);
+        let err = pack_from_parts(&h, &parts, &opts_small).unwrap_err();
+        assert!(err.to_string().contains("exceeds max_output_size"));
+
+        // raw uncompressed CPIO is readable via ramdisk_cpio_bytes too
+        let opts_raw = PackOptions {
+            ramdisk_compression: RamdiskCompression::Raw,
+            ..PackOptions::default()
+        };
+        let img4 = pack_from_parts(&h, &BootParts::from_ramdisk_cpio(cpio), &opts_raw).unwrap();
+        let mut io = MemImage::new(&img4);
+        let h4 = parse_header(&img4).unwrap();
+        assert_eq!(
+            detect_compression_name(&part(&mut io, &h4, "ramdisk").unwrap()),
+            "raw"
+        );
+        assert_eq!(
+            ramdisk_cpio_bytes(&mut io, &h4).unwrap(),
+            cpio_of("init", b"init")
+        );
+        assert_eq!(ramdisk_cpio(&mut io, &h4).unwrap()[0].name, "init");
+    }
+
+    #[test]
+    fn pack_from_parts_rejects_modern_page_size_and_header_overflow() {
+        let h = hdr_for(Version::V4, 2048);
+        assert!(pack_from_parts(&h, &BootParts::default(), &PackOptions::default()).is_err());
+        let mut h2 = hdr_for(Version::V3, 4096);
+        h2.header_size = 8192;
+        let opts_preserve = PackOptions {
+            preserve_header_size: true,
+            ..PackOptions::default()
+        };
+        assert!(pack_from_parts(&h2, &BootParts::default(), &opts_preserve).is_err());
+    }
+
+    #[test]
+    fn pack_from_parts_can_clear_id_and_zero_reserved() {
+        let h = hdr_for(Version::V2, 2048);
+        let opts = PackOptions {
+            clear_boot_id: true,
+            ..PackOptions::default()
+        };
+        let img = pack_from_parts(&h, &BootParts::default(), &opts).unwrap();
+        let h2 = parse_header(&img).unwrap();
+        assert_eq!(h2.id, [0; 8]);
+        assert_eq!(h2.reserved, [0; 4]);
+        let h3 = hdr_for(Version::V4, 4096);
+        let opts3 = PackOptions {
+            zero_reserved: true,
+            ..PackOptions::default()
+        };
+        let img3 = pack_from_parts(&h3, &BootParts::default(), &opts3).unwrap();
+        assert_eq!(parse_header(&img3).unwrap().reserved, [0; 4]);
     }
 }

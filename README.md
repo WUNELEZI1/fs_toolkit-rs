@@ -19,8 +19,8 @@ English · [简体中文](README_zh.md) · [Русский](README_ru.md)
 |---|---|
 | `fs-toolkit-base` | error, random-read IO, traits, CRC-32, constant-time primitives, `SecretBuf` |
 | `fs-toolkit-crypto` | SHA-256/512, HMAC, HKDF, PBKDF2, SipHash-2-4, constant-time AES, RSA, fscrypt policy |
-| `fs-toolkit-archive` | LZ4 (incl. streaming), DEFLATE/gzip/zlib, bzip2, xz (BCJ/Delta), zstd, Brotli decoder, cpio, tar, zip |
-| `fs-toolkit-image` | sparse, GPT, super/LP, bootimg, vendor_boot, OTA payload, DTB, Zucchini, LZ4DIFF |
+| `fs-toolkit-archive` | LZ4 (incl. streaming), DEFLATE/gzip/zlib (incl. streaming inflate), bzip2, xz (BCJ/Delta), zstd, Brotli decoder, cpio (editor), tar, zip (streaming + safe extract) |
+| `fs-toolkit-image` | sparse, GPT, super/LP, bootimg, vendor_boot, AVB/vbmeta, OTA payload, DTB/FDT, Zucchini, LZ4DIFF |
 | `fs-toolkit-fs` | ext4, f2fs, erofs, FAT12/16/32 |
 | `fs-toolkit` | aggregation facade: `api`, `collection`, `session`, `prelude`, re-exports |
 
@@ -57,14 +57,16 @@ The erofs reader implements kernel `zmap.c`-style compact indexing, big pcluster
 
 | Module | Capability |
 |---|---|
-| `sparse` | Android sparse parse / expand, chunk 0xCAC1 RAW / 0xCAC2 FILL / 0xCAC3 DON'T_CARE / CRC32 |
-| `gpt` | GPT partition table parse, list entries / GUIDs |
+| `sparse` | Android sparse parse / expand (`expand_to(writer)` streaming with CRC check), chunk 0xCAC1 RAW / 0xCAC2 FILL / 0xCAC3 DON'T_CARE / CRC32 |
+| `gpt` | GPT partition table parse, list entries / GUIDs, `verify` report (protective MBR, primary/backup headers & entries CRC32, entry bounds) |
 | `superimg` | super dynamic partitions + `lp_metadata` parse and writer (logical partition table) |
-| `bootimg` | boot / recovery v0–v4 full header; unpack / repack (kernel/ramdisk/second/dtb/dtbo/signature + manifest); ramdisk recompression via gzip / lz4-frame / lz4-legacy / xz / zstd / raw |
-| `vboot` | vendor_boot v3/v4 parse; unpack / repack (vendor_ramdisk table, bootconfig) |
-| `zucchini` | Zucchini Ensemble Patch 1.0/2.0 reader/applier (NoOp, ELF x86-64 `Ex64` and ELF AArch64 `EA64` elements: CRC32, equivalences, extra_data, raw_deltas, reference_deltas) |
+| `bootimg` | boot / recovery v0–v4 + init_boot v4 full header; explicit `pack_from_parts(&BootHeader, BootParts, PackOptions)` (compression, keep/drop v4 signature, header size/ID/reserved policy, max size, trailing padding trim); `ramdisk_cpio_bytes` works for compressed or raw CPIO; unpack / repack; ramdisk recompression via gzip / lz4-frame / lz4-legacy / xz / zstd / raw |
+| `vboot` | vendor_boot v3/v4 parse; unpack / repack; v4 fragment-level `VendorRamdiskFragment` (decompress → CPIO edit → recompress in original format), `build_vendor_ramdisk_and_table`, `pack_from_parts`; `BootConfig` key/value parse + set/remove/get; v3 fragment API explicitly rejected |
+| `avb` / `vbmeta` | `AVB0` header (256 B) with strict auth/aux block + sub-range bounds; descriptors (hash / hashtree / property / kernel_cmdline / chain_partition + unknown skip); `AVBf` 64 B footer (`has_footer`, `parse_footer`); in-place `patch_flags` (bitwise OR, preserves unknown bits); AVB RSA public key (`key_num_bits`/`n0inv`/`n`/`rr`); SHA-256/512 RSA PKCS#1 v1.5 verify and re-sign using `crypto::rsa` |
+| `dtb` / `fdt` | DTB parse + serialize (FDT v17, FDT_NOP); node/property read/edit; `/chosen` bootargs get/set/append/remove tokens; `skip_initramfs` strip/set; overlay fragment enumeration + `apply_overlay` (target-path and phandle) |
+| `zucchini` | Zucchini Ensemble Patch 1.0/2.0 reader/applier (all executable types: NoOp, `Ex86`/`Ex64`, `EA32`/`EA64`, `Px86`/`Px64`, `DEX `, `ZTF `: CRC32, equivalences, extra_data, raw_deltas, reference_deltas) |
 | `lz4diff` | LZ4DIFF patch reader/applier (block tables, BSDIFF/PUFFDIFF inner patch, LZ4 block recompression) |
-| `payload` | OTA `payload.bin` parse + full/incremental partition extraction (REPLACE family, ZERO/DISCARD, MOVE, SOURCE_COPY, BSDIFF / SOURCE_BSDIFF, BROTLI_BSDIFF (BSDF2), PUFFDIFF, ZUCCHINI, LZ4DIFF_BSDIFF / LZ4DIFF_PUFFDIFF) |
+| `payload` | OTA `payload.bin` parse + full/incremental partition extraction (REPLACE family, ZERO/DISCARD, MOVE, SOURCE_COPY, BSDIFF / SOURCE_BSDIFF, BROTLI_BSDIFF (BSDF2), PUFFDIFF, ZUCCHINI, LZ4DIFF_BSDIFF / LZ4DIFF_PUFFDIFF); streaming `extract_to(writer)` for full payloads and `extract_incremental_to(writer)` |
 | `sha256` | in-house SHA-256 (FIPS 180-4), one-shot `digest` + streaming `Sha256` hasher |
 | `sha512` | in-house SHA-512 (FIPS 180-4), one-shot `digest` + streaming `Sha512` hasher |
 
@@ -74,13 +76,13 @@ The erofs reader implements kernel `zmap.c`-style compact indexing, big pcluster
 |---|---|
 | `lz4` | block / legacy / frame decode; LZ4 block / legacy / frame encode (frame: 64 KiB blocks + XXH32 header checksum) |
 | `lz4_stream` | streaming `FrameEncoder` / `FrameDecoder` (push-based, 64 KiB blocks, linked-block decode, decompression-bomb guard); wire-compatible with liblz4, cross-verified with python-lz4 |
-| `deflate` | inflate + gzip decode; fixed Huffman + LZ77 encode (gzip writer) |
+| `deflate` | inflate + gzip decode; pull-based streaming `InflateReader` (chunked input, 32 KiB window); fixed Huffman + LZ77 encode (gzip writer) |
 | `bzip2` | full decoder (BWT + MTF + Huffman) and encoder (RLE1 + BWT + MTF + RLE2 + Huffman), cross-verified against Python `bz2` |
 | `xz` | xz decode + encode (LZMA2, BCJ x86/ARM/ARMThumb/ARM64/PowerPC/IA64/SPARC/RISC-V and Delta filters, verified against Python `lzma`) |
 | `xxhash` | XXH64 + XXH32; zstd Content_Checksum, LZ4 frame HC checksum |
 | `crc32c` | CRC32C |
-| `cpio` | newc 070701 / 070702 (CRC), boot ramdisk parse and rewrite |
-| `zip` | Central Directory parse, `payload.bin` extraction from OTA zip; stored / deflate / bzip2 / LZMA / zstd / xz methods |
+| `cpio` | newc 070701 / 070702 (CRC); fidelity-preserving rewrite (inode numbers + hard-link data dedup); `CpioEditor` (`add_file` / `replace_file` / `replace_entry` / `remove` / `mkdir` / `add_symlink`, path normalization rejecting absolute/`..`/duplicates/conflicts, idempotent `append_text_once` / `replace_text`) |
+| `zip` | Central Directory parse, `payload.bin` extraction from OTA zip; stored / deflate / bzip2 / LZMA / zstd / xz methods; streaming `open_entry_reader` / `copy_entry_to` (Stored & Deflate true streaming, bounded size/CRC checks); `safe_extract` (path traversal, duplicate/conflict, symlink escape, CRC, max size limits) |
 | `brotli` | pure-Rust RFC 7932 Brotli decoder (WBITS 10..=24, context maps, 122,784-byte static dictionary) |
 | `rsa` | PKCS#1 v1.5 SHA-256 signature verification, X.509 SPKI / certificate DER parsing, multi-precision modular exponentiation |
 | `siphash` | SipHash-2-4 (`SipHasher24`, `hash_inode`) for fscrypt `IV_INO_LBLK_32`, API-compatible with the `siphasher` crate's key handling |
@@ -98,7 +100,7 @@ The erofs reader implements kernel `zmap.c`-style compact indexing, big pcluster
 | BSDIFF (3) / SOURCE_BSDIFF (5) | ✅ | BSDIFF40 patch, bz2-decompressed ctrl/diff/extra; SOURCE_BSDIFF requires `--old` |
 | PUFFDIFF | ✅ | BSDIFF40 layout + raw DEFLATE |
 | BROTLI_BSDIFF (10) | ✅ | BSDF2 format, per-stream bzip2/brotli/none |
-| ZUCCHINI (11) | ✅* | brotli-compressed Ensemble Patch; NoOp, `EA64`, `Ex64` elements supported; other executable types rejected explicitly |
+| ZUCCHINI (11) | ✅ | brotli-compressed Ensemble Patch; all 9 Zucchini element types (`NoOp`, `EA32`/`EA64`, `Ex86`/`Ex64`, `Px86`/`Px64`, `DEX `, `ZTF `) supported |
 | LZ4DIFF_BSDIFF (12) / LZ4DIFF_PUFFDIFF (13) | ✅* | LZ4 block tables + inner BSDIFF/PUFFDIFF; blocks with `sha256_hash`/`postfix_bspatch` rejected explicitly |
 
 ## 2. fstool CLI
@@ -157,10 +159,13 @@ The fscrypt policy xattr is named `c` with name index **9** (locked by constants
 
 ## 4. Known boundaries (explicit rejection, never silent corruption)
 
-- Zucchini executable elements other than `EA64` / `Ex64` (`EA32`, `DEX `, `Px86`, `Px64`, `Ex86`, `ZTF `)
 - LZ4DIFF `sha256_hash` verification when the in-house LZ4 compressor differs byte-wise from the liblz4 HC version used to generate the patch (explicit error; `postfix_bspatch` correction is supported)
 - erofs SHIFTED / INTERLACED pcluster compression, multi-device chunk maps
 - bzip2 randomized blocks, ZIP multi-disk / Deflate64, sparse minor > 1, Brotli encoding (decoder only)
+- ZIP non-Stored/Deflate methods decode per entry in memory (bounded by declared size / `max_size`); `safe_extract` rejects symlinks unless `allow_symlinks` is set and targets stay inside the destination
+- `payload::extract_to` supports full payloads only (incremental operations rejected explicitly; use `extract_incremental` / `extract_incremental_to` with an old image)
+- `vendor_boot` v3 has no fragment table / bootconfig: fragment APIs return an explicit error
+- CPIO parses one archive per buffer (concatenated multi-archive ramdisks are not merged)
 
 Design principle: **an explicit error is preferable to silently producing wrong data.**
 

@@ -24,11 +24,11 @@ const R_X86_64_RELATIVE: u32 = 8;
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Unit {
-    offset_begin: u32,
-    offset_size: u32,
-    rva_begin: u32,
-    rva_size: u32,
+pub(super) struct Unit {
+    pub(super) offset_begin: u32,
+    pub(super) offset_size: u32,
+    pub(super) rva_begin: u32,
+    pub(super) rva_size: u32,
 }
 
 impl Unit {
@@ -50,10 +50,10 @@ impl Unit {
     fn covers_dangling_rva(&self, rva: u32) -> bool {
         rva >= self.rva_begin + self.offset_size && rva < self.rva_end()
     }
-    fn offset_to_rva(&self, offset: u32) -> u32 {
+    pub(super) fn offset_to_rva(&self, offset: u32) -> u32 {
         offset - self.offset_begin + self.rva_begin
     }
-    fn rva_to_offset(&self, rva: u32, fake_offset_begin: u32) -> u32 {
+    pub(super) fn rva_to_offset(&self, rva: u32, fake_offset_begin: u32) -> u32 {
         if rva < self.rva_begin + self.offset_size {
             rva - self.rva_begin + self.offset_begin
         } else {
@@ -63,14 +63,14 @@ impl Unit {
 }
 
 #[derive(Debug, Clone)]
-struct AddressTranslator {
-    by_offset: Vec<Unit>,
-    by_rva: Vec<Unit>,
-    fake_offset_begin: u32,
+pub(super) struct AddressTranslator {
+    pub(super) by_offset: Vec<Unit>,
+    pub(super) by_rva: Vec<Unit>,
+    pub(super) fake_offset_begin: u32,
 }
 
 impl AddressTranslator {
-    fn initialize(mut units: Vec<Unit>) -> Result<Self> {
+    pub(super) fn initialize(mut units: Vec<Unit>) -> Result<Self> {
         for u in &mut units {
             if u.offset_begin as u64 + u.offset_size as u64 > K_OFFSET_BOUND as u64
                 || u.rva_begin as u64 + u.rva_size as u64 > K_OFFSET_BOUND as u64
@@ -174,7 +174,7 @@ impl AddressTranslator {
         u.covers_rva(rva).then_some(u)
     }
 
-    fn offset_to_rva(&self, offset: u32) -> u32 {
+    pub(super) fn offset_to_rva(&self, offset: u32) -> u32 {
         if offset >= self.fake_offset_begin {
             let rva = offset - self.fake_offset_begin;
             return match self.rva_to_unit(rva) {
@@ -188,7 +188,7 @@ impl AddressTranslator {
         }
     }
 
-    fn rva_to_offset(&self, rva: u32) -> u32 {
+    pub(super) fn rva_to_offset(&self, rva: u32) -> u32 {
         match self.rva_to_unit(rva) {
             Some(u) => u.rva_to_offset(rva, self.fake_offset_begin),
             None => K_INVALID_OFFSET,
@@ -201,14 +201,14 @@ impl AddressTranslator {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
-struct Section {
-    sh_type: u32,
-    sh_flags: u64,
-    sh_addr: u64,
-    sh_offset: u64,
-    sh_size: u64,
-    sh_entsize: u64,
-    judgement: u32,
+pub(super) struct Section {
+    pub(super) sh_type: u32,
+    pub(super) sh_flags: u64,
+    pub(super) sh_addr: u64,
+    pub(super) sh_offset: u64,
+    pub(super) sh_size: u64,
+    pub(super) sh_entsize: u64,
+    pub(super) judgement: u32,
 }
 
 impl Section {
@@ -276,13 +276,13 @@ struct Elf64Disasm {
     rel32_locations: [Vec<u32>; 3],
 }
 
-fn u16le(b: &[u8], p: usize) -> u16 {
+pub(super) fn u16le(b: &[u8], p: usize) -> u16 {
     u16::from_le_bytes([b[p], b[p + 1]])
 }
-fn u32le(b: &[u8], p: usize) -> u32 {
+pub(super) fn u32le(b: &[u8], p: usize) -> u32 {
     u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]])
 }
-fn u64le(b: &[u8], p: usize) -> u64 {
+pub(super) fn u64le(b: &[u8], p: usize) -> u64 {
     u64::from_le_bytes([
         b[p],
         b[p + 1],
@@ -805,7 +805,12 @@ impl Elf64Disasm {
     }
 }
 
-fn abs32_gaps(abs32: &[u32], reg_lo: usize, reg_hi: usize, width: usize) -> Vec<(usize, usize)> {
+pub(super) fn abs32_gaps(
+    abs32: &[u32],
+    reg_lo: usize,
+    reg_hi: usize,
+    width: usize,
+) -> Vec<(usize, usize)> {
     let mut cursor = reg_lo;
     let pos = abs32.partition_point(|&a| (a as usize) < reg_lo);
     if pos > 0 {
@@ -827,7 +832,7 @@ fn abs32_gaps(abs32: &[u32], reg_lo: usize, reg_hi: usize, width: usize) -> Vec<
     gaps
 }
 
-fn is_target_offset_in_exec_section(sections: &[Section], offset: u32) -> bool {
+pub(super) fn is_target_offset_in_exec_section(sections: &[Section], offset: u32) -> bool {
     let idx = sections.partition_point(|s| s.sh_offset <= offset as u64);
     if idx == 0 {
         return false;
@@ -922,14 +927,14 @@ fn encode_imm26(disp: i64, code: &mut u32) -> bool {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct OffsetMapper {
-    equivalences: Vec<Equivalence>,
-    old_image_size: usize,
-    new_image_size: usize,
+pub(super) struct OffsetMapper {
+    pub(super) equivalences: Vec<Equivalence>,
+    pub(super) old_image_size: usize,
+    pub(super) new_image_size: usize,
 }
 
 impl OffsetMapper {
-    fn new(raw: &[Equivalence], old_image_size: usize, new_image_size: usize) -> Self {
+    pub(super) fn new(raw: &[Equivalence], old_image_size: usize, new_image_size: usize) -> Self {
         let mut equivalences = prune_equivalences_and_sort_by_source(raw);
         // Authoritative OffsetMapper expects at least one equivalence.
         if equivalences.is_empty() {
@@ -947,7 +952,7 @@ impl OffsetMapper {
         val.clamp(0, (self.new_image_size - 1) as i64) as usize
     }
 
-    fn extended_forward_project(&self, offset: usize) -> usize {
+    pub(super) fn extended_forward_project(&self, offset: usize) -> usize {
         if offset < self.old_image_size {
             let pos = self
                 .equivalences
@@ -970,7 +975,7 @@ impl OffsetMapper {
         }
     }
 
-    fn forward_project_all(&self, offsets: &mut Vec<u32>) {
+    pub(super) fn forward_project_all(&self, offsets: &mut Vec<u32>) {
         let mut cur = 0usize;
         offsets.retain_mut(|src| {
             let s = *src as usize;
@@ -1037,18 +1042,18 @@ fn prune_equivalences_and_sort_by_source(raw: &[Equivalence]) -> Vec<Equivalence
 }
 
 #[derive(Debug, Clone, Default)]
-struct TargetPool {
-    targets: Vec<u32>,
+pub(super) struct TargetPool {
+    pub(super) targets: Vec<u32>,
 }
 
 impl TargetPool {
-    fn insert(&mut self, mut extra: Vec<u32>) {
+    pub(super) fn insert(&mut self, mut extra: Vec<u32>) {
         self.targets.append(&mut extra);
         self.targets.sort_unstable();
         self.targets.dedup();
     }
 
-    fn key_for_nearest_offset(&self, offset: usize) -> usize {
+    pub(super) fn key_for_nearest_offset(&self, offset: usize) -> usize {
         let pos = self.targets.partition_point(|&t| (t as usize) < offset);
         if pos > 0 {
             let prev = self.targets[pos - 1] as usize;
@@ -1060,11 +1065,11 @@ impl TargetPool {
         pos
     }
 
-    fn key_is_valid(&self, key: usize) -> bool {
+    pub(super) fn key_is_valid(&self, key: usize) -> bool {
         key < self.targets.len()
     }
 
-    fn offset_for_key(&self, key: usize) -> u32 {
+    pub(super) fn offset_for_key(&self, key: usize) -> u32 {
         self.targets[key]
     }
 }
@@ -1073,7 +1078,7 @@ impl TargetPool {
 // Reference delta decoding
 // ---------------------------------------------------------------------------
 
-fn decode_varuint(data: &[u8], pos: &mut usize) -> Result<u32> {
+pub(super) fn decode_varuint(data: &[u8], pos: &mut usize) -> Result<u32> {
     let mut val = 0u32;
     let mut sh = 0u32;
     loop {
@@ -1092,7 +1097,7 @@ fn decode_varuint(data: &[u8], pos: &mut usize) -> Result<u32> {
     }
 }
 
-fn decode_varint(data: &[u8], pos: &mut usize) -> Result<i32> {
+pub(super) fn decode_varint(data: &[u8], pos: &mut usize) -> Result<i32> {
     let v = decode_varuint(data, pos)?;
     Ok(if v & 1 != 0 {
         !(v >> 1) as i32
@@ -1105,42 +1110,60 @@ fn decode_varint(data: &[u8], pos: &mut usize) -> Result<i32> {
 // Main reference correction pass
 // ---------------------------------------------------------------------------
 
-/// Apply reference deltas to a reassembled executable element.
-pub(super) fn apply_references_correction(
-    exe_type: u32,
-    old_elem: &[u8],
+/// Architecture-specific disassembler interface used by the reference pass.
+pub(super) trait RefDisasm {
+    /// Reference groups in `MakeReferenceGroups()` order: `(type_tag, pool_tag)`.
+    fn groups(&self) -> &[(usize, u8)];
+    /// References of group `type_tag` whose bodies lie in `[lo, hi)`, by location.
+    fn read_refs(&self, type_tag: usize, lo: u32, hi: u32) -> Vec<(u32, u32)>;
+    fn write_ref(&self, type_tag: usize, loc: u32, target: u32, out: &mut [u8]) -> Result<()>;
+}
+
+impl RefDisasm for Elf64Disasm {
+    fn groups(&self) -> &[(usize, u8)] {
+        if self.exe_type == EXE_EA64 {
+            &[(0, 0), (1, 1), (2, 2), (3, 2), (4, 2)]
+        } else {
+            &[(0, 0), (1, 1), (2, 2)]
+        }
+    }
+    fn read_refs(&self, type_tag: usize, lo: u32, hi: u32) -> Vec<(u32, u32)> {
+        Elf64Disasm::read_refs(self, type_tag, lo, hi)
+    }
+    fn write_ref(&self, type_tag: usize, loc: u32, target: u32, out: &mut [u8]) -> Result<()> {
+        Elf64Disasm::write_ref(self, type_tag, loc, target, out)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_with_disasm<D: RefDisasm>(
+    old_d: &D,
+    new_d: &D,
+    old_size: usize,
+    new_size: usize,
     equivalences: &[Equivalence],
     reference_delta: &[u8],
     extra_targets: &[(u8, &[u8])],
     new_elem: &mut [u8],
 ) -> Result<()> {
-    if exe_type == super::zucchini::EXE_NOOP {
-        if !reference_delta.is_empty() || !extra_targets.is_empty() {
-            return Err(Error::msg(
-                "zucchini: unexpected references for NoOp element",
-            ));
-        }
-        return Ok(());
-    }
-    let old_disasm = Elf64Disasm::parse(old_elem, exe_type)?;
-    let new_disasm = Elf64Disasm::parse(new_elem, exe_type)?;
-    let mapper = OffsetMapper::new(equivalences, old_elem.len(), new_elem.len());
+    let mapper = OffsetMapper::new(equivalences, old_size, new_size);
+    let mut pool_tags: Vec<u8> = old_d.groups().iter().map(|&(_, p)| p).collect();
+    pool_tags.sort_unstable();
+    pool_tags.dedup();
     let mut delta_pos = 0usize;
-    // Pool order matches std::map<PoolTag, ...>: 0=Reloc, 1=Abs32, 2=Rel32.
-    for pool_tag in 0u8..=2 {
+
+    for pool_tag in pool_tags {
+        let sub_groups: Vec<usize> = old_d
+            .groups()
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(_, p))| p == pool_tag)
+            .map(|(i, _)| i)
+            .collect();
         let mut targets = TargetPool::default();
-        // Insert old targets from all groups of this pool, then project.
-        let type_count = if exe_type == EXE_EA64 { 5 } else { 3 };
-        for type_tag in 0..type_count {
-            let group_pool = match type_tag {
-                0 => 0,
-                1 => 1,
-                _ => 2,
-            };
-            if group_pool != pool_tag {
-                continue;
-            }
-            let refs = old_disasm.read_refs(type_tag, 0, old_elem.len() as u32);
+        for &gi in &sub_groups {
+            let type_tag = old_d.groups()[gi].0;
+            let refs = old_d.read_refs(type_tag, 0, old_size as u32);
             targets.insert(refs.into_iter().map(|(_, t)| t).collect());
         }
         mapper.forward_project_all(&mut targets.targets);
@@ -1165,19 +1188,10 @@ pub(super) fn apply_references_correction(
         targets.targets.sort_unstable();
         targets.targets.dedup();
 
-        // Correct references for every group in this pool, walking equivalences.
-        let type_count = if exe_type == EXE_EA64 { 5 } else { 3 };
-        for type_tag in 0..type_count {
-            let group_pool = match type_tag {
-                0 => 0,
-                1 => 1,
-                _ => 2,
-            };
-            if group_pool != pool_tag {
-                continue;
-            }
+        for &gi in &sub_groups {
+            let type_tag = old_d.groups()[gi].0;
             for eq in equivalences {
-                let refs = old_disasm.read_refs(
+                let refs = old_d.read_refs(
                     type_tag,
                     eq.src_offset as u32,
                     (eq.src_offset + eq.length) as u32,
@@ -1186,7 +1200,7 @@ pub(super) fn apply_references_correction(
                     let projected = mapper.extended_forward_project(target as usize);
                     let expected_key = targets.key_for_nearest_offset(projected);
                     let delta = decode_varint(reference_delta, &mut delta_pos)?;
-                    let key = (expected_key as i64 + delta as i64)
+                    let key: usize = (expected_key as i64 + delta as i64)
                         .try_into()
                         .map_err(|_| Error::msg("zucchini: invalid reference delta key"))?;
                     if !targets.key_is_valid(key) {
@@ -1194,7 +1208,7 @@ pub(super) fn apply_references_correction(
                     }
                     let new_target = targets.offset_for_key(key);
                     let new_loc = loc - eq.src_offset as u32 + eq.dst_offset as u32;
-                    new_disasm.write_ref(type_tag, new_loc, new_target, new_elem)?;
+                    new_d.write_ref(type_tag, new_loc, new_target, new_elem)?;
                 }
             }
         }
@@ -1203,4 +1217,67 @@ pub(super) fn apply_references_correction(
         return Err(Error::msg("zucchini: trailing reference deltas"));
     }
     Ok(())
+}
+
+/// Apply reference deltas to a reassembled executable element.
+pub(super) fn apply_references_correction(
+    exe_type: u32,
+    old_elem: &[u8],
+    equivalences: &[Equivalence],
+    reference_delta: &[u8],
+    extra_targets: &[(u8, &[u8])],
+    new_elem: &mut [u8],
+) -> Result<()> {
+    if exe_type == super::zucchini::EXE_NOOP {
+        if !reference_delta.is_empty() || !extra_targets.is_empty() {
+            return Err(Error::msg(
+                "zucchini: unexpected references for NoOp element",
+            ));
+        }
+        return Ok(());
+    }
+    macro_rules! run {
+        ($ty:ty, $parse:path) => {{
+            let old_d = $parse(old_elem, exe_type)?;
+            let new_d = $parse(new_elem, exe_type)?;
+            apply_with_disasm(
+                &old_d,
+                &new_d,
+                old_elem.len(),
+                new_elem.len(),
+                equivalences,
+                reference_delta,
+                extra_targets,
+                new_elem,
+            )
+        }};
+    }
+    match exe_type {
+        EXE_EA64 | EXE_EX64 => run!(Elf64Disasm, Elf64Disasm::parse),
+        x if x == super::zucchini::EXE_EA32 || x == super::zucchini::EXE_EX86 => {
+            run!(
+                super::zucchini_elf32::Elf32Disasm,
+                super::zucchini_elf32::Elf32Disasm::parse
+            )
+        }
+        x if x == super::zucchini::EXE_PX86 || x == super::zucchini::EXE_PX64 => {
+            run!(
+                super::zucchini_pe::PeDisasm,
+                super::zucchini_pe::PeDisasm::parse
+            )
+        }
+        x if x == super::zucchini::EXE_DEX => {
+            run!(
+                super::zucchini_dex::DexDisasm,
+                super::zucchini_dex::DexDisasm::parse
+            )
+        }
+        x if x == super::zucchini::EXE_ZTF => {
+            run!(
+                super::zucchini_ztf::ZtfDisasm,
+                super::zucchini_ztf::ZtfDisasm::parse
+            )
+        }
+        _ => Err(Error::msg("zucchini: unsupported executable element type")),
+    }
 }

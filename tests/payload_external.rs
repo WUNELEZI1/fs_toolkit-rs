@@ -93,3 +93,22 @@ fn replace_zstd_op14_extract() {
     let exp = std::fs::read(fixture("erofs-zstd-expected.img")).unwrap();
     assert_eq!(out, exp, "REPLACE_ZSTD partition extraction bytes differ");
 }
+
+#[test]
+fn stream_extract_to_matches_extract() {
+    let mut io = FileImage::open(fixture("ota-payload-real-format.bin")).unwrap();
+    let p = Payload::parse(&mut io).unwrap();
+    for name in ["system", "vendor"] {
+        let expect = p.extract(&mut io, name).unwrap();
+        let mut out = Vec::new();
+        let n = p.extract_to(&mut io, name, &mut out).unwrap();
+        assert_eq!(n, expect.len() as u64, "{name}: length");
+        assert_eq!(out, expect, "{name}: extract_to bytes differ");
+        let mut out2 = Vec::new();
+        let n2 = p
+            .extract_incremental_to(&mut io, name, None, &mut out2)
+            .unwrap();
+        assert_eq!(n2, expect.len() as u64);
+        assert_eq!(out2, expect, "{name}: extract_incremental_to bytes differ");
+    }
+}
