@@ -2,11 +2,11 @@
 resolver = "2"
 members = [
     ".",
-    "crates/ft-base",
-    "crates/ft-crypto",
-    "crates/ft-archive",
-    "crates/ft-image",
-    "crates/ft-fs",
+    "crates/fs-toolkit-base",
+    "crates/fs-toolkit-crypto",
+    "crates/fs-toolkit-archive",
+    "crates/fs-toolkit-image",
+    "crates/fs-toolkit-fs",
 ]
 
 [package]
@@ -33,11 +33,11 @@ name = "fstool"
 path = "src/cli/main.rs"
 
 [dependencies]
-ft-base = { version = "0.1.0", path = "crates/ft-base" }
-ft-crypto = { version = "0.1.0", path = "crates/ft-crypto" }
-ft-archive = { version = "0.1.0", path = "crates/ft-archive" }
-ft-image = { version = "0.1.0", path = "crates/ft-image" }
-ft-fs = { version = "0.1.0", path = "crates/ft-fs" }
+fs-toolkit-base = { version = "0.1.0", path = "crates/fs-toolkit-base" }
+fs-toolkit-crypto = { version = "0.1.0", path = "crates/fs-toolkit-crypto" }
+fs-toolkit-archive = { version = "0.1.0", path = "crates/fs-toolkit-archive" }
+fs-toolkit-image = { version = "0.1.0", path = "crates/fs-toolkit-image" }
+fs-toolkit-fs = { version = "0.1.0", path = "crates/fs-toolkit-fs" }
 
 [profile.release]
 opt-level = "z"

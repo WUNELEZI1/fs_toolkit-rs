@@ -6,7 +6,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-for p in ft-base ft-crypto ft-archive ft-image ft-fs fs-toolkit; do
+for p in fs-toolkit-base fs-toolkit-crypto fs-toolkit-archive fs-toolkit-image fs-toolkit-fs fs-toolkit; do
   echo "==> publishing $p"
   cargo publish -p "$p" --allow-dirty
   echo "==> waiting for crates.io index sync"

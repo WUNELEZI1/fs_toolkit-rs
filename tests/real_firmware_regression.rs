@@ -53,12 +53,12 @@ fn crypto_cross_check() {
 
 #[test]
 fn dtb_and_tar_detection() {
-    let dtb = ft_image::image::dtb::build_minimal("Test", "vendor,test");
-    let tree = ft_image::image::dtb::parse(&dtb).unwrap();
+    let dtb = fs_toolkit_image::image::dtb::build_minimal("Test", "vendor,test");
+    let tree = fs_toolkit_image::image::dtb::parse(&dtb).unwrap();
     assert_eq!(tree.root.properties.len(), 2);
     // A compressed stream must not be misidentified as an empty TAR.
-    let gz = ft_archive::compress::gzip_compress(b"hello");
-    assert!(ft_archive::archive::tar::parse(&gz).is_err());
+    let gz = fs_toolkit_archive::compress::gzip_compress(b"hello");
+    assert!(fs_toolkit_archive::archive::tar::parse(&gz).is_err());
 }
 
 fn hex(b: &[u8]) -> String {

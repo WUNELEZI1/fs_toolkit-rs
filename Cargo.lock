@@ -6,46 +6,46 @@ version = 4
 name = "fs-toolkit"
 version = "0.1.0"
 dependencies = [
- "ft-archive",
- "ft-base",
- "ft-crypto",
- "ft-fs",
- "ft-image",
+ "fs-toolkit-archive",
+ "fs-toolkit-base",
+ "fs-toolkit-crypto",
+ "fs-toolkit-fs",
+ "fs-toolkit-image",
 ]
 
 [[package]]
-name = "ft-archive"
+name = "fs-toolkit-archive"
 version = "0.1.0"
 dependencies = [
- "ft-base",
+ "fs-toolkit-base",
 ]
 
 [[package]]
-name = "ft-base"
+name = "fs-toolkit-base"
 version = "0.1.0"
 
 [[package]]
-name = "ft-crypto"
+name = "fs-toolkit-crypto"
 version = "0.1.0"
 dependencies = [
- "ft-base",
+ "fs-toolkit-base",
 ]
 
 [[package]]
-name = "ft-fs"
+name = "fs-toolkit-fs"
 version = "0.1.0"
 dependencies = [
- "ft-archive",
- "ft-base",
- "ft-crypto",
- "ft-image",
+ "fs-toolkit-archive",
+ "fs-toolkit-base",
+ "fs-toolkit-crypto",
+ "fs-toolkit-image",
 ]
 
 [[package]]
-name = "ft-image"
+name = "fs-toolkit-image"
 version = "0.1.0"
 dependencies = [
- "ft-archive",
- "ft-base",
- "ft-crypto",
+ "fs-toolkit-archive",
+ "fs-toolkit-base",
+ "fs-toolkit-crypto",
 ]

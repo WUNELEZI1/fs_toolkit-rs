@@ -1,0 +1,20 @@
+[package]
+name = "fs-toolkit-fs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+description = "Zero-dependency ext4, f2fs and erofs filesystem readers and writers"
+authors = ["The fs-toolkit contributors"]
+license = "Apache-2.0"
+homepage = "https://github.com/WUNELEZI1/fs_toolkit-rs"
+repository = "https://github.com/WUNELEZI1/fs_toolkit-rs"
+
+keywords = ["filesystem", "embedded"]
+categories = ["filesystem"]
+readme = "README.md"
+
+[dependencies]
+fs-toolkit-base = { version = "0.1.0", path = "../fs-toolkit-base" }
+fs-toolkit-crypto = { version = "0.1.0", path = "../fs-toolkit-crypto" }
+fs-toolkit-archive = { version = "0.1.0", path = "../fs-toolkit-archive" }
+fs-toolkit-image = { version = "0.1.0", path = "../fs-toolkit-image" }

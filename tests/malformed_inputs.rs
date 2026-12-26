@@ -30,11 +30,11 @@ fn archive_parsers_never_panic_on_garbage() {
     for len in [0, 1, 32, 100, 512, 1024] {
         for _ in 0..8 {
             let data = rng.bytes(len);
-            let _ = ft_archive::archive::tar::parse(&data);
+            let _ = fs_toolkit_archive::archive::tar::parse(&data);
             let mut io = MemImage::new(data.as_slice());
-            let _ = ft_archive::archive::zip::ZipArchive::open(&mut io);
-            let _ = ft_archive::archive::cpio::parse(&data);
-            let _ = ft_image::image::dtb::parse(&data);
+            let _ = fs_toolkit_archive::archive::zip::ZipArchive::open(&mut io);
+            let _ = fs_toolkit_archive::archive::cpio::parse(&data);
+            let _ = fs_toolkit_image::image::dtb::parse(&data);
         }
     }
 }

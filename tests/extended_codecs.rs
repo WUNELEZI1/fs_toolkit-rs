@@ -47,3 +47,15 @@ fn brotli_external_vectors() {
     }
     assert!(c.compress("brotli", &plain).is_err());
 }
+
+#[test]
+fn zucchini_oracle_noop_patch() {
+    let dir = format!("{}/tests/fixtures/zucchini", env!("CARGO_MANIFEST_DIR"));
+    let old = std::fs::read(format!("{dir}/old.bin")).unwrap();
+    let new = std::fs::read(format!("{dir}/new.bin")).unwrap();
+    let patch = std::fs::read(format!("{dir}/oracle_noop.patch")).unwrap();
+    assert_eq!(
+        fs_toolkit::image::zucchini::apply(&old, &patch).unwrap(),
+        new
+    );
+}

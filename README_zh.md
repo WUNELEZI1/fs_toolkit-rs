@@ -19,11 +19,11 @@
 
 | crate | 职责 |
 |---|---|
-| `ft-base` | 错误、随机读 IO、traits、CRC-32、常数时间原语、`SecretBuf` |
-| `ft-crypto` | SHA-256/512、HMAC、HKDF、PBKDF2、SipHash-2-4、常数时间 AES、RSA、fscrypt policy |
-| `ft-archive` | LZ4（含流式 frame）、DEFLATE/gzip/zlib、bzip2、xz、zstd、cpio、tar、zip |
-| `ft-image` | sparse、GPT、super/LP、bootimg、vendor_boot、OTA payload、DTB |
-| `ft-fs` | ext4、f2fs、erofs、FAT12/16/32 |
+| `fs-toolkit-base` | 错误、随机读 IO、traits、CRC-32、常数时间原语、`SecretBuf` |
+| `fs-toolkit-crypto` | SHA-256/512、HMAC、HKDF、PBKDF2、SipHash-2-4、常数时间 AES、RSA、fscrypt policy |
+| `fs-toolkit-archive` | LZ4（含流式 frame）、DEFLATE/gzip/zlib、bzip2、xz、zstd、cpio、tar、zip |
+| `fs-toolkit-image` | sparse、GPT、super/LP、bootimg、vendor_boot、OTA payload、DTB |
+| `fs-toolkit-fs` | ext4、f2fs、erofs、FAT12/16/32 |
 | `fs-toolkit` | 聚合门面：`api`、`collection`、`session`、`prelude` 与重导出 |
 
 每个 crate 均提供 `prelude` 模块；大分区场景推荐 `FsSession`（打开 / 遍历 / 安全提取 / 改写写回）。
@@ -45,7 +45,7 @@ Overlay::put / delete(remove) / mkdir / attr  新增 / 替换 / 删除 / 改属�
 
 **给刷机工具集成者**：`FsCollection` 是推荐的依赖接口（所有方法只收发字节，不暴露内部类型）。在写/擦路径中请用 `detect_checked(&bytes)`——它能区分 `ErrorKind::Unrecognized`（未知格式）与镜像截断/损坏，而宽松的 `detect()` 会把两者都归为 `Unknown`。`format_fs_image(F2fs, size)` 可生成合法的最小 f2fs 镜像，其他类型明确返回 `ErrorKind::Unsupported`。完整的「探测 → 展开 sparse → 浏览 → fscrypt by-inode → overlay 改写」流程见 [`examples/flashing_workflow.rs`](examples/flashing_workflow.rs)。
 
-### 1.2 文件系统（`src/fs/`）
+### 1.2 文件系统（`fs-toolkit-fs`）
 
 | 文件系统 | 读 | 写 / 格式化 | 擦除 | 关键能力 |
 |---|---|---|---|---|
@@ -55,7 +55,7 @@ Overlay::put / delete(remove) / mkdir / attr  新增 / 替换 / 删除 / 改属�
 
 erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、zstd 跨 block 历史窗口引用。`CHUNK_BASED`（4 字节 blkaddr 数组与 8 字节 index 两种形态）与 `fragment`（整文件打包 / 仅尾部 pcluster 打包，packed inode 为 interlaced 亦可）已完整支持。
 
-### 1.3 镜像格式（`src/image/`）
+### 1.3 镜像格式（`fs-toolkit-image`）
 
 | 模块 | 能力 |
 |---|---|
