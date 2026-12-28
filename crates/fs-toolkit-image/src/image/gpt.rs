@@ -293,10 +293,20 @@ pub struct GptValidation {
     pub primary_header_magic_ok: bool,
     pub primary_header_crc_ok: bool,
     pub primary_entries_crc_ok: bool,
+    /// Stored / calculated CRC32 of the primary header (CRC field zeroed for the calculation).
+    pub primary_header_crc_stored: u32,
+    pub primary_header_crc_calculated: u32,
+    /// Stored / calculated CRC32 of the primary partition entry array.
+    pub primary_entries_crc_stored: u32,
+    pub primary_entries_crc_calculated: u32,
     pub entry_bounds_ok: bool,
     pub backup_present: bool,
     pub backup_header_crc_ok: bool,
     pub backup_entries_crc_ok: bool,
+    pub backup_header_crc_stored: u32,
+    pub backup_header_crc_calculated: u32,
+    pub backup_entries_crc_stored: u32,
+    pub backup_entries_crc_calculated: u32,
     pub backup_entries_match: bool,
     pub errors: Vec<String>,
 }
@@ -313,6 +323,37 @@ impl GptValidation {
             && self.backup_entries_crc_ok
             && self.backup_entries_match
             && self.errors.is_empty()
+    }
+}
+
+/// Conventional primary GPT CRC report (stored vs calculated), matching the mtkclient
+/// `GptCrcReport` shape. Also available as [`GptValidation::crc_report`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GptCrcReport {
+    pub stored_header_crc32: u32,
+    pub calculated_header_crc32: u32,
+    pub stored_partition_entries_crc32: u32,
+    pub calculated_partition_entries_crc32: u32,
+}
+
+impl GptCrcReport {
+    pub fn header_ok(&self) -> bool {
+        self.stored_header_crc32 == self.calculated_header_crc32
+    }
+    pub fn partition_entries_ok(&self) -> bool {
+        self.stored_partition_entries_crc32 == self.calculated_partition_entries_crc32
+    }
+}
+
+impl GptValidation {
+    /// Primary header/entries stored-vs-calculated CRC32 values.
+    pub fn crc_report(&self) -> GptCrcReport {
+        GptCrcReport {
+            stored_header_crc32: self.primary_header_crc_stored,
+            calculated_header_crc32: self.primary_header_crc_calculated,
+            stored_partition_entries_crc32: self.primary_entries_crc_stored,
+            calculated_partition_entries_crc32: self.primary_entries_crc_calculated,
+        }
     }
 }
 
@@ -365,6 +406,10 @@ pub fn verify(data: &[u8]) -> Result<GptValidation> {
     let mut primary_entries_bytes: Vec<u8> = Vec::new();
     let mut primary_num_entries = 0u64;
     let mut primary_entry_size = 0u64;
+    let mut primary_header_crc_stored = 0u32;
+    let mut primary_header_crc_calculated = 0u32;
+    let mut primary_entries_crc_stored = 0u32;
+    let mut primary_entries_crc_calculated = 0u32;
 
     let hdr_off = ss;
     if data.len() < hdr_off + HEADER_SIZE as usize {
@@ -381,7 +426,9 @@ pub fn verify(data: &[u8]) -> Result<GptValidation> {
             let stored_crc = u32le(hdr, 16);
             let mut copy = hdr[..header_size].to_vec();
             copy[16..20].fill(0);
-            primary_header_crc_ok = crc32_bytes(&copy) == stored_crc;
+            primary_header_crc_stored = stored_crc;
+            primary_header_crc_calculated = crc32_bytes(&copy);
+            primary_header_crc_ok = primary_header_crc_calculated == stored_crc;
             if !primary_header_crc_ok {
                 errors.push("primary GPT header CRC32 mismatch".into());
             }
@@ -400,8 +447,9 @@ pub fn verify(data: &[u8]) -> Result<GptValidation> {
             match (table_bytes, table_off) {
                 (Some(tb), Some(to)) if primary_entry_size >= 128 && to + tb <= data.len() => {
                     primary_entries_bytes = data[to..to + tb].to_vec();
-                    primary_entries_crc_ok =
-                        crc32_bytes(&primary_entries_bytes) == entries_crc_stored;
+                    primary_entries_crc_stored = entries_crc_stored;
+                    primary_entries_crc_calculated = crc32_bytes(&primary_entries_bytes);
+                    primary_entries_crc_ok = primary_entries_crc_calculated == entries_crc_stored;
                     if !primary_entries_crc_ok {
                         errors.push("primary GPT entries CRC32 mismatch".into());
                     }
@@ -439,6 +487,10 @@ pub fn verify(data: &[u8]) -> Result<GptValidation> {
     let mut backup_header_crc_ok = false;
     let mut backup_entries_crc_ok = false;
     let mut backup_entries_match = false;
+    let mut backup_header_crc_stored = 0u32;
+    let mut backup_header_crc_calculated = 0u32;
+    let mut backup_entries_crc_stored = 0u32;
+    let mut backup_entries_crc_calculated = 0u32;
     if primary_alt_lba == 0 || primary_alt_lba >= disk_sectors {
         errors.push("backup GPT header LBA out of range".into());
     } else {
@@ -455,7 +507,9 @@ pub fn verify(data: &[u8]) -> Result<GptValidation> {
                 let stored = u32le(bh, 16);
                 let mut copy = bh[..header_size].to_vec();
                 copy[16..20].fill(0);
-                backup_header_crc_ok = crc32_bytes(&copy) == stored;
+                backup_header_crc_stored = stored;
+                backup_header_crc_calculated = crc32_bytes(&copy);
+                backup_header_crc_ok = backup_header_crc_calculated == stored;
                 if !backup_header_crc_ok {
                     errors.push("backup GPT header CRC32 mismatch".into());
                 }
@@ -473,7 +527,9 @@ pub fn verify(data: &[u8]) -> Result<GptValidation> {
                 match (tb, to) {
                     (Some(tb), Some(to)) if b_esz >= 128 && to + tb <= data.len() => {
                         let b_entries = &data[to..to + tb];
-                        backup_entries_crc_ok = crc32_bytes(b_entries) == b_crc_stored;
+                        backup_entries_crc_stored = b_crc_stored;
+                        backup_entries_crc_calculated = crc32_bytes(b_entries);
+                        backup_entries_crc_ok = backup_entries_crc_calculated == b_crc_stored;
                         if !backup_entries_crc_ok {
                             errors.push("backup GPT entries CRC32 mismatch".into());
                         }
@@ -496,12 +552,320 @@ pub fn verify(data: &[u8]) -> Result<GptValidation> {
         primary_header_magic_ok,
         primary_header_crc_ok,
         primary_entries_crc_ok,
+        primary_header_crc_stored,
+        primary_header_crc_calculated,
+        primary_entries_crc_stored,
+        primary_entries_crc_calculated,
         entry_bounds_ok,
         backup_present,
         backup_header_crc_ok,
         backup_entries_crc_ok,
+        backup_header_crc_stored,
+        backup_header_crc_calculated,
+        backup_entries_crc_stored,
+        backup_entries_crc_calculated,
         backup_entries_match,
         errors,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// MTK SP Flash Tool scatter generation
+// ---------------------------------------------------------------------------
+
+const SCATTER_SEPARATOR: &str = "################################################fs-toolkit################################################";
+
+/// One partition block in an MTK SP Flash Tool scatter file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScatterPartition {
+    pub index: usize,
+    pub name: String,
+    pub file_name: String,
+    pub is_download: bool,
+    /// SP Flash Tool `type` field (`SV5_BL_BIN`, `NORMAL_ROM`, `EXT4`, ...).
+    pub partition_type: String,
+    pub linear_start_addr: u64,
+    pub physical_start_addr: u64,
+    pub partition_size: u64,
+    pub region: String,
+    pub storage: String,
+    pub boundary_check: bool,
+    pub is_reserved: bool,
+    pub operation_type: String,
+    pub is_upgradable: bool,
+    pub empty_boot_needed: bool,
+    pub reserve: u8,
+}
+
+impl ScatterPartition {
+    fn render(&self) -> String {
+        format!(
+            "- partition_index: SYS{}\n\
+             partition_name: {}\n\
+             file_name: {}\n\
+             is_download: {}\n\
+             type: {}\n\
+             linear_start_addr: 0x{:X}\n\
+             physical_start_addr: 0x{:X}\n\
+             partition_size: 0x{:X}\n\
+             region: {}\n\
+             storage: {}\n\
+             boundary_check: {}\n\
+             is_reserved: {}\n\
+             operation_type: {}\n\
+             is_upgradable: {}\n\
+             empty_boot_needed: {}\n\
+             reserve: 0x{:02X}\n",
+            self.index,
+            self.name.to_lowercase(),
+            self.file_name,
+            self.is_download,
+            self.partition_type,
+            self.linear_start_addr,
+            self.physical_start_addr,
+            self.partition_size,
+            self.region,
+            self.storage,
+            self.boundary_check,
+            self.is_reserved,
+            self.operation_type,
+            self.is_upgradable,
+            self.empty_boot_needed,
+            self.reserve
+        )
+    }
+}
+
+/// General section of a scatter file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScatterGeneral {
+    pub config_version: String,
+    pub platform: String,
+    pub project: String,
+    pub storage: String,
+    pub boot_channel: String,
+    pub block_size: u32,
+    pub check_bootloaders_consistency: bool,
+}
+
+impl Default for ScatterGeneral {
+    fn default() -> Self {
+        Self {
+            config_version: "V1.1.2".into(),
+            platform: "MT6768".into(),
+            project: "fs-toolkit".into(),
+            storage: "EMMC".into(),
+            boot_channel: "MSDC_0".into(),
+            block_size: 0x200,
+            check_bootloaders_consistency: false,
+        }
+    }
+}
+
+/// Caller-supplied layout parameters for [`scatter`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScatterLayout {
+    pub platform: String,
+    pub project: String,
+    pub storage: String,
+    pub boot_channel: String,
+    pub block_size: u32,
+    pub config_version: String,
+    /// Include the common `preloader` block at index 0 in `EMMC_BOOT1_BOOT2`.
+    pub include_preloader: bool,
+    pub preloader_size: u64,
+    pub check_bootloaders_consistency: bool,
+}
+
+impl Default for ScatterLayout {
+    fn default() -> Self {
+        Self {
+            platform: "MT6768".into(),
+            project: "fs-toolkit".into(),
+            storage: "EMMC".into(),
+            boot_channel: "MSDC_0".into(),
+            block_size: 0x200,
+            config_version: "V1.1.2".into(),
+            include_preloader: true,
+            preloader_size: 0x40_0000,
+            check_bootloaders_consistency: false,
+        }
+    }
+}
+
+/// Parsed/generated scatter file: general settings + preloader header + partitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScatterFile {
+    pub general: ScatterGeneral,
+    /// Common preloader block (index 0), if included.
+    pub preloader: Option<ScatterPartition>,
+    /// Partitions from GPT in table order (indices continue after the preloader).
+    pub partitions: Vec<ScatterPartition>,
+}
+
+impl ScatterFile {
+    /// Partition layout `(name, start_addr, size, partition_index)` in scatter order.
+    pub fn partition_info(&self) -> Vec<(String, u64, u64, usize)> {
+        self.partitions
+            .iter()
+            .map(|p| {
+                (
+                    p.name.clone(),
+                    p.linear_start_addr,
+                    p.partition_size,
+                    p.index,
+                )
+            })
+            .collect()
+    }
+
+    /// Look up a partition by name (case-insensitive).
+    pub fn get(&self, name: &str) -> Option<&ScatterPartition> {
+        self.partitions
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Render the complete YAML-style scatter text.
+    pub fn to_text(&self) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        lines.push(SCATTER_SEPARATOR.to_string());
+        lines.push("#".to_string());
+        lines.push("#  General Setting".to_string());
+        lines.push("#".to_string());
+        lines.push(SCATTER_SEPARATOR.to_string());
+        lines.push("- general: MTK_PLATFORM_CFG".to_string());
+        lines.push("  info:".to_string());
+        lines.push(format!(
+            "  - config_version: {}",
+            self.general.config_version
+        ));
+        lines.push(format!("    platform: {}", self.general.platform));
+        lines.push(format!("    project: {}", self.general.project));
+        lines.push(format!("    storage: {}", self.general.storage));
+        lines.push(format!("    boot_channel: {}", self.general.boot_channel));
+        lines.push(format!("    block_size: 0x{:X}", self.general.block_size));
+        lines.push(format!(
+            "    check_bootloaders_consistency: {}",
+            self.general.check_bootloaders_consistency
+        ));
+        lines.push(String::new());
+        lines.push(SCATTER_SEPARATOR.to_string());
+        lines.push("#".to_string());
+        lines.push("#  Layout Setting".to_string());
+        lines.push("#".to_string());
+        lines.push(SCATTER_SEPARATOR.to_string());
+        lines.push(String::new());
+        if let Some(p) = &self.preloader {
+            lines.push(p.render());
+            lines.push(String::new());
+        }
+        for p in &self.partitions {
+            lines.push(p.render());
+            lines.push(String::new());
+        }
+        lines.join("\n")
+    }
+
+    /// Write the rendered scatter text to `path`.
+    pub fn write_to(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        std::fs::write(path.as_ref(), self.to_text())
+            .map_err(|e| Error::os(format!("write scatter file: {e}"), 0))
+    }
+}
+
+fn scatter_fs_type(name: &str) -> &'static str {
+    match name.to_ascii_lowercase().as_str() {
+        "system" | "system_ext" | "system_other" | "vendor" | "product" | "odm" | "userdata"
+        | "cache" | "metadata" | "persist" | "cust" | "version" => "EXT4",
+        _ => "NORMAL_ROM",
+    }
+}
+
+/// Generate an MTK SP Flash Tool scatter description from GPT bytes.
+///
+/// Mirrors the mtkclient `partition_table.rs` layout: common preloader block at SYS0 in
+/// `EMMC_BOOT1_BOOT2`, then every GPT entry in table order with `linear_start_addr` /
+/// `physical_start_addr` = byte offset, `partition_size` = bytes. Filesystem-like partitions get
+/// type `EXT4`; special partitions get `PROTECTED` / `RESERVED` operation types.
+pub fn scatter(gpt_bytes: &[u8], layout: &ScatterLayout) -> Result<ScatterFile> {
+    let table = parse(gpt_bytes)?;
+    let sector = table.sector_size;
+    let mut partitions = Vec::with_capacity(table.entries.len());
+    let base_idx = usize::from(layout.include_preloader);
+    for (i, e) in table.entries.iter().enumerate() {
+        let start = e
+            .first_lba
+            .checked_mul(sector)
+            .ok_or_else(|| Error::msg("scatter: partition start address overflow"))?;
+        let sectors = e.sectors();
+        let size = sectors
+            .checked_mul(sector)
+            .ok_or_else(|| Error::msg("scatter: partition size overflow"))?;
+        let lower = e.name.to_ascii_lowercase();
+        let (op_type, upgradable) = match lower.as_str() {
+            "nvcfg" | "nvdata" | "protect1" | "protect2" | "proinfo" => ("PROTECTED", false),
+            "flashinfo" => ("RESERVED", false),
+            "preloader" => ("BOOTLOADERS", true),
+            _ => ("UPDATE", true),
+        };
+        partitions.push(ScatterPartition {
+            index: base_idx + i,
+            name: e.name.clone(),
+            file_name: "NONE".into(),
+            is_download: false,
+            partition_type: if lower == "preloader" {
+                "SV5_BL_BIN".into()
+            } else {
+                scatter_fs_type(&e.name).into()
+            },
+            linear_start_addr: start,
+            physical_start_addr: start,
+            partition_size: size,
+            region: if lower == "preloader" {
+                "EMMC_BOOT1_BOOT2".into()
+            } else {
+                "EMMC_USER".into()
+            },
+            storage: "HW_STORAGE_EMMC".into(),
+            boundary_check: false,
+            is_reserved: lower == "flashinfo",
+            operation_type: op_type.into(),
+            is_upgradable: upgradable,
+            empty_boot_needed: false,
+            reserve: 0,
+        });
+    }
+    let preloader = layout.include_preloader.then(|| ScatterPartition {
+        index: 0,
+        name: "preloader".into(),
+        file_name: "NONE".into(),
+        is_download: false,
+        partition_type: "SV5_BL_BIN".into(),
+        linear_start_addr: 0,
+        physical_start_addr: 0,
+        partition_size: layout.preloader_size,
+        region: "EMMC_BOOT1_BOOT2".into(),
+        storage: "HW_STORAGE_EMMC".into(),
+        boundary_check: false,
+        is_reserved: false,
+        operation_type: "BOOTLOADERS".into(),
+        is_upgradable: true,
+        empty_boot_needed: false,
+        reserve: 0,
+    });
+    Ok(ScatterFile {
+        general: ScatterGeneral {
+            config_version: layout.config_version.clone(),
+            platform: layout.platform.clone(),
+            project: layout.project.clone(),
+            storage: layout.storage.clone(),
+            boot_channel: layout.boot_channel.clone(),
+            block_size: layout.block_size,
+            check_bootloaders_consistency: layout.check_bootloaders_consistency,
+        },
+        preloader,
+        partitions,
     })
 }
 
@@ -584,5 +948,71 @@ mod tests {
         assert!(v.primary_header_crc_ok && v.primary_entries_crc_ok);
         assert!(!v.backup_present);
         assert!(!v.is_valid());
+    }
+
+    #[test]
+    fn scatter_generation_layout_and_render() {
+        let disk_sectors = 4096u64;
+        let img = build(
+            &[
+                sample_entry("boot_a", 100, 200),
+                sample_entry("nvdata", 300, 400),
+                sample_entry("flashinfo", 500, 510),
+            ],
+            disk_sectors,
+            SECTOR_SIZE,
+        )
+        .unwrap();
+        let layout = ScatterLayout {
+            platform: "MT6771".into(),
+            project: "test".into(),
+            ..ScatterLayout::default()
+        };
+        let sf = scatter(&img, &layout).unwrap();
+        assert_eq!(sf.general.platform, "MT6771");
+        assert_eq!(sf.general.block_size, 0x200);
+        let pre = sf.preloader.as_ref().unwrap();
+        assert_eq!(pre.index, 0);
+        assert_eq!(pre.name, "preloader");
+        assert_eq!(pre.region, "EMMC_BOOT1_BOOT2");
+        assert_eq!(sf.partitions.len(), 3);
+        assert_eq!(sf.partitions[0].index, 1);
+        assert_eq!(sf.partitions[0].name, "boot_a");
+        assert_eq!(sf.partitions[0].linear_start_addr, 100 * 512);
+        assert_eq!(sf.partitions[0].physical_start_addr, 100 * 512);
+        assert_eq!(sf.partitions[0].partition_size, 101 * 512);
+        assert_eq!(sf.partitions[0].partition_type, "NORMAL_ROM");
+        assert_eq!(sf.partitions[1].operation_type, "PROTECTED");
+        assert!(!sf.partitions[1].is_upgradable);
+        assert_eq!(sf.partitions[2].operation_type, "RESERVED");
+        assert!(sf.partitions[2].is_reserved);
+        let text = sf.to_text();
+        assert!(text.contains("- general: MTK_PLATFORM_CFG"));
+        assert!(text.contains("platform: MT6771"));
+        assert!(text.contains("- partition_index: SYS0"));
+        assert!(text.contains("partition_name: boot_a"));
+        assert!(text.contains("linear_start_addr: 0xC800"));
+        assert!(text.contains("operation_type: PROTECTED"));
+        assert!(sf.get("BOOT_A").is_some());
+        assert_eq!(
+            sf.partition_info()[0],
+            ("boot_a".into(), 51200, 101 * 512, 1)
+        );
+        // without preloader
+        let sf2 = scatter(
+            &img,
+            &ScatterLayout {
+                include_preloader: false,
+                ..layout
+            },
+        )
+        .unwrap();
+        assert!(sf2.preloader.is_none());
+        assert_eq!(sf2.partitions[0].index, 0);
+    }
+
+    #[test]
+    fn scatter_rejects_non_gpt() {
+        assert!(scatter(&[0u8; 2048], &ScatterLayout::default()).is_err());
     }
 }

@@ -17,28 +17,112 @@ const INODE_FLAG_EXTENTS: u32 = 0x0008_0000;
 const INCOMPAT_64BIT: u32 = 0x0000_0020;
 const INCOMPAT_FILETYPE: u32 = 0x0000_0002;
 
-#[derive(Debug, Clone)]
-#[allow(dead_code)] // reserved fields: blocks_per_group/group_count/xattr_blocks for later large features
-struct Superblock {
-    block_size: u64,
-    inodes_per_group: u32,
-    inode_size: u64,
-    bgd_size: u64,
-    blocks_per_group: u32,
-    first_data_block: u32,
-    group_count: u64,
-    has_64bit: bool,
-    /// xattr block count (s_xattr_block_count @0x2B4, optional)
-    xattr_blocks: u32,
-    /// `s_uuid` @0x68 (16 bytes). Needed for fscrypt `IV_INO_LBLK_64/32` per-mode key
-    /// derivation: HKDF info = `mode_num(1) || fs_uuid(16)`.
+/// Parsed ext4 superblock geometry and feature flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ext4Superblock {
+    pub block_size: u64,
+    pub blocks_count: u64,
+    pub inodes_count: u32,
+    pub free_blocks_count: u64,
+    pub free_inodes_count: u32,
+    pub inodes_per_group: u32,
+    pub inode_size: u64,
+    pub bgd_size: u64,
+    pub blocks_per_group: u32,
+    pub first_data_block: u32,
+    pub group_count: u64,
+    pub has_64bit: bool,
+    pub feature_compat: u32,
+    pub feature_incompat: u32,
+    pub feature_ro_compat: u32,
+    pub rev_level: u32,
+    pub first_ino: u32,
+    pub creator_os: u32,
+    pub volume_label: String,
+    /// `s_uuid` @0x68 (16 bytes).
     pub fs_uuid: [u8; 16],
+    /// xattr block count (reserved for future use).
+    pub xattr_blocks: u32,
+}
+
+impl Ext4Superblock {
+    /// `INCOMPAT_ENCRYPT` (fscrypt) bit.
+    pub const INCOMPAT_ENCRYPT: u32 = 0x40;
+    /// `INCOMPAT_64BIT` bit.
+    pub const INCOMPAT_64BIT: u32 = 0x20;
+    /// `INCOMPAT_FILETYPE` bit.
+    pub const INCOMPAT_FILETYPE: u32 = 0x2;
+    /// `INCOMPAT_EXTENTS` bit.
+    pub const INCOMPAT_EXTENTS: u32 = 0x40_0000;
+
+    pub fn uuid(&self) -> [u8; 16] {
+        self.fs_uuid
+    }
+    pub fn has_incompat_encrypt(&self) -> bool {
+        self.feature_incompat & Self::INCOMPAT_ENCRYPT != 0
+    }
+    pub fn has_incompat_64bit(&self) -> bool {
+        self.feature_incompat & Self::INCOMPAT_64BIT != 0
+    }
+    pub fn has_incompat_extents(&self) -> bool {
+        self.feature_incompat & Self::INCOMPAT_EXTENTS != 0
+    }
+}
+
+/// Inode metadata exposed by [`Ext4Reader::inode`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InodeInfo {
+    pub ino: u32,
+    pub mode: u16,
+    pub size: u64,
+    pub flags: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub links_count: u16,
+    pub generation: u32,
+    pub blocks_512: u64,
+}
+
+impl InodeInfo {
+    pub fn is_dir(&self) -> bool {
+        self.mode & 0xF000 == 0x4000
+    }
+    pub fn is_symlink(&self) -> bool {
+        self.mode & 0xF000 == 0xA000
+    }
+    pub fn is_regular(&self) -> bool {
+        self.mode & 0xF000 == 0x8000
+    }
+}
+
+/// One physical extent of an inode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtentInfo {
+    /// Logical block number.
+    pub lblk: u64,
+    /// Physical block number.
+    pub pblk: u64,
+    /// Length in blocks.
+    pub len: u32,
+    /// True for unwritten (zero-filled) extents.
+    pub unwritten: bool,
+}
+
+/// Raw directory entry (lossless name bytes for fscrypt ciphertext names).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawDirEntry {
+    pub inode: u32,
+    pub file_type: u8,
+    /// Lossy UTF-8 display name.
+    pub name: String,
+    /// Original on-disk name bytes.
+    pub raw_name: Vec<u8>,
 }
 
 /// ext4 read-only reader.
 pub struct Ext4Reader<'a> {
     io: &'a mut dyn RandomRead,
-    sb: Superblock,
+    sb: Ext4Superblock,
     /// logical->physical translator for a partition inside super (identity means a standalone partition).
     translator: Option<&'a fs_toolkit_image::image::superimg::LpTranslator>,
     /// cache of inode -> raw directory entry name bytes (fscrypt needs reverse lookup of ciphertext name by inode).
@@ -71,6 +155,157 @@ impl<'a> Ext4Reader<'a> {
         })
     }
 
+    /// Parsed superblock geometry / UUID / feature flags.
+    pub fn superblock(&self) -> &Ext4Superblock {
+        &self.sb
+    }
+
+    /// Raw inode bytes by inode number.
+    pub fn inode_raw(&mut self, ino: u64) -> Result<Vec<u8>> {
+        let ino = u32::try_from(ino).map_err(|_| Error::msg("inode number exceeds u32"))?;
+        self.read_inode_raw(ino)
+    }
+
+    /// Decoded inode metadata (mode / size / flags / uid / gid / links / generation).
+    pub fn inode(&mut self, ino: u64) -> Result<InodeInfo> {
+        let ino32 = u32::try_from(ino).map_err(|_| Error::msg("inode number exceeds u32"))?;
+        let raw = self.read_inode_raw(ino32)?;
+        let mode = u16::from_le_bytes(raw[0..2].try_into().unwrap());
+        let uid_lo = u16::from_le_bytes(raw[2..4].try_into().unwrap()) as u32;
+        let gid_lo = u16::from_le_bytes(raw[0x18..0x1A].try_into().unwrap()) as u32;
+        let (uid_hi, gid_hi) = if raw.len() >= 0x7C {
+            (
+                u16::from_le_bytes(raw[0x78..0x7A].try_into().unwrap()) as u32,
+                u16::from_le_bytes(raw[0x7A..0x7C].try_into().unwrap()) as u32,
+            )
+        } else {
+            (0, 0)
+        };
+        let blocks_lo = u32::from_le_bytes(raw[0x1C..0x20].try_into().unwrap()) as u64;
+        let blocks_high = if raw.len() >= 0x74 {
+            u16::from_le_bytes(raw[0x74..0x76].try_into().unwrap()) as u64
+        } else {
+            0
+        };
+        Ok(InodeInfo {
+            ino: ino32,
+            mode,
+            size: self.inode_size(&raw),
+            flags: Self::inode_flags(&raw),
+            uid: uid_lo | (uid_hi << 16),
+            gid: gid_lo | (gid_hi << 16),
+            links_count: u16::from_le_bytes(raw[0x1A..0x1C].try_into().unwrap()),
+            generation: Self::inode_generation(&raw),
+            blocks_512: blocks_lo | (blocks_high << 32),
+        })
+    }
+
+    /// Extent map of an inode sorted by logical block (legacy indirect blocks are converted).
+    pub fn extents(&mut self, ino: u64) -> Result<Vec<ExtentInfo>> {
+        let ino32 = u32::try_from(ino).map_err(|_| Error::msg("inode number exceeds u32"))?;
+        let raw = self.read_inode_raw(ino32)?;
+        let flags = Self::inode_flags(&raw);
+        let mut out: Vec<ExtentInfo> = if flags & INODE_FLAG_EXTENTS != 0 {
+            self.parse_extents_exact(&raw[40..100.min(raw.len())])?
+                .into_iter()
+                .map(|(lblk, pblk, len, unwritten)| ExtentInfo {
+                    lblk,
+                    pblk,
+                    len: len as u32,
+                    unwritten,
+                })
+                .collect()
+        } else {
+            self.parse_indirect(&raw)?
+                .into_iter()
+                .map(|(lblk, pblk, len)| ExtentInfo {
+                    lblk: lblk as u64,
+                    pblk,
+                    len: len as u32,
+                    unwritten: false,
+                })
+                .collect()
+        };
+        out.sort_by_key(|e| e.lblk);
+        Ok(out)
+    }
+
+    /// Read one logical block of an inode (holes and unwritten extents read as zeros).
+    pub fn read_logical_block(&mut self, ino: u64, lblk: u64) -> Result<Vec<u8>> {
+        let bs = self.sb.block_size;
+        let raw = {
+            let ino32 = u32::try_from(ino).map_err(|_| Error::msg("inode number exceeds u32"))?;
+            self.read_inode_raw(ino32)?
+        };
+        let flags = Self::inode_flags(&raw);
+        let extents: Vec<(u64, u64, u64, bool)> = if flags & INODE_FLAG_EXTENTS != 0 {
+            self.parse_extents_exact(&raw[40..100.min(raw.len())])?
+        } else {
+            self.parse_indirect(&raw)?
+                .into_iter()
+                .map(|(l, p, n)| (l as u64, p, n as u64, false))
+                .collect()
+        };
+        for (l, p, len, unwritten) in extents {
+            if lblk >= l && lblk < l + len {
+                if unwritten {
+                    return Ok(vec![0u8; bs as usize]);
+                }
+                let pblock = p + (lblk - l);
+                return self.read_block(pblock, bs);
+            }
+        }
+        Ok(vec![0u8; bs as usize])
+    }
+
+    /// Resolve a path to an inode, following the final symlink (like `stat`).
+    pub fn resolve_path(&mut self, path: &str) -> Result<u64> {
+        Ok(self.resolve_inode(path, true)? as u64)
+    }
+
+    /// Resolve a path to an inode without following a final symlink (like `lstat`).
+    pub fn resolve_path_no_follow(&mut self, path: &str) -> Result<u64> {
+        Ok(self.resolve_inode(path, false)? as u64)
+    }
+
+    /// List raw directory entries (preserving ciphertext name bytes) for a path.
+    pub fn read_dir_entries(&mut self, path: &str) -> Result<Vec<RawDirEntry>> {
+        let ino = self.resolve_inode(path, true)?;
+        self.read_dir_entries_by_inode(ino)
+    }
+
+    /// List raw directory entries by directory inode number.
+    pub fn read_dir_entries_by_inode(&mut self, ino: u32) -> Result<Vec<RawDirEntry>> {
+        let inode = self.read_inode_raw(ino)?;
+        if u16::from_le_bytes([inode[0], inode[1]]) & 0xF000 != 0x4000 {
+            return Err(Error::msg(format!("inode {ino} is not a directory")));
+        }
+        let data = self.read_inode_data(&inode)?;
+        let entries = self.parse_dir_entries(&data)?;
+        Ok(entries
+            .into_iter()
+            .map(|(raw, child_ino, ftype)| RawDirEntry {
+                inode: child_ino,
+                file_type: ftype,
+                name: String::from_utf8_lossy(&raw).into_owned(),
+                raw_name: raw,
+            })
+            .collect())
+    }
+
+    /// Parse and return the fscrypt policy attached to an inode, if any.
+    pub fn fscrypt_policy_by_inode(
+        &mut self,
+        ino: u64,
+    ) -> Result<Option<fs_toolkit_crypto::crypto::fscrypt_policy::FscryptPolicy>> {
+        match self.fscrypt_context_by_inode(ino)? {
+            Some(ctx) => Ok(Some(
+                fs_toolkit_crypto::crypto::fscrypt_policy::parse_policy(&ctx)?,
+            )),
+            None => Ok(None),
+        }
+    }
+
     fn phys(&self, logical: u64) -> Result<u64> {
         match self.translator {
             Some(tr) => tr.logical_to_abs(logical),
@@ -78,14 +313,14 @@ impl<'a> Ext4Reader<'a> {
         }
     }
 
-    fn read_superblock(io: &mut dyn RandomRead) -> Result<Superblock> {
+    fn read_superblock(io: &mut dyn RandomRead) -> Result<Ext4Superblock> {
         Self::read_superblock_with(io, None)
     }
 
     fn read_superblock_with(
         io: &mut dyn RandomRead,
         tr: Option<&fs_toolkit_image::image::superimg::LpTranslator>,
-    ) -> Result<Superblock> {
+    ) -> Result<Ext4Superblock> {
         let logical = 1024u64;
         let abs = match tr {
             Some(t) => t.logical_to_abs(logical)?,
@@ -100,12 +335,30 @@ impl<'a> Ext4Reader<'a> {
             return Err(Error::msg(format!("ext4 magic mismatch: 0x{magic:04X}")));
         }
         let log_bs = u32::from_le_bytes(d[24..28].try_into().unwrap());
+        if log_bs > 6 {
+            return Err(Error::msg(format!(
+                "ext4 invalid s_log_block_size {log_bs}"
+            )));
+        }
         let block_size = 1024u64 << log_bs;
         let blocks_per_group = u32::from_le_bytes(d[32..36].try_into().unwrap());
         let first_data_block = u32::from_le_bytes(d[20..24].try_into().unwrap());
         let inodes_per_group = u32::from_le_bytes(d[40..44].try_into().unwrap());
-        let inode_size = u16::from_le_bytes(d[88..90].try_into().unwrap()) as u64;
+        if blocks_per_group == 0 || inodes_per_group == 0 {
+            return Err(Error::msg("ext4 invalid blocks_per_group/inodes_per_group"));
+        }
+        let inode_size_raw = u16::from_le_bytes(d[88..90].try_into().unwrap()) as u64;
+        let inode_size = if inode_size_raw == 0 {
+            128
+        } else {
+            inode_size_raw
+        };
+        if !(128..=block_size).contains(&inode_size) || !inode_size.is_power_of_two() {
+            return Err(Error::msg(format!("ext4 invalid inode_size {inode_size}")));
+        }
+        let feature_compat = u32::from_le_bytes(d[92..96].try_into().unwrap());
         let feature_incompat = u32::from_le_bytes(d[96..100].try_into().unwrap());
+        let feature_ro_compat = u32::from_le_bytes(d[100..104].try_into().unwrap());
         let has_64bit = feature_incompat & INCOMPAT_64BIT != 0;
         let blocks_count_lo = u32::from_le_bytes(d[4..8].try_into().unwrap()) as u64;
         // s_blocks_count_hi is at 0x150 (not 0x98, which is the s_last_mounted area);
@@ -119,20 +372,47 @@ impl<'a> Ext4Reader<'a> {
         let bgd_size = if has_64bit { 64 } else { 32 };
         let mut fs_uuid = [0u8; 16];
         fs_uuid.copy_from_slice(&d[0x68..0x78]);
-        let group_count =
-            (blocks_count - first_data_block as u64).div_ceil(blocks_per_group as u64);
+        let group_count = blocks_count
+            .saturating_sub(first_data_block as u64)
+            .div_ceil(blocks_per_group as u64);
         let _ = INCOMPAT_FILETYPE; // parsed, reserved for later extension
-        Ok(Superblock {
+        let inodes_count = u32::from_le_bytes(d[0..4].try_into().unwrap());
+        let free_blocks_lo = u32::from_le_bytes(d[12..16].try_into().unwrap()) as u64;
+        let free_blocks = if has_64bit {
+            free_blocks_lo
+                | ((u32::from_le_bytes(d[0x158..0x15C].try_into().unwrap()) as u64) << 32)
+        } else {
+            free_blocks_lo
+        };
+        let free_inodes_count = u32::from_le_bytes(d[16..20].try_into().unwrap());
+        let rev_level = u32::from_le_bytes(d[0x4C..0x50].try_into().unwrap());
+        let first_ino = u32::from_le_bytes(d[0x54..0x58].try_into().unwrap());
+        let creator_os = u32::from_le_bytes(d[0x48..0x4C].try_into().unwrap());
+        let label_raw = &d[0x78..0x88];
+        let label_end = label_raw.iter().position(|&b| b == 0).unwrap_or(16);
+        let volume_label = String::from_utf8_lossy(&label_raw[..label_end]).to_string();
+        Ok(Ext4Superblock {
             block_size,
+            blocks_count,
+            inodes_count,
+            free_blocks_count: free_blocks,
+            free_inodes_count,
             inodes_per_group,
-            inode_size: if inode_size == 0 { 128 } else { inode_size },
+            inode_size,
             bgd_size,
             blocks_per_group,
             first_data_block,
             group_count,
             has_64bit,
-            xattr_blocks: 0,
+            feature_compat,
+            feature_incompat,
+            feature_ro_compat,
+            rev_level,
+            first_ino,
+            creator_os,
+            volume_label,
             fs_uuid,
+            xattr_blocks: 0,
         })
     }
 
@@ -791,6 +1071,19 @@ impl<'a> Ext4Reader<'a> {
     ///   to the child subtree leaves' lblock (the subtree leaves' `ee_block` is already an absolute logical block number);
     /// - distinguish unwritten extents (`ee_len & 0x8000`), for the caller to recognize as zero-filled.
     fn parse_extents_exact(&mut self, i_block: &[u8]) -> Result<Vec<(u64, u64, u64, bool)>> {
+        self.parse_extents_exact_depth(i_block, 0)
+    }
+
+    fn parse_extents_exact_depth(
+        &mut self,
+        i_block: &[u8],
+        guard: usize,
+    ) -> Result<Vec<(u64, u64, u64, bool)>> {
+        if guard > 8 {
+            return Err(Error::msg(
+                "ext4 extent tree too deep (cycle or corruption)",
+            ));
+        }
         if i_block.len() < 12 {
             return Ok(Vec::new());
         }
@@ -822,7 +1115,7 @@ impl<'a> Ext4Reader<'a> {
                 let hi = u16::from_le_bytes(i_block[off + 8..off + 10].try_into().unwrap()) as u64;
                 let child_block = (hi << 32) | lo;
                 let child = self.read_block(child_block, self.sb.block_size)?;
-                out.extend(self.parse_extents_exact(&child)?);
+                out.extend(self.parse_extents_exact_depth(&child, guard + 1)?);
             }
         }
         Ok(out)
@@ -969,5 +1262,112 @@ mod tests {
         let mut io = MemImage::new(img);
         let mut r = Ext4Reader::open(&mut io).unwrap();
         assert_eq!(r.inode_table_block(1).unwrap(), 0x3_0000_0100);
+    }
+
+    #[test]
+    fn formatted_empty_ext4_read_apis() {
+        use crate::fs::ext4::format::format_empty;
+        let img = format_empty(4 * 1024 * 1024).unwrap();
+        let mut io = MemImage::new(img);
+        let mut r = Ext4Reader::open(&mut io).unwrap();
+        let sb = r.superblock().clone();
+        assert_eq!(sb.block_size, 4096);
+        assert_eq!(sb.blocks_count, 37);
+        assert_eq!(sb.inodes_count, 256);
+        assert_eq!(sb.volume_label, "fs-toolkit");
+        assert_eq!(sb.uuid().len(), 16);
+        // no fscrypt feature in a fresh empty fs
+        assert!(!sb.has_incompat_encrypt());
+        assert!(sb.fs_uuid == sb.uuid());
+
+        let root = r.inode(2).unwrap();
+        assert!(root.is_dir());
+        assert_eq!(root.size, 4096);
+        assert_eq!(root.links_count, 2);
+        assert_eq!(root.flags, 0);
+        let ex = r.extents(2).unwrap();
+        assert_eq!(
+            ex,
+            vec![ExtentInfo {
+                lblk: 0,
+                pblk: 20,
+                len: 1,
+                unwritten: false
+            }]
+        );
+        let blk = r.read_logical_block(2, 0).unwrap();
+        assert_eq!(blk.len(), 4096);
+        assert_eq!(&blk[..4], &2u32.to_le_bytes());
+        assert_eq!(blk[8], b'.');
+        // hole reads as zeros
+        assert!(r.read_logical_block(2, 5).unwrap().iter().all(|&b| b == 0));
+        let entries = r.read_dir_entries("/").unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, ".");
+        assert_eq!(entries[1].raw_name, b"..");
+        assert_eq!(r.resolve_path("/").unwrap(), 2);
+        assert_eq!(r.resolve_path_no_follow("/").unwrap(), 2);
+        assert!(r.read_dir_entries("/missing").is_err());
+    }
+
+    #[test]
+    fn malformed_superblock_and_extent_cycles_do_not_panic() {
+        // random / truncated buffers
+        for n in [0usize, 1, 100, 1023, 1024, 1080, 2000] {
+            let mut io = MemImage::new(vec![0xFFu8; n]);
+            assert!(Ext4Reader::open(&mut io).is_err());
+        }
+        // invalid geometry fields
+        for (off, val) in [(24usize, 100u32), (32, 0), (40, 0)] {
+            let mut img = sb_image(100, 0, 0);
+            img[1024 + off..1024 + off + 4].copy_from_slice(&val.to_le_bytes());
+            let mut io = MemImage::new(img);
+            assert!(Ext4Reader::open(&mut io).is_err(), "off={off}");
+        }
+        // invalid inode_size
+        let mut img = sb_image(100, 0, 0);
+        img[1024 + 88..1024 + 90].copy_from_slice(&7u16.to_le_bytes());
+        let mut io = MemImage::new(img);
+        assert!(Ext4Reader::open(&mut io).is_err());
+        // self-referential extent tree: inode 2 flags EXTENTS, root index points to its own block
+        let bs = 4096usize;
+        let mut img = vec![0u8; bs * 30];
+        let d = &mut img[1024..2048];
+        d[0..4].copy_from_slice(&256u32.to_le_bytes());
+        d[4..8].copy_from_slice(&30u32.to_le_bytes());
+        d[24..28].copy_from_slice(&2u32.to_le_bytes());
+        d[32..36].copy_from_slice(&32768u32.to_le_bytes());
+        d[40..44].copy_from_slice(&256u32.to_le_bytes());
+        d[56..58].copy_from_slice(&EXT4_MAGIC.to_le_bytes());
+        d[88..90].copy_from_slice(&256u16.to_le_bytes());
+        d[96..100].copy_from_slice(&(INCOMPAT_64BIT | INCOMPAT_FILETYPE).to_le_bytes());
+        // GDT at block 1: inode table at block 2
+        img[bs + 8..bs + 12].copy_from_slice(&2u32.to_le_bytes());
+        // Block 2 begins with a depth-1 extent index that points back to block 2 (cycle)
+        img[2 * bs..2 * bs + 2].copy_from_slice(&EXTENT_HEADER_MAGIC.to_le_bytes());
+        img[2 * bs + 2..2 * bs + 4].copy_from_slice(&1u16.to_le_bytes());
+        img[2 * bs + 4..2 * bs + 6].copy_from_slice(&4u16.to_le_bytes());
+        img[2 * bs + 6..2 * bs + 8].copy_from_slice(&1u16.to_le_bytes());
+        img[2 * bs + 16..2 * bs + 20].copy_from_slice(&2u32.to_le_bytes());
+        // inode 2 at block 2 offset 256
+        let root = 2 * bs + 256;
+        img[root..root + 2].copy_from_slice(&0x41EDu16.to_le_bytes());
+        img[root + 0x20..root + 0x24].copy_from_slice(&INODE_FLAG_EXTENTS.to_le_bytes());
+        // depth-1 index in i_block pointing to block 2 (itself)
+        let ib = root + 0x28;
+        img[ib..ib + 2].copy_from_slice(&EXTENT_HEADER_MAGIC.to_le_bytes());
+        img[ib + 2..ib + 4].copy_from_slice(&1u16.to_le_bytes());
+        img[ib + 4..ib + 6].copy_from_slice(&4u16.to_le_bytes()); // max
+        img[ib + 6..ib + 8].copy_from_slice(&1u16.to_le_bytes()); // depth
+        let idx = ib + 12;
+        img[idx..idx + 4].copy_from_slice(&0u32.to_le_bytes()); // ei_block
+        img[idx + 4..idx + 8].copy_from_slice(&2u32.to_le_bytes()); // leaf block = 2 (self)
+        let mut io = MemImage::new(img);
+        let mut rr = Ext4Reader::open(&mut io).unwrap();
+        let res = rr.extents(2);
+        assert!(
+            res.is_err(),
+            "self-referential extent tree must error, got {res:?}"
+        );
     }
 }

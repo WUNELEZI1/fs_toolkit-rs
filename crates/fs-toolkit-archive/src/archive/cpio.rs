@@ -640,7 +640,7 @@ impl CpioEditor {
         Ok(())
     }
 
-    /// Add a regular file (mode 0644 unless caller uses [`add_entry`]).
+    /// Add a regular file (mode 0644 unless caller uses [`CpioEditor::add_entry`]).
     pub fn add_file(&mut self, name: &str, data: impl Into<Vec<u8>>) -> Result<()> {
         self.add_entry(CpioEntry::file(name, data.into()))
     }

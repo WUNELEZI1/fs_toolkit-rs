@@ -106,6 +106,48 @@ pub fn hkdf_sha256(ikm: &[u8], salt: &[u8], info: &[u8], okm: &mut [u8]) -> Resu
     res
 }
 
+// ---- HKDF-SHA512 (used by fscrypt v2 and Android key unwrap) ----------------
+
+/// HKDF-Extract with SHA-512; empty salt is treated as 64 zero bytes.
+pub fn hkdf_extract_sha512(salt: &[u8], ikm: &[u8]) -> [u8; 64] {
+    let zeros = [0u8; 64];
+    let s = if salt.is_empty() { &zeros[..] } else { salt };
+    hmac_sha512(s, ikm)
+}
+
+/// HKDF-Expand with SHA-512; `okm.len()` must be <= 255 * 64.
+pub fn hkdf_expand_sha512(prk: &[u8], info: &[u8], okm: &mut [u8]) -> Result<()> {
+    if okm.len() > 255 * 64 {
+        return Err(Error::msg("HKDF-SHA512 output too long"));
+    }
+    let mut t: Vec<u8> = Vec::new();
+    let mut done = 0usize;
+    for counter in 1u8..=255 {
+        let mut input = Vec::with_capacity(t.len() + info.len() + 1);
+        input.extend_from_slice(&t);
+        input.extend_from_slice(info);
+        input.push(counter);
+        t = hmac_sha512(prk, &input).to_vec();
+        fs_toolkit_base::zeroize(&mut input);
+        let take = (okm.len() - done).min(t.len());
+        okm[done..done + take].copy_from_slice(&t[..take]);
+        done += take;
+        if done == okm.len() {
+            fs_toolkit_base::zeroize(&mut t);
+            return Ok(());
+        }
+    }
+    Err(Error::msg("HKDF-SHA512 expand exhausted"))
+}
+
+/// One-shot HKDF-SHA512 (extract + expand).
+pub fn hkdf_sha512(ikm: &[u8], salt: &[u8], info: &[u8], okm: &mut [u8]) -> Result<()> {
+    let mut prk = hkdf_extract_sha512(salt, ikm);
+    let res = hkdf_expand_sha512(&prk, info, okm);
+    fs_toolkit_base::zeroize(&mut prk);
+    res
+}
+
 // ---- PBKDF2 (RFC 8018) ------------------------------------------------------
 
 /// PBKDF2-HMAC-SHA256.
@@ -203,6 +245,26 @@ mod tests {
             hex(&okm),
             "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
         );
+    }
+
+    #[test]
+    fn hkdf_sha512_known_vector() {
+        // RustCrypto oracle used by mtkclient: salt=64*0, info=[0x02], len=64.
+        let master = [
+            0xf2, 0xda, 0x50, 0xc1, 0x7c, 0x34, 0x82, 0x8d, 0x27, 0x35, 0xb6, 0xb6, 0x38, 0x79,
+            0x8f, 0x95, 0x39, 0xa1, 0x78, 0x2b, 0xe9, 0x7f, 0x01, 0x75, 0x84, 0xfc, 0x57, 0x05,
+            0xf4, 0x3e, 0x08, 0xc2, 0x8b, 0x74, 0x23, 0xe4, 0xb3, 0x5f, 0x56, 0x92, 0x38, 0x69,
+            0x0d, 0xe0, 0x2f, 0x17, 0x2f, 0xc5, 0xab, 0x68, 0xe5, 0x90, 0x33, 0xdf, 0xb2, 0x40,
+            0x3c, 0x08, 0x5a, 0x09, 0x1c, 0xef, 0x55, 0x16,
+        ];
+        let mut out = [0u8; 64];
+        hkdf_sha512(&master, &[0u8; 64], &[2u8], &mut out).unwrap();
+        assert_eq!(
+            hex(&out),
+            "0697b16c2480da3a422ce6381275808f821aa1a6679e7ca139fa7d69e60c7eb7eb4a20a2700243689ec2f54c3629dd973be8fed29c46f35134dec1a275e8b836"
+        );
+        assert!(hkdf_sha512(&master, &[], &[], &mut [0u8; 8]).is_ok());
+        assert!(hkdf_sha512(&master, &[], &[], &mut vec![0u8; 255 * 64 + 1]).is_err());
     }
 
     #[test]

@@ -19,11 +19,11 @@
 
 | crate | 职责 |
 |---|---|
-| `fs-toolkit-base` | 错误、随机读 IO、traits、CRC-32、常数时间原语、`SecretBuf` |
-| `fs-toolkit-crypto` | SHA-256/512、HMAC、HKDF、PBKDF2、SipHash-2-4、常数时间 AES、RSA、fscrypt policy |
+| `fs-toolkit-base` | 错误、随机读 IO（`FileImage`、`MemImage`、`CallbackReader`）、traits、CRC-32、常数时间原语、`SecretBuf` |
+| `fs-toolkit-crypto` | SHA-256/512、HMAC、HKDF-SHA256/512、PBKDF2、SipHash-2-4、常数时间 AES（含 GCM/XTS/CTS-CS3）、RSA、完整 fscrypt 栈（policy/KDF/unwrap/IV/metadata/fstab/layout） |
 | `fs-toolkit-archive` | LZ4（含流式 frame）、DEFLATE/gzip/zlib（含流式 inflate）、bzip2、xz、zstd、cpio（编辑层）、tar、zip（流式 + 安全解包） |
-| `fs-toolkit-image` | sparse、GPT、super/LP、bootimg、vendor_boot、AVB/vbmeta、OTA payload、DTB/FDT、Zucchini、LZ4DIFF |
-| `fs-toolkit-fs` | ext4、f2fs、erofs、FAT12/16/32 |
+| `fs-toolkit-image` | `probe`、sparse、GPT（含 scatter）、super/LP（含 `LpImage`/unpack/pack）、bootimg、vendor_boot、AVB/vbmeta、OTA payload、DTB/FDT、Zucchini、LZ4DIFF、MTK（`proinfo`/`seccfg`/`lk`/`preloader`/`da`） |
+| `fs-toolkit-fs` | ext4（含流式 `format_empty`）、f2fs、erofs、FAT12/16/32、userdata 布局探测 |
 | `fs-toolkit` | 聚合门面：`api`、`collection`、`session`、`prelude` 与重导出 |
 
 每个 crate 均提供 `prelude` 模块；大分区场景推荐 `FsSession`（打开 / 遍历 / 安全提取 / 改写写回）。
@@ -49,7 +49,7 @@ Overlay::put / delete(remove) / mkdir / attr  新增 / 替换 / 删除 / 改属�
 
 | 文件系统 | 读 | 写 / 格式化 | 擦除 | 关键能力 |
 |---|---|---|---|---|
-| ext4 | ✅ | ✅ `build` / `format` | — | inode / extent / xattr，清单 TSV 打包；支持 64BIT 大镜像（>16 TiB）解析 |
+| ext4 | ✅ | ✅ `build` / `format`（+`format_empty` / `format_empty_to`） | — | inode / extent / xattr，清单 TSV 打包；64BIT 大镜像；公开 superblock/inode/extent/目录条目 API；37 块 `e2fsck 1.47` 五阶段通过的空镜像结构前缀；畸形输入防护 |
 | f2fs | ✅ | ✅ `create_minimal_f2fs` | ✅ `F2fsEraser` | segment / checkpoint 最小镜像，923 直接块 + 间接 node 大文件 |
 | erofs | ✅ | ✅ `commit` 重建 | — | legacy full index、COMPRESSED_COMPACT 多 pcluster、big pcluster、FLAT_INLINE、CHUNK_BASED(layout4)、fragment / packed inode（含尾部 pcluster 与 interlaced）、deflate / lz4 / zstd、xattr |
 
@@ -60,11 +60,13 @@ erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、
 | 模块 | 能力 |
 |---|---|
 | `sparse` | Android sparse 解析 / 展开（`expand_to(writer)` 流式展开并校验 CRC），chunk 0xCAC1 RAW / 0xCAC2 FILL / 0xCAC3 DON'T_CARE / CRC32 |
-| `gpt` | GPT 分区表解析，列出分区 / GUID；`verify` 校验报告（protective MBR、主/备 GPT 头与分区表 CRC32、分区边界） |
-| `superimg` | super 动态分区 + `lp_metadata` 解析与写侧（逻辑分区表） |
+| `gpt` | GPT 分区表解析，列出分区 / GUID；`verify` 校验报告（protective MBR、主/备 GPT 头与分区表 CRC32 **存储值/计算值**、分区边界）；`scatter` 生成（`ScatterFile`/`ScatterLayout` → MTK SP Flash Tool YAML，含 preloader 与物理/逻辑布局） |
+| `superimg` | 完整 `SuperMetadata` 解析（geometry/header/分区/区间含 target type 与 source/组/块设备）、写侧、`LpTranslator`（`identity`/`logical_to_abs`/`translate_range`/`map_range` 支持 ZERO 区间）、`LpImage<R>` `RandomRead` 适配器、`unpack_partition` / `pack_partition`（越界返回 `ErrorKind::Length`）、`resolve_slot_name`（GPT/LP A/B slot） |
 | `bootimg` | boot / recovery v0–v4 与 init_boot v4 完整头；显式 `pack_from_parts(&BootHeader, BootParts, PackOptions)`（压缩格式、保留/丢弃 v4 signature、header_size/id/reserved 策略、输出大小上限、尾部页填充裁剪）；`ramdisk_cpio_bytes` 统一提取（压缩或原始 CPIO）；解包 / 打包；ramdisk 重压 gzip / lz4-frame / lz4-legacy / xz / zstd / raw |
 | `vboot` | vendor_boot v3/v4 解析；解包 / 打包；v4 片段级 `VendorRamdiskFragment`（解压 → CPIO 编辑 → 原格式重压）、`build_vendor_ramdisk_and_table`、`pack_from_parts`；`BootConfig` key/value 解析与增删查；v3 片段 API 明确拒绝 |
-| `avb` / `vbmeta` | `AVB0` 头（256B）与 auth/aux 块及子区间严格边界校验；descriptor 遍历（hash / hashtree / property / kernel_cmdline / chain_partition，未知 tag 安全跳过）；`AVBf` 64B footer（`has_footer` / `parse_footer`）；原位 `patch_flags`（按位 OR 保留未知位）；AVB 公钥（`key_num_bits`/`n0inv`/`n`/`rr`）；基于 `crypto::rsa` 的 SHA-256/512 RSA PKCS#1 v1.5 验签与重签 |
+| `avb` / `vbmeta` | `AVB0` 头（256B，全部字段公开含 `required_libavb_version_major`）与 auth/aux 块及子区间严格边界校验；descriptor 遍历（hash / hashtree / property / kernel_cmdline / chain_partition，未知 tag 安全跳过）；`AVBf` 64B footer；原位 `patch_flags`；`disable_verification(image, flags)`、`strip_hash_descriptors(image)`（保留公钥与 property/cmdline/chain）、`synthetic_vbmeta(flags, names)`；AVB 公钥；基于 `crypto::rsa` 的 SHA-256/512 RSA 验签与重签 |
+| `probe` | 纯头部预检 `probe(bytes) -> ImageProbe { kind, header_error, detail }`：sparse / boot / gpt / ext4 / erofs / f2fs / raw；`FsCollection::detect_checked` 复用 |
+| `mtk` | MediaTek 专有解析：`proinfo`（magic 表 + 独立启发式 `scan`）、`seccfg`（V3 头 + 明文评分 + `SejDecryptor` 回调 + V4 解析/锁头构造/签名辅助）、`lk`（MTK 双头链 `0x58881688`/`0x58891689`、cert2 检测、通用 `LkRule` 首命中打补丁）、`preloader`（`MTK_BLOADER_INFO_vNN`、board/project/build_time/镜像名、SHA-256）、`da`（AllInOne / `MTK_DA_v6` / 旧版头 + region 表） |
 | `dtb` / `fdt` | DTB 解析与序列化（FDT v17、FDT_NOP）；节点/属性读写；`/chosen` bootargs 读写与 token 增删；`skip_initramfs` 去除/设置；overlay fragment 读取与 `apply_overlay`（target-path / phandle） |
 | `payload` | OTA `payload.bin` 解析 + 全量/增量分区提取（REPLACE 系列、ZERO/DISCARD、MOVE、SOURCE_COPY、BSDIFF / SOURCE_BSDIFF、PUFFDIFF 等）；全量流式 `extract_to(writer)` 与 `extract_incremental_to(writer)` |
 | `sha256` | 自研 SHA-256（FIPS 180-4），一次性 `digest` + 流式 `Sha256` |
@@ -76,6 +78,12 @@ erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、
 |---|---|
 | `lz4` | block / legacy / frame 解压与压缩（frame 64KiB 块 + XXH32 头校验） |
 | `lz4_stream` | 流式 `FrameEncoder` / `FrameDecoder`（push 式、64KiB 块、支持 linked block、解压炸弹防护）；line 兼容 liblz4，经 python-lz4 交叉验证 |
+| `gcm` / `xts` / `cts` | 自研 AES-256-GCM（GHASH/GCTR/常数时间 tag）；AES-256-XTS 原位/扇区接口；AES-256-CBC-CTS（CBC-CS3）+ `cts_decrypt_filename`/`cts_encrypt_filename`（含 padding），OpenSSL 向量 |
+| `fscrypt` / `fscrypt_io` / `metadata` / `fstab` / `layout` | HKDF-SHA512 KDF（context 1..7）、GCM `unwrap_key_blob` 与 `wrapping_key_from_blob`（偏移 0x0d）、per-file/per-mode 密钥、`select_master_key`、IV/`decrypt_content_block`/`decrypt_filename`（IV_INO_LBLK_64/32 走 SipHash；DIRECT_KEY/Adiantum/HCTR2 → `Unsupported`）、metadata key 目录探测、`parse_fstab` → `Triage`、`inspect_userdata` |
+| `gcm` | 自研 AES-256-GCM（GF(2^128) GHASH、GCTR、常数时间 tag 比较），NIST KAT 校验 |
+| `xts` / `cts` | AES-256-XTS 原位/扇区接口；AES-256-CBC-CTS（内核 CBC-CS3）+ `cts_decrypt_filename` / `cts_encrypt_filename`（含 fscrypt padding），OpenSSL CS3 向量 |
+| `fscrypt` / `fscrypt_io` | HKDF-SHA512 v2 KDF（context 1/2/3/4/5/6/7）、AES-256-GCM `unwrap_key_blob` 与 `wrapping_key_from_blob`（`0x0d` 偏移）、per-file/per-mode 密钥、`select_master_key`、`content_iv`/`filename_iv`、`decrypt_content_block`、`decrypt_filename`（IV_INO_LBLK_64/32 走 SipHash，PAD flags；DIRECT_KEY/Adiantum/HCTR2 → `Unsupported`），含真实设备 blob 向量 |
+| `metadata` / `fstab` / `layout` | metadata 加密密钥目录结构探测（`parse_encrypted_key`/`parse_keymaster_blob`/`parse_stretching`/`inspect_metadata_key_dir`，不派生密钥）、`parse_fstab` → `Triage`（FBE/metadata_encryption/forceencrypt/keydirectory + 警告）、`inspect_userdata(superblock_sample)`（ext4/f2fs + fscrypt feature 位） |
 | `deflate` | inflate + gzip 解压；拉取式流式 `InflateReader`（分块输入、32KiB 窗口）；fixed Huffman + LZ77 压缩（gzip 写侧） |
 | `bzip2` | 完整解码器（BWT + MTF + Huffman）+ 编码器（RLE1 + BWT + MTF + RLE2 + Huffman），与 Python `bz2` 双向交叉验证 |
 | `xz` | xz 解压 + 压缩（LZMA2 range encoder / LZ77 hash chain / 完整容器，Python `lzma` 严格校验） |
@@ -119,6 +127,10 @@ fstool super info <super.img>
 fstool boot info|unpack|repack ...
 fstool vboot info|unpack|repack ...
 fstool payload info|list|extract|apply ...
+fstool vbmeta info|disable <vbmeta.img> [-o out] [--flags N]
+fstool super unpack <super.img> <name> [-o out] | super pack <super.img> <name> <part.img> [-o out]
+fstool seccfg info <seccfg.img> | lk info <lk.img> | proinfo info <img>
+fstool preloader info <preloader.bin> | da info <da.bin> [hw_code]
 ```
 
 ## 3. 构建与验证
@@ -160,6 +172,10 @@ fscrypt policy 的扩展属性名是 `c`、name index 是 **9**。
 - `payload::extract_to` 仅支持全量 payload（增量操作明确拒绝，请配合旧镜像使用 `extract_incremental` / `extract_incremental_to`）
 - `vendor_boot` v3 无片段表 / bootconfig：片段接口明确报错
 - CPIO 每次解析一个归档（多归档拼接 ramdisk 不会自动合并）
+- `format_empty` / `format_empty_to` 只输出 37 块的挂载用结构前缀（大分区其余部分保持擦除/全零）；`Ext4Writer` 重写至少需要 515 块（2,109,440 字节）目标大小
+- `fscrypt` 仅提供原语与离线解密切调，主密钥来源必须由调用方的 KeyMint/TEE/PIN 提供；v1 policy、DIRECT_KEY、Adiantum、HCTR2 返回 `ErrorKind::Unsupported`
+- MTK `seccfg` V3 明文依赖调用方提供的 `SejDecryptor`（SEJ/HACC 属硬件/后端能力）；`0x850` 备用布局只读；V4 签名通过回调委托
+- MTK `lk` 仅提供通用 `LkRule` 打补丁实现（默认规则表与 cert2 策略留在调用方）；`preloader` 的 ZPD 指纹表留在调用方；`da` 仅解析头部与 region 表（无 USB 协议）
 
 设计原则：**明确报错优先于静默产出错误数据**。
 

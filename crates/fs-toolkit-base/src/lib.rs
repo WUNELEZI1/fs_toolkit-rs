@@ -11,12 +11,13 @@ pub mod xattr;
 pub use crc32::Crc32;
 pub use ct::{SecretBuf, ct_eq, ct_select_u8, ct_select_u32, zeroize};
 pub use error::{Error, ErrorKind, Result};
-pub use io::{FileImage, MemImage, RandomRead};
+pub use io::{CallbackReader, FileImage, MemImage, RandomRead};
 pub use traits::{Content, DataUnit, Entry, EntryKind, FsEraser, FsReader, FsWriter, Node};
 
 /// Common imports for downstream consumers.
 pub mod prelude {
     pub use crate::{
-        Crc32, Error, ErrorKind, FileImage, MemImage, RandomRead, Result, SecretBuf, ct_eq, zeroize,
+        CallbackReader, Crc32, Error, ErrorKind, FileImage, MemImage, RandomRead, Result,
+        SecretBuf, ct_eq, zeroize,
     };
 }

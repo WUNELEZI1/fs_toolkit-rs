@@ -30,7 +30,19 @@ pub const LP_PARTITION_RESERVED_BYTES: usize = 4096;
 pub const LP_TARGET_TYPE_LINEAR: u32 = 0;
 pub const LP_TARGET_TYPE_ZERO: u32 = 1;
 
-/// Physical extent mapping of a logical partition.
+/// Sentinel `phys_offset` in [`LpExtent`] denoting a `LP_TARGET_TYPE_ZERO` extent
+/// (logical bytes read as zeros, no backing storage).
+pub const LP_ZERO_TARGET_SENTINEL: u64 = u64::MAX;
+/// Fixed sector unit used by LP extent tables (AOSP `LP_SECTOR_SIZE`).
+pub const LP_SECTOR_SIZE: u64 = 512;
+/// Maximum entries accepted per LP table when parsing hostile images.
+pub const LP_MAX_PARTITIONS: usize = 4096;
+pub const LP_MAX_EXTENTS: usize = 65536;
+pub const LP_MAX_GROUPS: usize = 1024;
+pub const LP_MAX_BLOCK_DEVICES: usize = 64;
+
+/// Physical extent mapping of a logical partition (`phys_offset == LP_ZERO_TARGET_SENTINEL`
+/// denotes a zero-filled target).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LpExtent {
     pub phys_offset: u64,
@@ -44,6 +56,24 @@ pub struct LpPartition {
     pub attributes: u32,
     pub first_extent_index: u32,
     pub num_extents: u32,
+    /// Index into [`SuperMetadata::groups`] (0 when the entry table predates group_index).
+    pub group_index: u32,
+}
+
+impl LpPartition {
+    /// Whether this partition name is meant to carry a slot suffix (`_a` / `_b`).
+    pub fn is_slot_suffixed(&self) -> bool {
+        self.attributes & LP_ATTR_SLOT_SUFFIXED != 0
+    }
+}
+
+/// A translated logical-range segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LpSegment {
+    /// Backed by `len` bytes at `phys_offset` in the super image.
+    Data { phys_offset: u64, len: u64 },
+    /// `len` logical bytes that read as zeros.
+    Zero { len: u64 },
 }
 
 /// Logical-to-physical offset translator (a partition view inside super).
@@ -65,11 +95,25 @@ impl LpTranslator {
         }
     }
 
-    /// A single logical offset -> a physical offset in super (does not cross extents; for small metadata reads).
+    /// Build a translator from an ordered extent list.
+    pub fn from_extents(extents: Vec<LpExtent>) -> Self {
+        let total_size = extents.iter().map(|e| e.size).sum();
+        Self {
+            extents,
+            total_size,
+        }
+    }
+
+    /// A single logical offset -> a physical offset in super (does not cross extents).
     pub fn logical_to_abs(&self, logical: u64) -> Result<u64> {
         let mut acc = 0u64;
         for ext in &self.extents {
             if logical < acc + ext.size {
+                if ext.phys_offset == LP_ZERO_TARGET_SENTINEL {
+                    return Err(Error::msg(format!(
+                        "LP logical offset 0x{logical:X} maps to a ZERO extent (no physical address)"
+                    )));
+                }
                 return Ok(ext.phys_offset + (logical - acc));
             }
             acc += ext.size;
@@ -80,8 +124,14 @@ impl LpTranslator {
         )))
     }
 
-    /// A contiguous logical range -> one or more (physical offset, length) segments (may cross extents).
-    pub fn translate_range(&self, mut pos: u64, mut remaining: u64) -> Result<Vec<(u64, u64)>> {
+    /// Translate a logical range into ordered segments (Data / Zero), possibly crossing extents.
+    pub fn map_range(&self, mut pos: u64, mut remaining: u64) -> Result<Vec<LpSegment>> {
+        if pos.saturating_add(remaining) > self.total_size {
+            return Err(Error::msg(format!(
+                "LP range 0x{pos:X}+0x{remaining:X} exceeds total 0x{:X}",
+                self.total_size
+            )));
+        }
         let mut out = Vec::new();
         let mut acc = 0u64;
         for ext in &self.extents {
@@ -92,7 +142,14 @@ impl LpTranslator {
             if pos < ext_end {
                 let start = pos - acc;
                 let n = remaining.min(ext.size - start);
-                out.push((ext.phys_offset + start, n));
+                if ext.phys_offset == LP_ZERO_TARGET_SENTINEL {
+                    out.push(LpSegment::Zero { len: n });
+                } else {
+                    out.push(LpSegment::Data {
+                        phys_offset: ext.phys_offset + start,
+                        len: n,
+                    });
+                }
                 pos += n;
                 remaining -= n;
             }
@@ -103,122 +160,830 @@ impl LpTranslator {
         }
         Ok(out)
     }
-}
 
-/// Parse the LP metadata of super. Returns (partition list, all extents, an LpTranslator per partition).
-pub fn parse<R: RandomRead + ?Sized>(
-    io: &mut R,
-) -> Result<(Vec<LpPartition>, Vec<LpExtent>, Vec<LpTranslator>)> {
-    // 1) geometry @ 0x1000
-    let geo = io.read_at(0x1000, 4096)?;
-    if geo.len() < 52 {
-        return Err(Error::msg("short read of LP geometry"));
-    }
-    let geo_magic = u32::from_le_bytes(geo[0..4].try_into().expect("len>=4"));
-    if geo_magic != LP_GEOMETRY_MAGIC && geo_magic != LP_GEOMETRY_MAGIC_ALT {
-        return Err(Error::msg(format!(
-            "LP geometry magic mismatch: 0x{geo_magic:08X}"
-        )));
-    }
-
-    // 2) header @ 0x3000 (or scan forward within the first 32 KB)
-    let mut hdr = io.read_at(0x3000, 4096)?;
-    let mut hdr_base = 0x3000u64;
-    let hdr_magic = u32::from_le_bytes(hdr[0..4].try_into().expect("len>=4"));
-    if hdr_magic != LP_HEADER_MAGIC {
-        let scan = io.read_at(0, 0x8000)?;
-        let mut found = None;
-        for off in (0..scan.len().saturating_sub(4)).step_by(512) {
-            let m = u32::from_le_bytes(scan[off..off + 4].try_into().expect("len>=4"));
-            if m == LP_HEADER_MAGIC {
-                found = Some(off);
-                break;
+    /// A contiguous logical range -> one or more `(physical offset, length)` segments.
+    ///
+    /// Returns an error when the range includes a ZERO extent (use [`LpTranslator::map_range`]
+    /// or [`LpImage`] to read zero-backed ranges).
+    pub fn translate_range(&self, pos: u64, remaining: u64) -> Result<Vec<(u64, u64)>> {
+        let segs = self.map_range(pos, remaining)?;
+        let mut out = Vec::with_capacity(segs.len());
+        for s in segs {
+            match s {
+                LpSegment::Data { phys_offset, len } => out.push((phys_offset, len)),
+                LpSegment::Zero { .. } => {
+                    return Err(Error::msg(
+                        "LP range crosses a ZERO extent (no physical range)",
+                    ));
+                }
             }
         }
-        let off = found.ok_or_else(|| Error::msg("LP header magic not found"))?;
-        hdr_base = off as u64;
-        hdr = scan[off..].to_vec();
+        Ok(out)
     }
-    if hdr.len() < 104 {
-        return Err(Error::msg("short read of LP header"));
+}
+
+/// Parsed LP geometry (first geometry block found before the metadata header).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LpGeometry {
+    /// Absolute offset of the geometry block in the image.
+    pub offset: u64,
+    pub magic: u32,
+    pub struct_size: u32,
+    pub metadata_max_size: u32,
+    pub metadata_slot_count: u32,
+    pub logical_block_size: u32,
+}
+
+/// Parsed LP metadata header fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LpHeaderInfo {
+    pub offset: u64,
+    pub major_version: u16,
+    pub minor_version: u16,
+    pub header_size: u32,
+    pub tables_size: u32,
+    pub flags: u32,
+}
+
+/// Parsed extent table entry (complete on-disk fields plus byte mapping).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LpMetadataExtent {
+    pub num_sectors: u64,
+    pub target_type: u32,
+    pub target_data: u64,
+    pub target_source: u32,
+    /// Byte offset in the super image for LINEAR targets (0 for ZERO targets).
+    pub phys_offset: u64,
+    /// Byte length (`num_sectors * 512`).
+    pub size: u64,
+}
+
+impl LpMetadataExtent {
+    pub fn is_zero(&self) -> bool {
+        self.target_type == LP_TARGET_TYPE_ZERO
+    }
+}
+
+/// Parsed group table entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LpGroup {
+    pub name: String,
+    pub flags: u32,
+    pub maximum_size: u64,
+}
+
+/// Parsed block-device table entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LpBlockDevice {
+    pub first_logical_sector: u64,
+    pub alignment: u32,
+    pub alignment_offset: u32,
+    pub size: u64,
+    pub partition_name: String,
+}
+
+/// Complete LP metadata view (geometry + header + all four tables).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuperMetadata {
+    pub geometry: Option<LpGeometry>,
+    pub header: LpHeaderInfo,
+    pub partitions: Vec<LpPartition>,
+    pub extents: Vec<LpMetadataExtent>,
+    pub groups: Vec<LpGroup>,
+    pub block_devices: Vec<LpBlockDevice>,
+    /// Geometry `logical_block_size` (defaults to 512 when geometry is absent).
+    pub block_size: u32,
+    /// LP extent sector unit (always 512, AOSP `LP_SECTOR_SIZE`).
+    pub sector_size: u32,
+}
+
+impl SuperMetadata {
+    /// Find a partition by exact name.
+    pub fn partition(&self, name: &str) -> Option<&LpPartition> {
+        self.partitions.iter().find(|p| p.name == name)
     }
 
-    let header_size = u32::from_le_bytes(hdr[8..12].try_into().expect("len>=4")) as u64;
-    let tables_base = hdr_base + header_size;
+    /// Lookup by exact name, then `name_a` / `name_b` fallback (mtkclient `find_partition_smart`).
+    pub fn partition_smart(&self, name: &str) -> Option<&LpPartition> {
+        self.partition(name)
+            .or_else(|| self.partition(&format!("{name}_a")))
+            .or_else(|| self.partition(&format!("{name}_b")))
+    }
 
-    let read_td = |buf: &[u8], off: usize| -> (u32, u32, u32) {
-        let d = &buf[off..off + 12];
-        (
-            u32::from_le_bytes(d[0..4].try_into().expect("len>=4")),
-            u32::from_le_bytes(d[4..8].try_into().expect("len>=4")),
-            u32::from_le_bytes(d[8..12].try_into().expect("len>=4")),
-        )
-    };
-    let (part_off, part_count, part_size) = read_td(&hdr, 80);
-    let (ext_off, ext_count, ext_size) = read_td(&hdr, 92);
-
-    // Partition table
-    let part_bytes = u64::from(part_count) * u64::from(part_size);
-    let part_data = io.read_at(tables_base + u64::from(part_off), part_bytes)?;
-    let mut partitions = Vec::with_capacity(part_count as usize);
-    for i in 0..part_count as usize {
-        let o = i * part_size as usize;
-        if o + 48 > part_data.len() {
-            break;
+    /// Build the translator for a partition.
+    pub fn translator_for(&self, p: &LpPartition) -> Result<LpTranslator> {
+        let start = p.first_extent_index as usize;
+        let end = start
+            .checked_add(p.num_extents as usize)
+            .ok_or_else(|| Error::msg("LP partition extent index overflow"))?;
+        if end > self.extents.len() {
+            return Err(Error::msg(format!(
+                "LP partition {} extents {start}..{end} exceed table length {}",
+                p.name,
+                self.extents.len()
+            )));
         }
-        let name = String::from_utf8_lossy(&part_data[o..o + 36])
-            .trim_end_matches('\0')
-            .to_string();
-        let attributes = u32::from_le_bytes(part_data[o + 36..o + 40].try_into().expect("len>=4"));
-        let first = u32::from_le_bytes(part_data[o + 40..o + 44].try_into().expect("len>=4"));
-        let count = u32::from_le_bytes(part_data[o + 44..o + 48].try_into().expect("len>=4"));
+        let extents = self.extents[start..end]
+            .iter()
+            .map(|e| LpExtent {
+                phys_offset: if e.is_zero() {
+                    LP_ZERO_TARGET_SENTINEL
+                } else {
+                    e.phys_offset
+                },
+                size: e.size,
+            })
+            .collect();
+        Ok(LpTranslator::from_extents(extents))
+    }
+
+    /// Translator for a named partition.
+    pub fn translator(&self, name: &str) -> Option<LpTranslator> {
+        let p = self.partition_smart(name)?;
+        self.translator_for(p).ok()
+    }
+
+    /// Reference-compatible lookup: `(first extent physical byte offset, total byte size)`.
+    pub fn find_partition(&self, name: &str) -> Option<(u64, u64)> {
+        let p = self.partition(name)?;
+        let start = p.first_extent_index as usize;
+        let end = start + p.num_extents as usize;
+        let slice = self.extents.get(start..end)?;
+        let total: u64 = slice.iter().map(|e| e.size).sum();
+        let first = slice.first().map(|e| e.phys_offset).unwrap_or(0);
+        Some((first, total))
+    }
+
+    /// Smart lookup including slot suffix fallback, returning `(matched_name, phys_offset, size)`.
+    pub fn find_partition_smart(&self, name: &str) -> Option<(String, u64, u64)> {
+        let p = self.partition_smart(name)?;
+        let (off, size) = self.find_partition(&p.name)?;
+        Some((p.name.clone(), off, size))
+    }
+
+    /// Resolve a bare partition name to an existing A/B-suffixed LP partition name.
+    ///
+    /// - already suffixed (`_a`/`_b`) → None;
+    /// - bare name exists → None;
+    /// - `name_a` / `name_b` exists → suffix chosen from `slot` (defaults to `a` when both exist).
+    pub fn resolve_partition_name(&self, name: &str, slot: Option<char>) -> Option<String> {
+        if name.ends_with("_a") || name.ends_with("_b") {
+            return None;
+        }
+        if let Some(p) = self.partition(name) {
+            if p.is_slot_suffixed() {
+                let suffix = match slot {
+                    Some('b') => 'b',
+                    _ => 'a',
+                };
+                return Some(format!("{name}_{suffix}"));
+            }
+            return None;
+        }
+        let has_a = self.partition(&format!("{name}_a")).is_some();
+        let has_b = self.partition(&format!("{name}_b")).is_some();
+        match (slot, has_a, has_b) {
+            (_, false, false) => None,
+            (Some('b'), _, true) => Some(format!("{name}_b")),
+            (Some('a'), true, _) => Some(format!("{name}_a")),
+            (None, true, false) => Some(format!("{name}_a")),
+            (None, false, true) => Some(format!("{name}_b")),
+            (None, true, true) => Some(format!("{name}_a")),
+            _ => None,
+        }
+    }
+}
+
+fn lpu16(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes(b[o..o + 2].try_into().expect("len=2"))
+}
+fn lpu32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().expect("len=4"))
+}
+fn lpu64(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().expect("len=8"))
+}
+
+fn parse_geometry_at(buf: &[u8], offset: usize) -> Option<LpGeometry> {
+    if buf.len() < offset + 52 {
+        return None;
+    }
+    let magic = lpu32(buf, offset);
+    if magic != LP_GEOMETRY_MAGIC && magic != LP_GEOMETRY_MAGIC_ALT {
+        return None;
+    }
+    let raw_block = lpu32(buf, offset + 48);
+    Some(LpGeometry {
+        offset: offset as u64,
+        magic,
+        struct_size: lpu32(buf, offset + 4),
+        metadata_max_size: lpu32(buf, offset + 40),
+        metadata_slot_count: lpu32(buf, offset + 44),
+        logical_block_size: if raw_block.is_power_of_two() && (512..=65536).contains(&raw_block) {
+            raw_block
+        } else {
+            512
+        },
+    })
+}
+
+fn find_header_magic(head: &[u8]) -> Option<usize> {
+    // aligned scan first, then byte-wise fallback
+    let limit = head.len().saturating_sub(128).min(0x80000);
+    let mut off = 0usize;
+    while off < limit {
+        if lpu32(head, off) == LP_HEADER_MAGIC {
+            return Some(off);
+        }
+        off += 512;
+    }
+    let mut off = 0usize;
+    while off < limit {
+        if lpu32(head, off) == LP_HEADER_MAGIC {
+            return Some(off);
+        }
+        off += 1;
+    }
+    None
+}
+
+fn read_td(header: &[u8], off: usize) -> (u32, u32, u32) {
+    (
+        lpu32(header, off),
+        lpu32(header, off + 4),
+        lpu32(header, off + 8),
+    )
+}
+
+fn read_table<R: RandomRead + ?Sized>(
+    io: &mut R,
+    offset: u64,
+    count: u32,
+    entry_size: u32,
+    limit: usize,
+    min_entry: u32,
+) -> Result<Vec<u8>> {
+    if count as usize > limit {
+        return Err(Error::kind(
+            format!("LP table count {count} exceeds limit {limit}"),
+            fs_toolkit_base::error::ErrorKind::Length,
+        ));
+    }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if entry_size < min_entry || entry_size > 4096 {
+        return Err(Error::kind(
+            format!("LP table entry_size {entry_size} invalid (min {min_entry})"),
+            fs_toolkit_base::error::ErrorKind::Invalid,
+        ));
+    }
+    let total = (count as u64)
+        .checked_mul(entry_size as u64)
+        .ok_or_else(|| Error::msg("LP table size overflow"))?;
+    let end = offset
+        .checked_add(total)
+        .ok_or_else(|| Error::msg("LP table offset overflow"))?;
+    if end > io.size() {
+        return Err(Error::kind(
+            format!(
+                "LP table 0x{offset:X}+0x{total:X} exceeds image size 0x{:X}",
+                io.size()
+            ),
+            fs_toolkit_base::error::ErrorKind::Length,
+        ));
+    }
+    let data = io.read_at(offset, total)?;
+    if data.len() as u64 != total {
+        return Err(Error::kind(
+            "LP table short read",
+            fs_toolkit_base::error::ErrorKind::Length,
+        ));
+    }
+    Ok(data)
+}
+
+/// Parse complete LP metadata from a super image or standalone metadata partition.
+pub fn parse<R: RandomRead + ?Sized>(io: &mut R) -> Result<SuperMetadata> {
+    let size = io.size();
+    if size < 128 {
+        return Err(Error::kind(
+            "image too small contain LP metadata",
+            fs_toolkit_base::error::ErrorKind::Length,
+        ));
+    }
+
+    // 1) Locate the header: standard offset 0x3000, else scan the first 512 KiB.
+    let mut header_offset: u64 = 0x3000;
+    let header_buf: Vec<u8>;
+    let mut geometry: Option<LpGeometry> = None;
+
+    // Try geometry at the standard offset first.
+    if size >= 0x1000 + 52 {
+        let geo = io.read_at(0x1000, 52)?;
+        geometry = parse_geometry_at(&geo, 0);
+    }
+
+    let hdr_at_3000 = if size >= 0x3000 + 128 {
+        let b = io.read_at(0x3000, 4096.min(size - 0x3000))?;
+        if b.len() >= 128 && lpu32(&b, 0) == LP_HEADER_MAGIC {
+            Some(b)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(b) = hdr_at_3000 {
+        header_buf = b;
+    } else {
+        let scan_len = size.min(0x80000) as usize;
+        let head = io.read_at(0, scan_len as u64)?;
+        let off = find_header_magic(&head).ok_or_else(|| {
+            Error::kind(
+                format!("LP header magic 0x{LP_HEADER_MAGIC:08X} not found"),
+                fs_toolkit_base::error::ErrorKind::BadMagic,
+            )
+        })?;
+        header_offset = off as u64;
+        let need = (size - header_offset).min(4096) as usize;
+        header_buf = io.read_at(header_offset, need as u64)?;
+        if geometry.is_none() {
+            // scan backwards from header for geometry
+            let geo_start = off.saturating_sub(0x40000);
+            for g in (geo_start..off).rev().step_by(512) {
+                if let Some(geo) = parse_geometry_at(&head, g) {
+                    geometry = Some(geo);
+                    break;
+                }
+            }
+            if geometry.is_none() {
+                // byte-wise scan
+                for g in (geo_start..off).rev() {
+                    if g + 52 <= head.len() {
+                        if let Some(geo) = parse_geometry_at(&head, g) {
+                            geometry = Some(geo);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if header_buf.len() < 128 {
+        return Err(Error::kind(
+            "LP header shorter than 128 bytes",
+            fs_toolkit_base::error::ErrorKind::Length,
+        ));
+    }
+    let header = LpHeaderInfo {
+        offset: header_offset,
+        major_version: lpu16(&header_buf, 4),
+        minor_version: lpu16(&header_buf, 6),
+        header_size: lpu32(&header_buf, 8),
+        tables_size: lpu32(&header_buf, 44),
+        flags: if header_buf.len() >= 132 {
+            lpu32(&header_buf, 128)
+        } else {
+            0
+        },
+    };
+    if header.header_size < 128 || header.header_size > 4096 {
+        return Err(Error::kind(
+            format!("LP header_size {} invalid", header.header_size),
+            fs_toolkit_base::error::ErrorKind::Invalid,
+        ));
+    }
+    let tables_base = header_offset + header.header_size as u64;
+    let (p_off, p_cnt, p_esz) = read_td(&header_buf, 80);
+    let (e_off, e_cnt, e_esz) = read_td(&header_buf, 92);
+    let (g_off, g_cnt, g_esz) = read_td(&header_buf, 104);
+    let (b_off, b_cnt, b_esz) = read_td(&header_buf, 116);
+
+    // 2) Parse partitions
+    let p_data = read_table(
+        io,
+        tables_base + p_off as u64,
+        p_cnt,
+        p_esz,
+        LP_MAX_PARTITIONS,
+        48,
+    )?;
+    let mut partitions = Vec::with_capacity(p_cnt as usize);
+    for i in 0..p_cnt as usize {
+        let o = i * p_esz as usize;
+        let raw_name = &p_data[o..o + 36];
+        let namelen = raw_name.iter().position(|&b| b == 0).unwrap_or(36);
+        let name = String::from_utf8_lossy(&raw_name[..namelen]).to_string();
+        let attributes = lpu32(&p_data, o + 36);
+        let first_extent_index = lpu32(&p_data, o + 40);
+        let num_extents = lpu32(&p_data, o + 44);
+        let group_index = if p_esz >= 52 {
+            lpu32(&p_data, o + 48)
+        } else {
+            0
+        };
         if !name.is_empty() {
             partitions.push(LpPartition {
                 name,
                 attributes,
-                first_extent_index: first,
-                num_extents: count,
+                first_extent_index,
+                num_extents,
+                group_index,
             });
         }
     }
 
-    // Extent table
-    let ext_bytes = u64::from(ext_count) * u64::from(ext_size);
-    let ext_data = io.read_at(tables_base + u64::from(ext_off), ext_bytes)?;
-    let mut extents = Vec::with_capacity(ext_count as usize);
-    for i in 0..ext_count as usize {
-        let o = i * ext_size as usize;
-        if o + 20 > ext_data.len() {
-            break;
-        }
-        let num_sectors = u64::from_le_bytes(ext_data[o..o + 8].try_into().expect("len>=8"));
-        let target_data = u64::from_le_bytes(ext_data[o + 12..o + 20].try_into().expect("len>=8"));
-        extents.push(LpExtent {
-            phys_offset: target_data * 512,
-            size: num_sectors * 512,
+    // 3) Parse extents
+    let e_data = read_table(
+        io,
+        tables_base + e_off as u64,
+        e_cnt,
+        e_esz,
+        LP_MAX_EXTENTS,
+        24,
+    )?;
+    let mut extents = Vec::with_capacity(e_cnt as usize);
+    for i in 0..e_cnt as usize {
+        let o = i * e_esz as usize;
+        let num_sectors = lpu64(&e_data, o);
+        let target_type = lpu32(&e_data, o + 8);
+        let target_data = lpu64(&e_data, o + 12);
+        let target_source = lpu32(&e_data, o + 20);
+        let size = num_sectors
+            .checked_mul(LP_SECTOR_SIZE)
+            .ok_or_else(|| Error::msg("LP extent size overflow"))?;
+        let phys_offset = if target_type == LP_TARGET_TYPE_ZERO {
+            0
+        } else {
+            target_data
+                .checked_mul(LP_SECTOR_SIZE)
+                .ok_or_else(|| Error::msg("LP extent offset overflow"))?
+        };
+        extents.push(LpMetadataExtent {
+            num_sectors,
+            target_type,
+            target_data,
+            target_source,
+            phys_offset,
+            size,
         });
     }
 
-    // Build a translator for each partition
-    let mut translators = Vec::with_capacity(partitions.len());
+    // 4) Parse groups
+    let g_data = read_table(
+        io,
+        tables_base + g_off as u64,
+        g_cnt,
+        g_esz,
+        LP_MAX_GROUPS,
+        48,
+    )?;
+    let mut groups = Vec::with_capacity(g_cnt as usize);
+    for i in 0..g_cnt as usize {
+        let o = i * g_esz as usize;
+        let raw_name = &g_data[o..o + 36];
+        let namelen = raw_name.iter().position(|&b| b == 0).unwrap_or(36);
+        groups.push(LpGroup {
+            name: String::from_utf8_lossy(&raw_name[..namelen]).to_string(),
+            flags: lpu32(&g_data, o + 36),
+            maximum_size: lpu64(&g_data, o + 40),
+        });
+    }
+
+    // 5) Parse block devices
+    let b_data = read_table(
+        io,
+        tables_base + b_off as u64,
+        b_cnt,
+        b_esz,
+        LP_MAX_BLOCK_DEVICES,
+        60,
+    )?;
+    let mut block_devices = Vec::with_capacity(b_cnt as usize);
+    for i in 0..b_cnt as usize {
+        let o = i * b_esz as usize;
+        let raw_name = &b_data[o + 24..o + 60];
+        let namelen = raw_name.iter().position(|&b| b == 0).unwrap_or(36);
+        block_devices.push(LpBlockDevice {
+            first_logical_sector: lpu64(&b_data, o),
+            alignment: lpu32(&b_data, o + 8),
+            alignment_offset: lpu32(&b_data, o + 12),
+            size: lpu64(&b_data, o + 16),
+            partition_name: String::from_utf8_lossy(&raw_name[..namelen]).to_string(),
+        });
+    }
+
+    // 6) Validate partition extent references
     for p in &partitions {
-        let start = p.first_extent_index as usize;
-        let end = start + p.num_extents as usize;
+        let end = (p.first_extent_index as usize)
+            .checked_add(p.num_extents as usize)
+            .ok_or_else(|| Error::msg("LP partition extent overflow"))?;
         if end > extents.len() {
-            return Err(Error::msg(format!(
-                "LP partition {} extent index out of bounds",
-                p.name
-            )));
+            return Err(Error::kind(
+                format!(
+                    "LP partition {} extent index out of bounds ({}..{} > {})",
+                    p.name,
+                    p.first_extent_index,
+                    end,
+                    extents.len()
+                ),
+                fs_toolkit_base::error::ErrorKind::Length,
+            ));
         }
-        let pext = extents[start..end].to_vec();
-        let total = pext.iter().map(|e| e.size).sum();
-        translators.push(LpTranslator {
-            extents: pext,
-            total_size: total,
-        });
     }
 
-    Ok((partitions, extents, translators))
+    let block_size = geometry
+        .as_ref()
+        .map(|g| g.logical_block_size)
+        .unwrap_or(512);
+    Ok(SuperMetadata {
+        geometry,
+        header,
+        partitions,
+        extents,
+        groups,
+        block_devices,
+        block_size,
+        sector_size: LP_SECTOR_SIZE as u32,
+    })
+}
+
+/// Random-access adapter that exposes one logical partition of a super image through
+/// [`RandomRead`], translating logical offsets across its extents and returning zeros for
+/// `LP_TARGET_TYPE_ZERO` extents.
+pub struct LpImage<R> {
+    inner: R,
+    translator: LpTranslator,
+}
+
+impl<R: RandomRead> LpImage<R> {
+    /// Wrap an existing super/device reader with a precomputed translator.
+    pub fn new(inner: R, translator: LpTranslator) -> Self {
+        Self { inner, translator }
+    }
+
+    /// Parse the LP metadata from `inner` and open partition `name` (exact or `_a`/`_b` smart).
+    pub fn open(mut inner: R, name: &str) -> Result<Self> {
+        let meta = parse(&mut inner)?;
+        let p = meta.partition_smart(name).ok_or_else(|| {
+            Error::kind(
+                format!("LP partition '{name}' not found in super metadata"),
+                fs_toolkit_base::error::ErrorKind::Invalid,
+            )
+        })?;
+        let translator = meta.translator_for(p)?;
+        Ok(Self { inner, translator })
+    }
+
+    /// Access the underlying translator.
+    pub fn translator(&self) -> &LpTranslator {
+        &self.translator
+    }
+
+    /// Borrow the wrapped reader.
+    pub fn inner(&self) -> &R {
+        &self.inner
+    }
+
+    /// Consume the adapter and return the wrapped reader.
+    pub fn into_inner(self) -> R {
+        self.inner
+    }
+}
+
+impl<R: RandomRead> RandomRead for LpImage<R> {
+    fn read_at(&mut self, offset: u64, len: u64) -> Result<Vec<u8>> {
+        if len == 0 {
+            if offset > self.translator.total_size {
+                return Err(Error::kind(
+                    "LP read past end",
+                    fs_toolkit_base::error::ErrorKind::Length,
+                ));
+            }
+            return Ok(Vec::new());
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| Error::msg("LP read range overflow"))?;
+        if end > self.translator.total_size {
+            return Err(Error::kind(
+                format!(
+                    "LP read out of bounds: offset=0x{offset:X} len=0x{len:X} size=0x{:X}",
+                    self.translator.total_size
+                ),
+                fs_toolkit_base::error::ErrorKind::Length,
+            ));
+        }
+        let segs = self.translator.map_range(offset, len)?;
+        let mut out = Vec::with_capacity(len as usize);
+        for seg in segs {
+            match seg {
+                LpSegment::Data { phys_offset, len } => {
+                    let phys_end = phys_offset.checked_add(len).ok_or_else(|| {
+                        Error::kind(
+                            "LP physical range overflow",
+                            fs_toolkit_base::error::ErrorKind::Length,
+                        )
+                    })?;
+                    if phys_end > self.inner.size() {
+                        return Err(Error::kind(
+                            format!(
+                                "LP backing read 0x{phys_offset:X}+0x{len:X} exceeds backing size 0x{:X}",
+                                self.inner.size()
+                            ),
+                            fs_toolkit_base::error::ErrorKind::Length,
+                        ));
+                    }
+                    let bytes = self.inner.read_at(phys_offset, len)?;
+                    if bytes.len() as u64 != len {
+                        return Err(Error::kind(
+                            "LP backing read returned short data",
+                            fs_toolkit_base::error::ErrorKind::Length,
+                        ));
+                    }
+                    out.extend_from_slice(&bytes);
+                }
+                LpSegment::Zero { len } => {
+                    out.resize(out.len() + len as usize, 0);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn size(&self) -> u64 {
+        self.translator.total_size
+    }
+}
+
+/// Extract one logical partition from a super/metadata image into a contiguous byte vector.
+///
+/// Every extent is bounds-checked against the image; an out-of-range extent returns
+/// `ErrorKind::Length` (never a truncated image).
+pub fn unpack_partition(super_bytes: &[u8], name: &str) -> Result<Vec<u8>> {
+    let mut io = fs_toolkit_base::io::MemImage::new(super_bytes);
+    let meta = parse(&mut io)?;
+    let p = meta.partition_smart(name).ok_or_else(|| {
+        Error::kind(
+            format!("no LP partition named '{name}'"),
+            fs_toolkit_base::error::ErrorKind::Invalid,
+        )
+    })?;
+    let mut out = Vec::new();
+    let start = p.first_extent_index as usize;
+    let end = start + p.num_extents as usize;
+    for (i, ext) in meta.extents[start..end].iter().enumerate() {
+        let idx = start + i;
+        if ext.is_zero() {
+            out.resize(out.len() + ext.size as usize, 0);
+            continue;
+        }
+        let ext_end = ext.phys_offset.checked_add(ext.size).ok_or_else(|| {
+            Error::kind(
+                "LP extent overflow",
+                fs_toolkit_base::error::ErrorKind::Length,
+            )
+        })?;
+        if ext_end > super_bytes.len() as u64 {
+            return Err(Error::kind(
+                format!(
+                    "partition {name}: extent {idx} at 0x{:X}+0x{:X} exceeds image 0x{:X}",
+                    ext.phys_offset,
+                    ext.size,
+                    super_bytes.len()
+                ),
+                fs_toolkit_base::error::ErrorKind::Length,
+            ));
+        }
+        out.extend_from_slice(&super_bytes[ext.phys_offset as usize..ext_end as usize]);
+    }
+    Ok(out)
+}
+
+/// Write `image` back into the existing extents of partition `name` (metadata/layout unchanged).
+///
+/// - Payloads larger than the total extent capacity fail with `ErrorKind::Length` (never truncated).
+/// - Short payloads zero-fill the remainder of every extent so stale bytes cannot leak.
+/// - The input slice is untouched; a new image buffer is returned.
+pub fn pack_partition(super_bytes: &[u8], name: &str, image: &[u8]) -> Result<Vec<u8>> {
+    let mut io = fs_toolkit_base::io::MemImage::new(super_bytes);
+    let meta = parse(&mut io)?;
+    let p = meta.partition_smart(name).ok_or_else(|| {
+        Error::kind(
+            format!("no LP partition named '{name}'"),
+            fs_toolkit_base::error::ErrorKind::Invalid,
+        )
+    })?;
+    let start = p.first_extent_index as usize;
+    let end = start + p.num_extents as usize;
+    let slice = &meta.extents[start..end];
+    let mut layout: Vec<(Option<(usize, usize)>, u64)> = Vec::with_capacity(slice.len());
+    let mut capacity = 0u64;
+    for (i, ext) in slice.iter().enumerate() {
+        let total_len = ext.size;
+        if ext.is_zero() {
+            layout.push((None, total_len));
+            capacity = capacity.checked_add(total_len).ok_or_else(|| {
+                Error::kind(
+                    "LP capacity overflow",
+                    fs_toolkit_base::error::ErrorKind::Length,
+                )
+            })?;
+            continue;
+        }
+        let ext_end = ext.phys_offset.checked_add(ext.size).ok_or_else(|| {
+            Error::kind(
+                "LP extent overflow",
+                fs_toolkit_base::error::ErrorKind::Length,
+            )
+        })?;
+        if ext_end > super_bytes.len() as u64 {
+            return Err(Error::kind(
+                format!(
+                    "partition {name}: extent {} at 0x{:X}+0x{:X} exceeds image 0x{:X}",
+                    start + i,
+                    ext.phys_offset,
+                    ext.size,
+                    super_bytes.len()
+                ),
+                fs_toolkit_base::error::ErrorKind::Length,
+            ));
+        }
+        layout.push((
+            Some((ext.phys_offset as usize, ext.size as usize)),
+            total_len,
+        ));
+        capacity = capacity.checked_add(total_len).ok_or_else(|| {
+            Error::kind(
+                "LP capacity overflow",
+                fs_toolkit_base::error::ErrorKind::Length,
+            )
+        })?;
+    }
+    if image.len() as u64 > capacity {
+        return Err(Error::kind(
+            format!(
+                "partition {name}: replacement is {} bytes but extent capacity is {capacity}",
+                image.len()
+            ),
+            fs_toolkit_base::error::ErrorKind::Length,
+        ));
+    }
+    let mut out = super_bytes.to_vec();
+    let mut written = 0usize;
+    for (backing, total_len) in layout {
+        if let Some((offset, length)) = backing {
+            let remaining = image.len().saturating_sub(written);
+            let take = remaining.min(length);
+            out[offset..offset + take].copy_from_slice(&image[written..written + take]);
+            out[offset + take..offset + length].fill(0);
+            written += take;
+        } else {
+            // ZERO extent: no backing storage. Consume payload bytes logically; non-zero
+            // bytes cannot be represented in a ZERO extent, so reject them explicitly.
+            let remaining = image.len().saturating_sub(written);
+            let take = remaining.min(total_len as usize);
+            if image[written..written + take].iter().any(|&b| b != 0) {
+                return Err(Error::kind(
+                    format!("partition {name}: payload has non-zero bytes inside a ZERO extent"),
+                    fs_toolkit_base::error::ErrorKind::Unsupported,
+                ));
+            }
+            written += take;
+        }
+    }
+    Ok(out)
+}
+
+/// Resolve a bare partition name against a GPT table (A/B slot fallback, mtkclient `slot::resolve_slot_name`).
+///
+/// - Already suffixed (`_a` / `_b`) → `None` (caller uses the name as is);
+/// - bare name exists → `None` (non-A/B partition);
+/// - `name_a` / `name_b` exist → return the suffix matching `slot` (default `a` when both exist
+///   and no slot hint is available; the only existing variant otherwise).
+pub fn resolve_slot_name(
+    gpt: &super::gpt::GptTable,
+    name: &str,
+    slot: Option<char>,
+) -> Option<String> {
+    if name.ends_with("_a") || name.ends_with("_b") {
+        return None;
+    }
+    if gpt.entries.iter().any(|e| e.name == name) {
+        return None;
+    }
+    let has_a = gpt.entries.iter().any(|e| e.name == format!("{name}_a"));
+    let has_b = gpt.entries.iter().any(|e| e.name == format!("{name}_b"));
+    match (slot, has_a, has_b) {
+        (_, false, false) => None,
+        (Some('b'), _, true) => Some(format!("{name}_b")),
+        (Some('a'), true, _) => Some(format!("{name}_a")),
+        (None, true, false) => Some(format!("{name}_a")),
+        (None, false, true) => Some(format!("{name}_b")),
+        (None, true, true) => Some(format!("{name}_a")),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -508,6 +1273,7 @@ pub fn build_super_stub() -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fs_toolkit_base::error::ErrorKind;
     use fs_toolkit_base::io::MemImage;
 
     fn put_u32(b: &mut [u8], o: usize, v: u32) {
@@ -547,14 +1313,17 @@ mod tests {
     #[test]
     fn parse_super_and_translate() {
         let mut io = MemImage::new(sample_super());
-        let (parts, extents, translators) = parse(&mut io).unwrap();
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0].name, "system");
-        assert_eq!(extents.len(), 1);
-        assert_eq!(extents[0].phys_offset, 2048 * 512);
-        let tr = &translators[0];
+        let meta = parse(&mut io).unwrap();
+        assert_eq!(meta.partitions.len(), 1);
+        assert_eq!(meta.partitions[0].name, "system");
+        assert_eq!(meta.extents.len(), 1);
+        assert_eq!(meta.extents[0].phys_offset, 2048 * 512);
+        assert_eq!(meta.block_size, 4096);
+        assert!(meta.geometry.is_some());
+        let tr = meta.translator_for(&meta.partitions[0]).unwrap();
         assert_eq!(tr.logical_to_abs(0).unwrap(), 2048 * 512);
         assert_eq!(tr.total_size, 100 * 512);
+        assert_eq!(meta.find_partition("system"), Some((2048 * 512, 100 * 512)));
     }
 
     #[test]
@@ -632,15 +1401,25 @@ mod tests {
         assert_eq!(&img[0x1000 + 8..0x1000 + 40], &expect_sum);
         // Read back with the existing parse (including the slot0 primary copy @0x3000 in primary/backup metadata)
         let mut io = MemImage::new(&img);
-        let (parts, extents, translators) = parse(&mut io).unwrap();
-        assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0].name, "system");
-        assert_eq!(parts[1].name, "vendor");
-        assert_eq!(parts[1].attributes, LP_ATTR_READONLY);
-        assert_eq!(extents.len(), 3);
-        assert_eq!(extents[0].phys_offset, 2 * 1024 * 1024);
-        assert_eq!(translators[0].total_size, 8192); // system has two extents of 4096 each
-        assert_eq!(translators[1].total_size, 8192);
+        let meta = parse(&mut io).unwrap();
+        assert_eq!(meta.partitions.len(), 2);
+        assert_eq!(meta.partitions[0].name, "system");
+        assert_eq!(meta.partitions[1].name, "vendor");
+        assert_eq!(meta.partitions[1].attributes, LP_ATTR_READONLY);
+        assert_eq!(meta.extents.len(), 3);
+        assert_eq!(meta.extents[0].phys_offset, 2 * 1024 * 1024);
+        assert_eq!(meta.groups.len(), 1);
+        assert_eq!(meta.groups[0].name, "qti_dynamic_partitions");
+        assert_eq!(meta.block_devices.len(), 1);
+        assert_eq!(meta.block_devices[0].first_logical_sector, 12288);
+        assert_eq!(
+            meta.translator_for(&meta.partitions[0]).unwrap().total_size,
+            8192
+        );
+        assert_eq!(
+            meta.translator_for(&meta.partitions[1]).unwrap().total_size,
+            8192
+        );
         // Data lands at the correct physical location
         assert_eq!(
             &img[2 * 1024 * 1024..2 * 1024 * 1024 + 4096],
@@ -674,5 +1453,168 @@ mod tests {
         let mut spec = sample_spec();
         spec.metadata_max_size = 512; // too small to fit header+tables
         assert!(build_super(&spec, 64 * 1024 * 1024).is_err());
+    }
+
+    #[test]
+    fn lp_image_unpack_pack_and_zero_extent() {
+        let spec = sample_spec();
+        let sys_data: Vec<u8> = (0..8192).map(|i| (i * 13 + 7) as u8).collect();
+        let ven_data = [0x44u8; 8192];
+        let (img, _) = build_super_with_data(
+            &spec,
+            64 * 1024 * 1024,
+            &[("system", &sys_data), ("vendor", &ven_data)],
+        )
+        .unwrap();
+        // unpackPartition stitches extents in order
+        let got = unpack_partition(&img, "system").unwrap();
+        assert_eq!(got, sys_data);
+        assert_eq!(unpack_partition(&img, "vendor").unwrap(), ven_data);
+        assert_eq!(
+            unpack_partition(&img, "missing").unwrap_err().error_kind(),
+            ErrorKind::Invalid
+        );
+
+        // LpImage over MemImage reads across the two extents
+        let mut lp = LpImage::open(MemImage::new(&img), "system").unwrap();
+        assert_eq!(lp.size(), 8192);
+        let mid = lp.read_at(1000, 6000).unwrap();
+        assert_eq!(mid, &sys_data[1000..7000]);
+        assert!(lp.read_at(8000, 500).is_err());
+        // ext4 reader can consume LpImage via the normal RandomRead interface
+        let mut lp2 = LpImage::open(MemImage::new(&img), "vendor").unwrap();
+        assert_eq!(lp2.read_at(0, 16).unwrap(), vec![0x44u8; 16]);
+
+        // packPartition: short replacement zero-fills remaining extents, input untouched
+        let before = img.clone();
+        let small = vec![0xABu8; 100];
+        let packed = pack_partition(&img, "system", &small).unwrap();
+        assert_eq!(img, before);
+        assert_eq!(&packed[2 * 1024 * 1024..2 * 1024 * 1024 + 100], &small[..]);
+        assert!(
+            packed[2 * 1024 * 1024 + 100..2 * 1024 * 1024 + 4096]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        assert!(
+            packed[4 * 1024 * 1024..4 * 1024 * 1024 + 4096]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        let back = unpack_partition(&packed, "system").unwrap();
+        assert_eq!(&back[..100], &small[..]);
+        assert!(back[100..].iter().all(|&b| b == 0));
+        // vendor untouched
+        assert_eq!(unpack_partition(&packed, "vendor").unwrap(), ven_data);
+        // oversized replacement -> Length error, never truncated
+        let too_big = vec![0u8; 8193];
+        assert_eq!(
+            pack_partition(&img, "system", &too_big)
+                .unwrap_err()
+                .error_kind(),
+            ErrorKind::Length
+        );
+        // out-of-bounds extent -> Length error
+        let mut io = MemImage::new(img.clone());
+        let mut meta = parse(&mut io).unwrap();
+        meta.extents[0].phys_offset = 64 * 1024 * 1024; // beyond image
+        let mut bad = img.clone();
+        // rewrite target_data in place: locate extents table is complex; instead craft via LpImage
+        let tr = meta.translator_for(&meta.partitions[0]).unwrap();
+        let mut lpi = LpImage::new(MemImage::new(&bad), tr);
+        assert_eq!(
+            lpi.read_at(0, 16).unwrap_err().error_kind(),
+            ErrorKind::Length
+        );
+        let _ = &mut bad;
+
+        // ZERO extent translator semantics
+        let tr = LpTranslator::from_extents(vec![
+            LpExtent {
+                phys_offset: 0,
+                size: 4,
+            },
+            LpExtent {
+                phys_offset: LP_ZERO_TARGET_SENTINEL,
+                size: 4,
+            },
+        ]);
+        assert!(tr.logical_to_abs(5).is_err());
+        assert!(tr.translate_range(2, 4).is_err());
+        assert_eq!(
+            tr.map_range(2, 4).unwrap(),
+            vec![
+                LpSegment::Data {
+                    phys_offset: 2,
+                    len: 2
+                },
+                LpSegment::Zero { len: 2 }
+            ]
+        );
+        let mut zi = LpImage::new(MemImage::new(vec![1u8, 2, 3, 4]), tr);
+        assert_eq!(zi.read_at(0, 8).unwrap(), vec![1, 2, 3, 4, 0, 0, 0, 0]);
+        assert!(zi.read_at(0, 9).is_err());
+    }
+
+    #[test]
+    fn superimg_parse_rejects_truncated_and_huge_tables() {
+        let data = sample_super();
+        // truncated table area
+        assert!(parse(&mut MemImage::new(&data[..0x3100])).is_err());
+        // huge partition count
+        let mut bad = data.clone();
+        put_u32(&mut bad, 0x3000 + 84, 0x7FFF_FFFF);
+        assert!(parse(&mut MemImage::new(&bad)).is_err());
+        // invalid header size
+        let mut bad = data.clone();
+        put_u32(&mut bad, 0x3000 + 8, 4);
+        assert!(parse(&mut MemImage::new(&bad)).is_err());
+        // empty data
+        assert!(parse(&mut MemImage::new(Vec::<u8>::new())).is_err());
+    }
+
+    #[test]
+    fn resolve_slot_names_against_gpt() {
+        use super::super::gpt::{GUID_LINUX_FS, GptEntry, SECTOR_SIZE, build};
+        let mk = |name: &str, first: u64| GptEntry {
+            type_guid: GUID_LINUX_FS,
+            unique_guid: [0x11; 16],
+            first_lba: first,
+            last_lba: first + 9,
+            attributes: 0,
+            name: name.into(),
+        };
+        let img = build(
+            &[
+                mk("misc", 100),
+                mk("boot_a", 200),
+                mk("boot_b", 300),
+                mk("vendor_a", 400),
+            ],
+            4096,
+            SECTOR_SIZE,
+        )
+        .unwrap();
+        let table = super::super::gpt::parse(&img).unwrap();
+        assert_eq!(
+            resolve_slot_name(&table, "boot", Some('a')).as_deref(),
+            Some("boot_a")
+        );
+        assert_eq!(
+            resolve_slot_name(&table, "boot", Some('b')).as_deref(),
+            Some("boot_b")
+        );
+        assert_eq!(
+            resolve_slot_name(&table, "boot", None).as_deref(),
+            Some("boot_a")
+        );
+        assert_eq!(resolve_slot_name(&table, "vendor", Some('b')), None);
+        assert_eq!(
+            resolve_slot_name(&table, "vendor", Some('a')).as_deref(),
+            Some("vendor_a")
+        );
+        assert_eq!(resolve_slot_name(&table, "misc", Some('a')), None);
+        assert_eq!(resolve_slot_name(&table, "boot_a", Some('a')), None);
+        assert_eq!(resolve_slot_name(&table, "nope", Some('a')), None);
     }
 }

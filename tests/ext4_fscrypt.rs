@@ -92,11 +92,11 @@ fn fscrypt_context_external_block_layout() {
     // Kernel layout: an 8B descriptor (0x11..0x18) holds the low 8 bytes of the identifier, high 8 bytes zeroed
     let mut expect_id = [0u8; 16];
     expect_id[..8].copy_from_slice(&(0x11u8..0x19).collect::<Vec<u8>>());
-    assert_eq!(&p.master_key_identifier[..], &expect_id[..]);
+    assert_eq!(&p.key_identifier[..], &expect_id[..]);
     // 16B nonce = the 16 bytes after the descriptor (0x19..0x20 + 0x31..0x38)
     let mut expect_nonce = (0x19u8..0x21).collect::<Vec<u8>>();
     expect_nonce.extend_from_slice(&(0x31u8..0x39).collect::<Vec<u8>>());
-    assert_eq!(p.nonce, expect_nonce);
+    assert_eq!(&p.nonce[..], &expect_nonce[..]);
 
     // xattr_by_inode goes through the same entry, and the name is "c".
     let via_xattr = r.xattr_by_inode(plain_ino, FSCRYPT_XATTR_NAME).unwrap();
@@ -126,7 +126,7 @@ fn fscrypt_context_inline_ibody_layout() {
     let p = parse_context(&ctx).expect("parse v2");
     assert_eq!(p.version, 2);
     assert_eq!(
-        &p.master_key_identifier[..],
+        &p.key_identifier[..],
         &(0x41u8..0x51).collect::<Vec<u8>>()[..]
     );
     assert_eq!(p.nonce.len(), 16);

@@ -30,7 +30,7 @@ use crate::api::{self, FsImage, FsKind, Overlay};
 use crate::compress;
 use crate::crypto::{fscrypt_policy, rsa};
 use crate::error::{Error, ErrorKind, Result};
-use crate::image::{bootimg, gpt, payload, sparse, superimg, vboot};
+use crate::image::{avb, bootimg, gpt, mtk, payload, probe, sparse, superimg, vboot};
 use crate::io::{MemImage, RandomRead};
 use crate::traits::{DataUnit, EntryKind, FsReader};
 
@@ -102,6 +102,27 @@ pub const CAPABILITIES: &[&str] = &[
     "decompress",
     "decompress_codec",
     "parse_fscrypt_context",
+    "probe",
+    "verify_gpt",
+    "gpt_scatter",
+    "super_parse",
+    "super_unpack",
+    "super_pack",
+    "lp_parse",
+    "lp_unpack",
+    "lp_pack",
+    "avb_parse",
+    "avb_disable_verification",
+    "avb_strip_descriptors",
+    "avb_synthetic",
+    "parse_fscrypt_policy",
+    "fscrypt_dispatch",
+    "inspect_userdata",
+    "mtk_proinfo_parse",
+    "mtk_seccfg_inspect",
+    "mtk_lk_parse",
+    "mtk_preloader_inspect",
+    "mtk_da_parse",
 ];
 
 /// Bytes-boundary directory entry DTO: does not expose implementation details such as the internal `Entry` BTreeMap.
@@ -190,8 +211,43 @@ impl FsCollection {
     /// paths where mistaking a damaged image for an unknown one could lead to a wrong-partition
     /// operation.
     pub fn detect_checked(&self, bytes: &[u8]) -> Result<FsKind> {
-        let mut io = Self::image(bytes);
-        api::detect(&mut io)
+        // Reuse the shared pre-flight classifier so header sanity and magic detection live in
+        // one place (`image::probe`). Unrecognized / non-filesystem images stay `Unrecognized`.
+        let p = crate::image::probe::probe(bytes);
+        match p.kind {
+            crate::image::probe::ImageKind::Sparse
+            | crate::image::probe::ImageKind::Ext4
+            | crate::image::probe::ImageKind::F2fs
+            | crate::image::probe::ImageKind::Erofs => {
+                if let Some(err) = p.header_error {
+                    // A damaged header for a recognised filesystem is an error, not Unknown.
+                    Err(Error::kind(err, ErrorKind::BadMagic))
+                } else {
+                    Ok(match p.kind {
+                        crate::image::probe::ImageKind::Sparse => FsKind::Sparse,
+                        crate::image::probe::ImageKind::Ext4 => FsKind::Ext4,
+                        crate::image::probe::ImageKind::F2fs => FsKind::F2fs,
+                        crate::image::probe::ImageKind::Erofs => FsKind::Erofs,
+                        _ => unreachable!(),
+                    })
+                }
+            }
+            _ => {
+                // Preserve the old "truncated image is a Length error, not Unrecognized"
+                // contract for buffers that are too small to hold even a filesystem magic.
+                if bytes.len() < 1028 {
+                    Err(Error::kind(
+                        format!("image too small to identify ({} bytes)", bytes.len()),
+                        ErrorKind::Length,
+                    ))
+                } else {
+                    Err(Error::kind(
+                        format!("Unrecognized image type ({})", p.kind.as_str()),
+                        ErrorKind::Unrecognized,
+                    ))
+                }
+            }
+        }
     }
 
     // ── read-only FS capabilities ──────────────────────────────────────────────
@@ -290,12 +346,14 @@ impl FsCollection {
 
     /// Produce a freshly formatted (empty) image of `kind` with target size `total_size`.
     ///
-    /// Supported today: `F2fs` — emits a valid minimal f2fs structure prefix (SB/CP/SIT/NAT/SSA/
-    /// root inode/root dir, ~16 MiB); the remainder is zero-filled by the flashing layer, which
-    /// keeps large partitions from being materialised in memory. `ext4` / `erofs` / `sparse` /
-    /// `unknown` return `ErrorKind::Unsupported` explicitly rather than a bogus image.
+    /// Supported: `Ext4` (37-block mountable empty ext4 structure prefix, ~148 KiB) and `F2fs`
+    /// (valid minimal f2fs structure prefix: SB/CP/SIT/NAT/SSA/root inode/root dir, ~16 MiB).
+    /// The remainder of the partition is zero-filled by the flashing layer, keeping large
+    /// partitions from being materialised in memory. `erofs` / `sparse` / `unknown` return
+    /// `ErrorKind::Unsupported` explicitly rather than a bogus image.
     pub fn format_fs_image(&self, kind: FsKind, total_size: u64) -> Result<Vec<u8>> {
         match kind {
+            FsKind::Ext4 => crate::fs::ext4::format_empty(total_size),
             FsKind::F2fs => {
                 use crate::traits::FsEraser;
                 let mut eraser = crate::fs::f2fs::F2fsEraser;
@@ -467,8 +525,16 @@ impl FsCollection {
         s.push_str(&format!("\"filenames_mode\":{},", c.filenames_mode));
         s.push_str(&format!("\"flags\":{},", c.flags));
         s.push_str(&format!(
+            "\"log2_data_unit_size\":{},",
+            c.log2_data_unit_size
+        ));
+        s.push_str(&format!(
             "\"master_key_identifier_hex\":{},",
-            json_str(&hex(&c.master_key_identifier))
+            json_str(&hex(&c.key_identifier))
+        ));
+        s.push_str(&format!(
+            "\"key_identifier_hex\":{},",
+            json_str(&hex(&c.key_identifier))
         ));
         s.push_str(&format!("\"nonce_hex\":{}", json_str(&hex(&c.nonce))));
         s.push('}');
@@ -480,6 +546,503 @@ impl FsCollection {
         let spki = rsa::extract_spki_from_cert(cert)?;
         let (modulus, exponent) = rsa::parse_rsa_public_key_der(&spki)?;
         rsa::verify_pkcs1_sha256(data, sig, &modulus, &exponent)
+    }
+
+    // ── probe / GPT / super / AVB / fscrypt / MTK reports ──────────────────────
+
+    /// Pre-flight image classification (JSON bytes): `{kind, header_ok, header_error, detail}`.
+    pub fn probe(&self, bytes: &[u8]) -> Vec<u8> {
+        let p = probe::probe(bytes);
+        let mut s = String::from("{");
+        s.push_str(&format!("\"kind\":{},", json_str(p.kind.as_str())));
+        s.push_str(&format!("\"header_ok\":{},", p.header_error.is_none()));
+        match &p.header_error {
+            Some(e) => s.push_str(&format!("\"header_error\":{},", json_str(e))),
+            None => s.push_str("\"header_error\":null,"),
+        }
+        s.push_str(&format!("\"detail\":{}", json_str(&p.detail)));
+        s.push('}');
+        s.into_bytes()
+    }
+
+    /// Verify protective MBR, primary/backup GPT headers and entry arrays; returns JSON report.
+    pub fn verify_gpt(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let v = gpt::verify(bytes)?;
+        let mut s = String::from("{");
+        s.push_str(&format!("\"valid\":{},", v.is_valid()));
+        s.push_str(&format!("\"sector_size\":{},", v.sector_size));
+        s.push_str(&format!("\"protective_mbr_ok\":{},", v.protective_mbr_ok));
+        s.push_str(&format!(
+            "\"primary_header_magic_ok\":{},",
+            v.primary_header_magic_ok
+        ));
+        s.push_str(&format!(
+            "\"primary_header_crc_ok\":{},",
+            v.primary_header_crc_ok
+        ));
+        s.push_str(&format!(
+            "\"primary_entries_crc_ok\":{},",
+            v.primary_entries_crc_ok
+        ));
+        s.push_str(&format!(
+            "\"primary_header_crc_stored\":{},\"primary_header_crc_calculated\":{},",
+            v.primary_header_crc_stored, v.primary_header_crc_calculated
+        ));
+        s.push_str(&format!(
+            "\"primary_entries_crc_stored\":{},\"primary_entries_crc_calculated\":{},",
+            v.primary_entries_crc_stored, v.primary_entries_crc_calculated
+        ));
+        s.push_str(&format!("\"entry_bounds_ok\":{},", v.entry_bounds_ok));
+        s.push_str(&format!("\"backup_present\":{},", v.backup_present));
+        s.push_str(&format!(
+            "\"backup_header_crc_ok\":{},",
+            v.backup_header_crc_ok
+        ));
+        s.push_str(&format!(
+            "\"backup_entries_crc_ok\":{},",
+            v.backup_entries_crc_ok
+        ));
+        s.push_str(&format!(
+            "\"backup_entries_match\":{},",
+            v.backup_entries_match
+        ));
+        s.push_str("\"errors\":[");
+        for (i, e) in v.errors.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&json_str(e));
+        }
+        s.push_str("]}");
+        Ok(s.into_bytes())
+    }
+
+    /// Generate MTK SP Flash Tool scatter text from GPT bytes.
+    pub fn gpt_scatter(&self, gpt_bytes: &[u8], platform: &str, project: &str) -> Result<Vec<u8>> {
+        let layout = gpt::ScatterLayout {
+            platform: platform.to_string(),
+            project: project.to_string(),
+            ..gpt::ScatterLayout::default()
+        };
+        let sf = gpt::scatter(gpt_bytes, &layout)?;
+        Ok(sf.to_text().into_bytes())
+    }
+
+    /// Alias of [`FsCollection::super_parse`] (LP metadata JSON).
+    pub fn lp_parse(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        self.super_parse(bytes)
+    }
+
+    /// Alias of [`FsCollection::super_unpack`] (extract one logical partition).
+    pub fn lp_unpack(&self, bytes: &[u8], name: &str) -> Result<Vec<u8>> {
+        self.super_unpack(bytes, name)
+    }
+
+    /// Alias of [`FsCollection::super_pack`] (write a logical partition back into its extents).
+    pub fn lp_pack(&self, bytes: &[u8], name: &str, image: &[u8]) -> Result<Vec<u8>> {
+        self.super_pack(bytes, name, image)
+    }
+
+    /// Parse complete LP metadata as JSON (geometry, header, partitions, extents, groups, block devices).
+    pub fn super_parse(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let mut io = Self::image(bytes);
+        let m = superimg::parse(&mut io)?;
+        let mut s = String::from("{");
+        s.push_str(&format!(
+            "\"block_size\":{},\"sector_size\":{},",
+            m.block_size, m.sector_size
+        ));
+        s.push_str(&format!(
+            "\"header\":{{\"major\":{},\"minor\":{},\"header_size\":{},\"tables_size\":{},\"flags\":{}}},",
+            m.header.major_version, m.header.minor_version, m.header.header_size,
+            m.header.tables_size, m.header.flags
+        ));
+        match &m.geometry {
+            Some(g) => s.push_str(&format!(
+                "\"geometry\":{{\"magic\":{},\"metadata_max_size\":{},\"metadata_slot_count\":{},\"logical_block_size\":{}}},",
+                g.magic, g.metadata_max_size, g.metadata_slot_count, g.logical_block_size
+            )),
+            None => s.push_str("\"geometry\":null,"),
+        }
+        s.push_str("\"partitions\":[");
+        for (i, p) in m.partitions.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let total: u64 = m
+                .extents
+                .get(
+                    p.first_extent_index as usize
+                        ..p.first_extent_index as usize + p.num_extents as usize,
+                )
+                .map(|e| e.iter().map(|x| x.size).sum())
+                .unwrap_or(0);
+            s.push_str(&format!(
+                "{{\"name\":{},\"attributes\":{},\"first_extent_index\":{},\"num_extents\":{},\"group_index\":{},\"size\":{}}}",
+                json_str(&p.name), p.attributes, p.first_extent_index, p.num_extents, p.group_index, total
+            ));
+        }
+        s.push_str("],\"extents\":[");
+        for (i, e) in m.extents.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!(
+                "{{\"num_sectors\":{},\"target_type\":{},\"target_data\":{},\"target_source\":{},\"phys_offset\":{},\"size\":{}}}",
+                e.num_sectors, e.target_type, e.target_data, e.target_source, e.phys_offset, e.size
+            ));
+        }
+        s.push_str("],\"groups\":[");
+        for (i, g) in m.groups.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!(
+                "{{\"name\":{},\"flags\":{},\"maximum_size\":{}}}",
+                json_str(&g.name),
+                g.flags,
+                g.maximum_size
+            ));
+        }
+        s.push_str("],\"block_devices\":[");
+        for (i, b) in m.block_devices.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!(
+                "{{\"first_logical_sector\":{},\"alignment\":{},\"alignment_offset\":{},\"size\":{},\"partition_name\":{}}}",
+                b.first_logical_sector, b.alignment, b.alignment_offset, b.size, json_str(&b.partition_name)
+            ));
+        }
+        s.push_str("]}");
+        Ok(s.into_bytes())
+    }
+
+    /// Extract one logical partition from a super/metadata image (extent bounds checked).
+    pub fn super_unpack(&self, bytes: &[u8], name: &str) -> Result<Vec<u8>> {
+        superimg::unpack_partition(bytes, name)
+    }
+
+    /// Write a replacement image back into a super partition's existing extents.
+    pub fn super_pack(&self, bytes: &[u8], name: &str, image: &[u8]) -> Result<Vec<u8>> {
+        superimg::pack_partition(bytes, name, image)
+    }
+
+    /// Parse an AVB0 vbmeta image into JSON (header fields + descriptor summaries).
+    pub fn avb_parse(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let h = avb::parse_header(bytes)?;
+        let descs = h.descriptors(bytes)?;
+        let mut s = String::from("{");
+        s.push_str(&format!(
+            "\"major\":{},\"minor\":{},\"algorithm_type\":{},\"flags\":{},\"rollback_index\":{},\"rollback_index_location\":{},",
+            h.required_libavb_version_major, h.required_libavb_version_minor,
+            h.algorithm_type, h.flags, h.rollback_index, h.rollback_index_location
+        ));
+        s.push_str(&format!(
+            "\"auth_block_size\":{},\"aux_block_size\":{},\"vbmeta_size\":{},\"release_string\":{},",
+            h.auth_block_size, h.aux_block_size, h.vbmeta_size(),
+            json_str(&String::from_utf8_lossy(&h.release_string))
+        ));
+        s.push_str("\"descriptors\":[");
+        for (i, d) in descs.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let (kind, name) = match &d.kind {
+                avb::AvbDescriptorKind::Property(p) => (
+                    "property",
+                    Some(String::from_utf8_lossy(p.key).into_owned()),
+                ),
+                avb::AvbDescriptorKind::Hashtree(t) => (
+                    "hashtree",
+                    Some(String::from_utf8_lossy(t.partition_name).into_owned()),
+                ),
+                avb::AvbDescriptorKind::Hash(hd) => (
+                    "hash",
+                    Some(String::from_utf8_lossy(hd.partition_name).into_owned()),
+                ),
+                avb::AvbDescriptorKind::KernelCmdline(_) => ("kernel_cmdline", None),
+                avb::AvbDescriptorKind::ChainPartition(c) => (
+                    "chain_partition",
+                    Some(String::from_utf8_lossy(c.partition_name).into_owned()),
+                ),
+                avb::AvbDescriptorKind::Unknown => ("unknown", None),
+            };
+            s.push_str(&format!(
+                "{{\"tag\":{},\"kind\":{},\"offset\":{},\"size\":{},\"partition_name\":{}",
+                d.tag,
+                json_str(kind),
+                d.offset,
+                d.size,
+                name.as_deref()
+                    .map(json_str)
+                    .unwrap_or_else(|| "null".into())
+            ));
+            if let avb::AvbDescriptorKind::Property(p) = &d.kind {
+                s.push_str(&format!(
+                    ",\"key\":{},\"value\":{}",
+                    json_str(&String::from_utf8_lossy(p.key)),
+                    json_str(&String::from_utf8_lossy(p.value))
+                ));
+            }
+            s.push('}');
+        }
+        s.push_str("]}");
+        Ok(s.into_bytes())
+    }
+
+    /// Return a copy of `bytes` with the AVB flags word set to `flags`.
+    pub fn avb_disable_verification(&self, bytes: &[u8], flags: u32) -> Result<Vec<u8>> {
+        let mut out = bytes.to_vec();
+        avb::disable_verification(&mut out, flags)?;
+        Ok(out)
+    }
+
+    /// Return a compacted vbmeta copy with all hash/hashtree descriptors removed.
+    pub fn avb_strip_descriptors(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let mut out = bytes.to_vec();
+        let n = avb::strip_hash_descriptors_len(&mut out)?;
+        out.truncate(n);
+        Ok(out)
+    }
+
+    /// Build a minimal unsigned vbmeta image with one Hash descriptor per partition name.
+    pub fn avb_synthetic(&self, flags: u32, names: &[&str]) -> Result<Vec<u8>> {
+        avb::synthetic_vbmeta(flags, names)
+    }
+
+    /// Strict fscrypt policy parse into JSON (adds `decrypt_supported` gate).
+    pub fn parse_fscrypt_policy(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let c = fscrypt_policy::parse_policy(bytes)?;
+        let ok = c.ensure_supported().is_ok();
+        let mut s = String::from("{");
+        s.push_str(&format!("\"version\":{},\"contents_mode\":{},\"filenames_mode\":{},\"flags\":{},\"log2_data_unit_size\":{},",
+            c.version, c.contents_mode, c.filenames_mode, c.flags, c.log2_data_unit_size));
+        s.push_str(&format!(
+            "\"key_identifier_hex\":{},",
+            json_str(&hex(&c.key_identifier))
+        ));
+        s.push_str(&format!("\"nonce_hex\":{},", json_str(&hex(&c.nonce))));
+        s.push_str(&format!("\"filename_pad\":{},", c.filename_pad()));
+        s.push_str(&format!(
+            "\"data_unit_size\":{},",
+            c.data_unit_size().unwrap_or(0)
+        ));
+        s.push_str(&format!(
+            "\"iv_ino_lblk_64\":{},\"iv_ino_lblk_32\":{},\"direct_key\":{},",
+            c.iv_ino_lblk_64(),
+            c.iv_ino_lblk_32(),
+            c.direct_key()
+        ));
+        s.push_str(&format!("\"decrypt_supported\":{}", ok));
+        s.push('}');
+        Ok(s.into_bytes())
+    }
+
+    /// Resolve an fscrypt policy to its cipher/key-mode dispatch decision (JSON).
+    ///
+    /// Reports the contents/filename cipher names, key derivation family (`per-file`,
+    /// `per-mode-iv-ino-lblk-64/32`, `direct-key`) and whether the built-in decrypt chain
+    /// supports it. Unsupported policies return `Ok` JSON with `"supported":false` (the raw
+    /// policy itself was valid); malformed policy bytes still return `Err`.
+    pub fn fscrypt_dispatch(&self, policy_bytes: &[u8]) -> Result<Vec<u8>> {
+        let p = fscrypt_policy::parse_policy(policy_bytes)?;
+        let contents_cipher = match p.contents_mode {
+            fscrypt_policy::MODE_AES_256_XTS => "aes-256-xts",
+            fscrypt_policy::MODE_ADIANTUM => "adiantum",
+            fscrypt_policy::MODE_AES_256_HCTR2 => "aes-256-hctr2",
+            fscrypt_policy::MODE_AES_128_CBC => "aes-128-cbc",
+            _ => "unknown",
+        };
+        let filenames_cipher = match p.filenames_mode {
+            fscrypt_policy::MODE_AES_256_CTS => "aes-256-cts",
+            fscrypt_policy::MODE_AES_128_CTS => "aes-128-cts",
+            _ => "unknown",
+        };
+        let key_mode = if p.direct_key() {
+            "direct-key"
+        } else if p.iv_ino_lblk_64() {
+            "per-mode-iv-ino-lblk-64"
+        } else if p.iv_ino_lblk_32() {
+            "per-mode-iv-ino-lblk-32"
+        } else {
+            "per-file"
+        };
+        let supported = p.ensure_supported().is_ok();
+        let reason = p
+            .ensure_supported()
+            .err()
+            .map(|e| e.message().to_string())
+            .unwrap_or_default();
+        let mut s = String::from("{");
+        s.push_str(&format!(
+            "\"version\":{},\"contents_cipher\":{},\"filenames_cipher\":{},",
+            p.version,
+            json_str(contents_cipher),
+            json_str(filenames_cipher)
+        ));
+        s.push_str(&format!(
+            "\"key_mode\":{},\"needs_fs_uuid\":{},\"filename_pad\":{},",
+            json_str(key_mode),
+            p.is_per_mode(),
+            p.filename_pad()
+        ));
+        s.push_str(&format!(
+            "\"supported\":{},\"reason\":{}",
+            supported,
+            if supported {
+                "null".to_string()
+            } else {
+                json_str(&reason)
+            }
+        ));
+        s.push('}');
+        Ok(s.into_bytes())
+    }
+
+    /// Inspect a userdata superblock sample (ext4/f2fs + fscrypt feature bit) into JSON.
+    pub fn inspect_userdata(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let info = crate::crypto::layout::inspect_userdata(bytes)?;
+        let mut s = String::from("{");
+        s.push_str(&format!("\"kind\":{},", json_str(info.kind.as_str())));
+        s.push_str(&format!("\"fscrypt_feature\":{},", info.fscrypt_feature));
+        s.push_str(&format!("\"magic\":{},", info.magic));
+        s.push_str(&format!("\"note\":{}", json_str(&info.note)));
+        s.push('}');
+        Ok(s.into_bytes())
+    }
+
+    /// Parse MTK proinfo into JSON (`blocks` deterministic, `scan` heuristic).
+    pub fn mtk_proinfo_parse(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let info = mtk::proinfo::parse(bytes)?;
+        let mut s = String::from("{");
+        match &info.magic {
+            Some(m) => s.push_str(&format!("\"magic\":{},", json_str(m))),
+            None => s.push_str("\"magic\":null,"),
+        }
+        match info.version {
+            Some(v) => s.push_str(&format!("\"version\":{v},")),
+            None => s.push_str("\"version\":null,"),
+        }
+        let emit = |s: &mut String, items: &[mtk::ProInfoBlock]| {
+            s.push('[');
+            for (i, b) in items.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                s.push_str(&format!(
+                    "{{\"name\":{},\"offset\":{},\"length\":{}}}",
+                    json_str(&b.name),
+                    b.offset,
+                    b.length
+                ));
+            }
+            s.push(']');
+        };
+        s.push_str("\"blocks\":");
+        emit(&mut s, &info.blocks);
+        s.push_str(",\"scan\":");
+        emit(&mut s, &info.scan);
+        s.push('}');
+        Ok(s.into_bytes())
+    }
+
+    /// Inspect an MTK seccfg image (V3 header / V4) into JSON (no SEJ decryption backend).
+    pub fn mtk_seccfg_inspect(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let info = mtk::seccfg::inspect(bytes)?;
+        let mut s = String::from("{");
+        s.push_str(&format!(
+            "\"version\":{},\"hwtype\":{},\"lock_state\":{},\"lock_state_raw\":{},",
+            info.version,
+            json_str(&info.hwtype),
+            json_str(info.lock_state.label()),
+            info.lock_state_raw
+        ));
+        match info.dm_verity_state {
+            Some(v) => s.push_str(&format!("\"dm_verity_state\":{v},")),
+            None => s.push_str("\"dm_verity_state\":null,"),
+        }
+        match info.siu_status {
+            Some(v) => s.push_str(&format!("\"siu_status\":{v},")),
+            None => s.push_str("\"siu_status\":null,"),
+        }
+        match info.status {
+            Some(v) => s.push_str(&format!("\"status\":{v},")),
+            None => s.push_str("\"status\":null,"),
+        }
+        s.push_str(&format!(
+            "\"alt_layout\":{},\"seccfg_ver\":{},\"seccfg_size\":{},",
+            info.alt_layout, info.seccfg_ver, info.seccfg_size
+        ));
+        s.push_str("\"images\":[");
+        let mut first = true;
+        for img in &info.imginfo {
+            if img.name.is_empty() || matches!(img.name.as_str(), "IIII" | "CCCC" | "FFFF") {
+                continue;
+            }
+            if !first {
+                s.push(',');
+            }
+            first = false;
+            s.push_str(&json_str(&img.name));
+        }
+        s.push_str("]}");
+        Ok(s.into_bytes())
+    }
+
+    /// Parse an MTK LK image header into JSON (`header: null` means raw LK dump).
+    pub fn mtk_lk_parse(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let h = mtk::lk::parse_header(bytes)?;
+        let mut s = String::from("{");
+        match h {
+            Some(h) => s.push_str(&format!(
+                "\"header\":{{\"name\":{},\"data_offset\":{},\"data_size\":{},\"load_addr\":{},\"extended\":{},\"has_cert2\":{}}}",
+                json_str(&h.name), h.data_offset, h.data_size, h.load_addr, h.extended, h.has_cert2
+            )),
+            None => s.push_str("\"header\":null"),
+        }
+        s.push('}');
+        Ok(s.into_bytes())
+    }
+
+    /// Extract MTK preloader metadata + SHA-256 into JSON.
+    pub fn mtk_preloader_inspect(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let info = mtk::preloader::inspect(bytes)?;
+        let opt = |v: &Option<String>| v.as_deref().map(json_str).unwrap_or_else(|| "null".into());
+        let mut s = String::from("{");
+        s.push_str(&format!("\"sha256\":{},", json_str(&info.sha256_hex())));
+        s.push_str(&format!("\"bloader_info\":{},", opt(&info.bloader_info)));
+        s.push_str(&format!("\"image_name\":{},", opt(&info.image_name)));
+        s.push_str(&format!("\"board\":{},", opt(&info.board)));
+        s.push_str(&format!("\"build_project\":{},", opt(&info.build_project)));
+        s.push_str(&format!("\"build_time\":{}", opt(&info.build_time)));
+        s.push('}');
+        Ok(s.into_bytes())
+    }
+
+    /// Parse an MTK DA header + region table into JSON.
+    pub fn mtk_da_parse(&self, bytes: &[u8], target_hw_code: u16) -> Result<Vec<u8>> {
+        let h = mtk::da::parse_da_header(bytes, target_hw_code)?;
+        let mut s = String::from("{");
+        s.push_str(&format!(
+            "\"magic\":{},\"hw_code\":{},\"is_v6\":{},\"all_in_one\":{},\"old_loader\":{},\"da_index\":{},\"da_count\":{},\"matched_hw_code\":{},",
+            h.magic, h.hw_code, h.is_v6, h.all_in_one, h.old_loader, h.da_index, h.da_count, h.matched_hw_code
+        ));
+        s.push_str(&format!(
+            "\"sw_version\":{},\"page_size\":{},\"entry_region_count\":{},\"regions\":[",
+            h.sw_version, h.page_size, h.entry_region_count
+        ));
+        for (i, r) in h.regions.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!(
+                "{{\"buf_offset\":{},\"len\":{},\"start_addr\":{},\"sig_len\":{}}}",
+                r.buf_offset, r.len, r.start_addr, r.sig_len
+            ));
+        }
+        s.push_str("]}");
+        Ok(s.into_bytes())
     }
 }
 
@@ -666,8 +1229,15 @@ mod tests {
             FsKind::F2fs,
             "formatted image must be detectable"
         );
+        // ext4: mountable structure prefix (37 blocks, e2fsck-clean), detectable as ext4.
+        let ext4 = c.format_fs_image(FsKind::Ext4, 64 * 1024 * 1024).unwrap();
+        assert_eq!(ext4.len(), crate::fs::ext4::EXT4_FORMAT_PREFIX_SIZE);
+        assert_eq!(c.detect(&ext4), FsKind::Ext4);
+        // tiny target size is rejected with Length
+        let e = c.format_fs_image(FsKind::Ext4, 1024).unwrap_err();
+        assert_eq!(e.error_kind(), ErrorKind::Length);
         // Everything else: explicit Unsupported, never a bogus image.
-        for k in [FsKind::Ext4, FsKind::Erofs, FsKind::Sparse, FsKind::Unknown] {
+        for k in [FsKind::Erofs, FsKind::Sparse, FsKind::Unknown] {
             let e = c.format_fs_image(k, 64 * 1024 * 1024).unwrap_err();
             assert_eq!(e.error_kind(), ErrorKind::Unsupported, "{:?}", k);
         }

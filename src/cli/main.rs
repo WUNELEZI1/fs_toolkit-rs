@@ -52,6 +52,15 @@ Usage:
   fstool payload list <payload.bin>           list partitions inside payload
   fstool payload extract <p.bin|ota.zip> -p <part> -o <file>  extract a partition image
   fstool payload apply <p.bin> -p <part> [--old <old.img>] -o <file>  apply an incremental op
+  fstool vbmeta info <vbmeta.img>             parse AVB0 header + descriptors
+  fstool vbmeta disable <vbmeta.img> [-o out] [--flags N]  set AVB flags (default 3)
+  fstool super unpack <super.img> <name> [-o out]   extract a logical partition
+  fstool super pack <super.img> <name> <part.img> [-o out]  write partition back into extents
+  fstool seccfg info <seccfg.img>             inspect MTK SecCfg V3/V4 header
+  fstool lk info <lk.img>                     parse MTK LK image header chain
+  fstool proinfo info <proinfo.img>           parse MTK proinfo block table
+  fstool preloader info <preloader.bin>       extract preloader build metadata + SHA-256
+  fstool da info <da.bin> [hw_code]           parse MTK DA header + regions
 ";
 
 fn main() {
@@ -78,6 +87,12 @@ fn dispatch(args: &[String]) -> Result<()> {
         "boot" => cmd_boot(&args[1..]),
         "vboot" | "vendor_boot" => cmd_vboot(&args[1..]),
         "payload" => cmd_payload(&args[1..]),
+        "vbmeta" | "avb" => cmd_vbmeta(&args[1..]),
+        "seccfg" => cmd_seccfg(&args[1..]),
+        "lk" => cmd_lk(&args[1..]),
+        "proinfo" => cmd_proinfo(&args[1..]),
+        "preloader" => cmd_preloader(&args[1..]),
+        "da" => cmd_da(&args[1..]),
         other => Err(Error::msg(format!(
             "unknown command: {other} (see fstool help)"
         ))),
@@ -149,12 +164,17 @@ fn cmd_fs(kind: &str, a: &[String]) -> Result<()> {
             .ok_or_else(|| Error::msg("Usage: fstool <fs> format <out.img> <size>"))?;
         let size = parse_size(a.get(2).ok_or_else(|| Error::msg("missing size"))?)?;
         let mut f = File::create(out)?;
-        match kind {
-            "ext4" => Ext4Writer.build(&[], size, &mut f)?,
-            "f2fs" => F2fsEraser.format(size, &mut f)?,
+        let written = match kind {
+            "ext4" => fs_toolkit::fs::ext4::format_empty_to(size, &mut f)?,
+            "f2fs" => {
+                F2fsEraser.format(size, &mut f)?;
+                fs::metadata(out).map(|m| m.len()).unwrap_or(0)
+            }
             _ => return Err(Error::msg(format!("{kind} does not support format"))),
-        }
-        println!("OK: formatted {kind} image {out} ({size} bytes)");
+        };
+        println!(
+            "OK: formatted {kind} image {out} (partition size {size} bytes, structure prefix {written} bytes)"
+        );
         return Ok(());
     }
     if sub == "build" && kind == "ext4" {
@@ -376,16 +396,55 @@ fn cmd_gpt(a: &[String]) -> Result<()> {
 }
 
 fn cmd_super(a: &[String]) -> Result<()> {
-    if a.first().map(|s| s.as_str()) != Some("info") {
-        return Err(Error::msg("Usage: fstool super info <super.img>"));
+    let sub = a.first().map(|s| s.as_str()).unwrap_or("");
+    if sub == "unpack" {
+        let path = a
+            .get(1)
+            .ok_or_else(|| Error::msg("Usage: fstool super unpack <super.img> <name> [-o out]"))?;
+        let name = a
+            .get(2)
+            .ok_or_else(|| Error::msg("missing partition name"))?;
+        let out = parse_opt(a, "-o").unwrap_or_else(|| format!("{name}.img"));
+        let data = fs::read(path)?;
+        let part = superimg::unpack_partition(&data, name)?;
+        fs::write(&out, &part)?;
+        println!("OK: unpacked {name} -> {out} ({} bytes)", part.len());
+        return Ok(());
+    }
+    if sub == "pack" {
+        let path = a.get(1).ok_or_else(|| {
+            Error::msg("Usage: fstool super pack <super.img> <name> <part.img> [-o out]")
+        })?;
+        let name = a
+            .get(2)
+            .ok_or_else(|| Error::msg("missing partition name"))?;
+        let part_path = a
+            .get(3)
+            .ok_or_else(|| Error::msg("missing partition image path"))?;
+        let out = parse_opt(a, "-o").unwrap_or_else(|| format!("{path}.packed"));
+        let super_bytes = fs::read(path)?;
+        let part = fs::read(part_path)?;
+        let packed = superimg::pack_partition(&super_bytes, name, &part)?;
+        fs::write(&out, &packed)?;
+        println!(
+            "OK: packed {part_path} into {name} -> {out} ({} bytes)",
+            packed.len()
+        );
+        return Ok(());
+    }
+    if sub != "info" {
+        return Err(Error::msg("Usage: fstool super <info|unpack|pack> ..."));
     }
     let path = a.get(1).ok_or_else(|| Error::msg("missing super.img"))?;
     let mut io = FileImage::open(path)?;
-    let (parts, extents, _) = superimg::parse(&mut io)?;
-    println!("partitions: {}", parts.len());
-    println!("extents:    {}", extents.len());
-    for p in &parts {
-        let size: u64 = extents
+    let meta = superimg::parse(&mut io)?;
+    println!("partitions: {}", meta.partitions.len());
+    println!("extents:    {}", meta.extents.len());
+    println!("groups:     {}", meta.groups.len());
+    println!("blockdevs:  {}", meta.block_devices.len());
+    for p in &meta.partitions {
+        let size: u64 = meta
+            .extents
             .iter()
             .skip(p.first_extent_index as usize)
             .take(p.num_extents as usize)
@@ -568,6 +627,260 @@ fn cmd_vboot(a: &[String]) -> Result<()> {
                 e.size
             );
         }
+    }
+    Ok(())
+}
+
+fn cmd_vbmeta(a: &[String]) -> Result<()> {
+    use fs_toolkit::image::avb;
+    let sub = a.first().map(|s| s.as_str()).unwrap_or("");
+    let path = a.get(1).ok_or_else(|| {
+        Error::msg("Usage: fstool vbmeta <info|disable> <vbmeta.img> [-o out] [--flags N]")
+    })?;
+    let data = fs::read(path)?;
+    match sub {
+        "info" => {
+            let h = avb::parse_header(&data)?;
+            println!("image:        {path}");
+            println!(
+                "major/minor:  {}.{}",
+                h.required_libavb_version_major, h.required_libavb_version_minor
+            );
+            println!("algorithm:    {}", h.algorithm_type);
+            println!("flags:        0x{:X}", h.flags);
+            println!(
+                "rollback:     {} (location {})",
+                h.rollback_index, h.rollback_index_location
+            );
+            println!("vbmeta size:  {}", h.vbmeta_size());
+            println!(
+                "release:      {}",
+                String::from_utf8_lossy(&h.release_string)
+            );
+            let ds = h.descriptors(&data)?;
+            println!("descriptors:  {}", ds.len());
+            for d in ds {
+                let (kind, extra) = match &d.kind {
+                    avb::AvbDescriptorKind::Property(p) => (
+                        "property",
+                        format!(
+                            "{}={}",
+                            String::from_utf8_lossy(p.key),
+                            String::from_utf8_lossy(p.value)
+                        ),
+                    ),
+                    avb::AvbDescriptorKind::Hashtree(t) => (
+                        "hashtree",
+                        String::from_utf8_lossy(t.partition_name).into_owned(),
+                    ),
+                    avb::AvbDescriptorKind::Hash(hd) => (
+                        "hash",
+                        String::from_utf8_lossy(hd.partition_name).into_owned(),
+                    ),
+                    avb::AvbDescriptorKind::KernelCmdline(k) => (
+                        "kernel_cmdline",
+                        String::from_utf8_lossy(k.cmdline).into_owned(),
+                    ),
+                    avb::AvbDescriptorKind::ChainPartition(c) => (
+                        "chain_partition",
+                        String::from_utf8_lossy(c.partition_name).into_owned(),
+                    ),
+                    avb::AvbDescriptorKind::Unknown => ("unknown", String::new()),
+                };
+                println!("  {:<16} size={:<5} {}", kind, d.size, extra);
+            }
+            Ok(())
+        }
+        "disable" => {
+            let flags_s = parse_opt(a, "--flags");
+            let flags = match flags_s {
+                Some(v) => {
+                    let v = v.trim_start_matches("0x").trim_start_matches("0X");
+                    u32::from_str_radix(v, 16).map_err(|_| Error::msg("invalid --flags value"))?
+                }
+                None => avb::FLAG_HASHTREE_DISABLED | avb::FLAG_VERIFICATION_DISABLED,
+            };
+            let mut out = data;
+            let new_flags = avb::disable_verification(&mut out, flags)?;
+            let dest = parse_opt(a, "-o").unwrap_or_else(|| path.clone());
+            fs::write(&dest, &out)?;
+            println!("OK: flags set to 0x{new_flags:X} -> {dest}");
+            Ok(())
+        }
+        other => Err(Error::msg(format!("unknown vbmeta subcommand {other}"))),
+    }
+}
+
+fn cmd_seccfg(a: &[String]) -> Result<()> {
+    use fs_toolkit::image::mtk::seccfg;
+    if a.first().map(|s| s.as_str()) != Some("info") {
+        return Err(Error::msg("Usage: fstool seccfg info <seccfg.img>"));
+    }
+    let path = a.get(1).ok_or_else(|| Error::msg("missing seccfg image"))?;
+    let data = fs::read(path)?;
+    let info = seccfg::inspect(&data)?;
+    println!("image:      {path}");
+    println!("version:    V{}", info.version);
+    println!("hwtype:     {}", info.hwtype);
+    println!(
+        "lock state: {} (raw=0x{:08X})",
+        info.lock_state.label(),
+        info.lock_state_raw
+    );
+    if let Some(dm) = info.dm_verity_state {
+        println!("dm_verity:  0x{dm:08X}");
+    }
+    if let Some(siu) = info.siu_status {
+        println!(
+            "siu_status: 0x{siu:08X} status=0x{:08X}",
+            info.status.unwrap_or(0)
+        );
+    }
+    println!(
+        "header:     ver={} size={}",
+        info.seccfg_ver, info.seccfg_size
+    );
+    if info.alt_layout {
+        println!("layout:     alternate 0x850 (read-only)");
+    }
+    if !info.imginfo.is_empty() {
+        println!("images:");
+        for img in &info.imginfo {
+            if !img.name.is_empty() && !matches!(img.name.as_str(), "IIII" | "CCCC" | "FFFF") {
+                println!("  {}", img.name);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_lk(a: &[String]) -> Result<()> {
+    use fs_toolkit::image::mtk::lk;
+    if a.first().map(|s| s.as_str()) != Some("info") {
+        return Err(Error::msg("Usage: fstool lk info <lk.img>"));
+    }
+    let path = a.get(1).ok_or_else(|| Error::msg("missing LK image"))?;
+    let data = fs::read(path)?;
+    println!("image:  {path}");
+    println!("size:   {} bytes", data.len());
+    match lk::parse_header(&data)? {
+        Some(h) => {
+            println!(
+                "header: {} data_off=0x{:X} data_size=0x{:X} load_addr=0x{:X}",
+                h.name, h.data_offset, h.data_size, h.load_addr
+            );
+            println!(
+                "format: {}{}",
+                if h.extended { "extended" } else { "legacy" },
+                if h.has_cert2 { " + cert2" } else { "" }
+            );
+        }
+        None => println!("header: none (raw LK image without MTK 0x58881688 header)"),
+    }
+    Ok(())
+}
+
+fn cmd_proinfo(a: &[String]) -> Result<()> {
+    use fs_toolkit::image::mtk::proinfo;
+    if a.first().map(|s| s.as_str()) != Some("info") {
+        return Err(Error::msg("Usage: fstool proinfo info <proinfo.img>"));
+    }
+    let path = a
+        .get(1)
+        .ok_or_else(|| Error::msg("missing proinfo image"))?;
+    let data = fs::read(path)?;
+    let info = proinfo::parse(&data)?;
+    println!("image: {path}");
+    println!(
+        "magic: {} version: {:?}",
+        info.magic.as_deref().unwrap_or("(none)"),
+        info.version
+    );
+    println!("blocks: {}", info.blocks.len());
+    for b in &info.blocks {
+        println!("  {:<24} off=0x{:X} len=0x{:X}", b.name, b.offset, b.length);
+    }
+    if !info.scan.is_empty() {
+        println!("heuristic scan candidates: {}", info.scan.len());
+        for b in &info.scan {
+            println!("  {:<24} off=0x{:X} len=0x{:X}", b.name, b.offset, b.length);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_preloader(a: &[String]) -> Result<()> {
+    use fs_toolkit::image::mtk::preloader;
+    if a.first().map(|s| s.as_str()) != Some("info") {
+        return Err(Error::msg("Usage: fstool preloader info <preloader.bin>"));
+    }
+    let path = a
+        .get(1)
+        .ok_or_else(|| Error::msg("missing preloader image"))?;
+    let data = fs::read(path)?;
+    let info = preloader::inspect(&data)?;
+    println!("image:        {path}");
+    println!("sha256:       {}", info.sha256_hex());
+    println!(
+        "bloader_info: {}",
+        info.bloader_info.as_deref().unwrap_or("(none)")
+    );
+    println!(
+        "image_name:   {}",
+        info.image_name.as_deref().unwrap_or("(none)")
+    );
+    println!(
+        "board:        {}",
+        info.board.as_deref().unwrap_or("(none)")
+    );
+    println!(
+        "project:      {}",
+        info.build_project.as_deref().unwrap_or("(none)")
+    );
+    println!(
+        "build_time:   {}",
+        info.build_time.as_deref().unwrap_or("(none)")
+    );
+    Ok(())
+}
+
+fn cmd_da(a: &[String]) -> Result<()> {
+    use fs_toolkit::image::mtk::da;
+    if a.first().map(|s| s.as_str()) != Some("info") {
+        return Err(Error::msg("Usage: fstool da info <da.bin> [hw_code]"));
+    }
+    let path = a.get(1).ok_or_else(|| Error::msg("missing DA file"))?;
+    let hw = match a.get(2) {
+        Some(v) => {
+            let t = v.trim_start_matches("0x").trim_start_matches("0X");
+            u16::from_str_radix(t, 16).map_err(|_| Error::msg("invalid hw_code"))?
+        }
+        None => 0,
+    };
+    let data = fs::read(path)?;
+    let h = da::parse_da_header(&data, hw)?;
+    println!("image:        {path}");
+    println!(
+        "all_in_one:   {}  v6: {}  old_loader: {}",
+        h.all_in_one, h.is_v6, h.old_loader
+    );
+    println!(
+        "hw_code:      0x{:04X} (matched={}) da_index={}/{}",
+        h.hw_code, h.matched_hw_code, h.da_index, h.da_count
+    );
+    println!(
+        "page_size:    0x{:X} sw_version={}",
+        h.page_size, h.sw_version
+    );
+    println!("regions:      {}", h.regions.len());
+    for r in &h.regions {
+        println!(
+            "  buf=0x{:<8X} len=0x{:<8X} addr=0x{:<8X} sig=0x{:X}",
+            r.buf_offset, r.len, r.start_addr, r.sig_len
+        );
+    }
+    for w in &h.warnings {
+        println!("warning:      {w}");
     }
     Ok(())
 }

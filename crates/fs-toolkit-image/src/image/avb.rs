@@ -103,6 +103,7 @@ fn slice_range<'a>(b: &'a [u8], r: &std::ops::Range<usize>) -> Result<&'a [u8]> 
 /// Parsed and bounds-checked `AVB0` vbmeta header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VbMetaHeader {
+    pub required_libavb_version_major: u32,
     pub required_libavb_version_minor: u32,
     pub auth_block_size: u64,
     pub aux_block_size: u64,
@@ -213,6 +214,7 @@ pub fn parse_header(image: &[u8]) -> Result<VbMetaHeader> {
     let _ = algorithm_info(algorithm_type)?;
 
     let h = VbMetaHeader {
+        required_libavb_version_major: major,
         required_libavb_version_minor: be32(image, 8),
         auth_block_size: auth_size,
         aux_block_size: aux_size,
@@ -756,6 +758,192 @@ fn base64_decode(data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Vbmeta rewriting helpers (disable verification / strip hash descriptors / synthetic)
+// ---------------------------------------------------------------------------
+
+fn encode_vbmeta_header(h: &VbMetaHeader) -> Result<Vec<u8>> {
+    let mut b = Vec::with_capacity(AVB_HEADER_SIZE);
+    b.extend_from_slice(AVB_MAGIC);
+    b.extend_from_slice(&h.required_libavb_version_major.to_be_bytes());
+    b.extend_from_slice(&h.required_libavb_version_minor.to_be_bytes());
+    b.extend_from_slice(&h.auth_block_size.to_be_bytes());
+    b.extend_from_slice(&h.aux_block_size.to_be_bytes());
+    b.extend_from_slice(&h.algorithm_type.to_be_bytes());
+    b.extend_from_slice(&h.hash_offset.to_be_bytes());
+    b.extend_from_slice(&h.hash_size.to_be_bytes());
+    b.extend_from_slice(&h.signature_offset.to_be_bytes());
+    b.extend_from_slice(&h.signature_size.to_be_bytes());
+    b.extend_from_slice(&h.public_key_offset.to_be_bytes());
+    b.extend_from_slice(&h.public_key_size.to_be_bytes());
+    b.extend_from_slice(&h.public_key_metadata_offset.to_be_bytes());
+    b.extend_from_slice(&h.public_key_metadata_size.to_be_bytes());
+    b.extend_from_slice(&h.descriptors_offset.to_be_bytes());
+    b.extend_from_slice(&h.descriptors_size.to_be_bytes());
+    b.extend_from_slice(&h.rollback_index.to_be_bytes());
+    b.extend_from_slice(&h.flags.to_be_bytes());
+    b.extend_from_slice(&h.rollback_index_location.to_be_bytes());
+    if h.release_string.len() > 48 {
+        return Err(Error::msg("avb: release_string exceeds 48 bytes"));
+    }
+    let mut rel = h.release_string.clone();
+    rel.resize(48, 0);
+    b.extend_from_slice(&rel);
+    b.resize(AVB_HEADER_SIZE, 0);
+    if b.len() != AVB_HEADER_SIZE {
+        return Err(Error::msg("avb: internal header size mismatch"));
+    }
+    Ok(b)
+}
+
+/// Disable AVB verification by writing `flags` into the `AVB0` header in place.
+///
+/// Equivalent to `avbtool make_vbmeta_image --flags <flags>` for the flags word: the header is
+/// re-validated first, only bytes `[120..124]` change (exact in-place patch), and the new flags
+/// value is returned. The existing signature/hash become invalid, which is expected because the
+/// bootloader checks flags before signatures.
+pub fn disable_verification(image: &mut [u8], flags: u32) -> Result<u32> {
+    // Validate the whole header + descriptor chain before touching anything.
+    let h = parse_header(image)?;
+    let _ = h;
+    image[FLAGS_OFFSET..FLAGS_OFFSET + 4].copy_from_slice(&flags.to_be_bytes());
+    Ok(flags)
+}
+
+/// Patch the flags word by OR-ing `or_mask` into it (convenience wrapper over [`patch_flags`]).
+pub fn disable_verification_or(image: &mut [u8], or_mask: u32) -> Result<u32> {
+    patch_flags(image, or_mask)
+}
+
+/// Remove all Hash and Hashtree descriptors from a vbmeta image, dropping the authentication
+/// block (signature/hash) while preserving the public key prefix and any Property / Kernel
+/// Cmdline / Chain Partition descriptors.
+///
+/// The compacted image is written at the start of `image`; the header is updated to describe
+/// the new layout and trailing bytes of the old vbmeta region are zeroed. The output no longer
+/// carries a valid signature, so the caller must re-sign if a valid signature is required.
+/// Use [`strip_hash_descriptors_len`] when the new vbmeta size is needed.
+pub fn strip_hash_descriptors(image: &mut [u8]) -> Result<()> {
+    let _ = strip_hash_descriptors_len(image)?;
+    Ok(())
+}
+
+/// Same as [`strip_hash_descriptors`] but returns the new vbmeta size in bytes.
+pub fn strip_hash_descriptors_len(image: &mut [u8]) -> Result<usize> {
+    let h = parse_header(image)?;
+    let old_total = h.vbmeta_size() as usize;
+    if old_total > image.len() {
+        return Err(Error::msg("avb: vbmeta larger than buffer"));
+    }
+    let aux_base = AVB_HEADER_SIZE + h.auth_block_size as usize;
+    let pk_end = (h.public_key_offset as usize)
+        .checked_add(h.public_key_size as usize)
+        .ok_or_else(|| Error::msg("avb: public key range overflow"))?;
+    let pkm_end = (h.public_key_metadata_offset as usize)
+        .checked_add(h.public_key_metadata_size as usize)
+        .ok_or_else(|| Error::msg("avb: public key metadata range overflow"))?;
+    let prefix_end = pk_end.max(pkm_end);
+    if prefix_end > h.aux_block_size as usize {
+        return Err(Error::msg("avb: public key prefix beyond aux block"));
+    }
+    let mut aux = Vec::new();
+    aux.extend_from_slice(&image[aux_base..aux_base + prefix_end]);
+    let descs = h.descriptors(image)?;
+    let mut kept: u64 = 0;
+    for d in &descs {
+        match d.kind {
+            AvbDescriptorKind::Hash(_) | AvbDescriptorKind::Hashtree(_) => {}
+            _ => {
+                let end = d.offset + d.size;
+                if end > image.len() {
+                    return Err(Error::msg("avb: descriptor out of bounds"));
+                }
+                aux.extend_from_slice(&image[d.offset..end]);
+                kept += d.size as u64;
+            }
+        }
+    }
+    let mut nh = h.clone();
+    nh.auth_block_size = 0;
+    nh.aux_block_size = aux.len() as u64;
+    nh.hash_offset = 0;
+    nh.hash_size = 0;
+    nh.signature_offset = 0;
+    nh.signature_size = 0;
+    nh.descriptors_offset = prefix_end as u64;
+    nh.descriptors_size = kept;
+    if nh.public_key_metadata_offset as usize + nh.public_key_metadata_size as usize > prefix_end {
+        nh.public_key_metadata_size = 0;
+    }
+    let header = encode_vbmeta_header(&nh)?;
+    let new_total = header.len() + aux.len();
+    if new_total > image.len() {
+        return Err(Error::msg("avb: compacted vbmeta exceeds buffer"));
+    }
+    image[..header.len()].copy_from_slice(&header);
+    image[header.len()..new_total].copy_from_slice(&aux);
+    // Zero the remainder of the old vbmeta region (never touches data outside it, e.g. AVBf).
+    for b in &mut image[new_total..old_total] {
+        *b = 0;
+    }
+    Ok(new_total)
+}
+
+/// Build a minimal valid unsigned vbmeta image with one Hash descriptor per partition name.
+///
+/// Header: `flags` as given, `algorithm_type = 0` (unsigned), no auth block; aux block holds
+/// consecutive Hash descriptors (`image_size = 0x100000`, `sha256`, no salt/digest). Useful for
+/// simulated devices and tests that need a parseable vbmeta with chosen flags.
+pub fn synthetic_vbmeta(flags: u32, partition_names: &[&str]) -> Result<Vec<u8>> {
+    let mut aux: Vec<u8> = Vec::new();
+    for name in partition_names {
+        let nb = name.as_bytes();
+        if nb.len() > 256 {
+            return Err(Error::msg("avb: synthetic partition name too long"));
+        }
+        let fixed_body = 116usize; // image_size(8) + algorithm(32) + 4*u32 + reserved[60]
+        let body_len = fixed_body + nb.len();
+        let padded = (body_len + 7) & !7;
+        aux.extend_from_slice(&TAG_HASH.to_be_bytes());
+        aux.extend_from_slice(&(padded as u64).to_be_bytes());
+        aux.extend_from_slice(&0x10_0000u64.to_be_bytes()); // image_size
+        let mut alg = [0u8; 32];
+        alg[..6].copy_from_slice(b"sha256");
+        aux.extend_from_slice(&alg);
+        aux.extend_from_slice(&(nb.len() as u32).to_be_bytes());
+        aux.extend_from_slice(&0u32.to_be_bytes()); // salt_len
+        aux.extend_from_slice(&0u32.to_be_bytes()); // digest_len
+        aux.extend_from_slice(&0u32.to_be_bytes()); // flags
+        aux.extend_from_slice(&[0u8; 60]); // reserved
+        aux.extend_from_slice(nb);
+        aux.resize(aux.len() + (padded - body_len), 0);
+    }
+    let h = VbMetaHeader {
+        required_libavb_version_major: 1,
+        required_libavb_version_minor: 0,
+        auth_block_size: 0,
+        aux_block_size: aux.len() as u64,
+        algorithm_type: ALG_NONE,
+        hash_offset: 0,
+        hash_size: 0,
+        signature_offset: 0,
+        signature_size: 0,
+        public_key_offset: 0,
+        public_key_size: 0,
+        public_key_metadata_offset: 0,
+        public_key_metadata_size: 0,
+        descriptors_offset: 0,
+        descriptors_size: aux.len() as u64,
+        rollback_index: 0,
+        flags,
+        rollback_index_location: 0,
+        release_string: b"synthetic".to_vec(),
+    };
+    let mut out = encode_vbmeta_header(&h)?;
+    out.extend_from_slice(&aux);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -994,5 +1182,55 @@ mod tests {
             verify_vbmeta_signature(&unsigned).unwrap(),
             VbMetaSignatureStatus::Unsigned
         );
+    }
+
+    #[test]
+    fn disable_strip_and_synthetic_roundtrip() {
+        let (mut img, _) = sample_vbmeta(ALG_SHA256_RSA2048);
+        let old_total = img.len();
+        assert!(parse_header(&img).is_ok());
+        let patched = disable_verification(
+            &mut img,
+            FLAG_HASHTREE_DISABLED | FLAG_VERIFICATION_DISABLED,
+        )
+        .unwrap();
+        assert_eq!(patched, 3);
+        assert_eq!(parse_header(&img).unwrap().flags, 3);
+        assert!(verify_vbmeta_signature(&img).is_err());
+
+        // strip hash descriptors: auth block removed, descriptors dropped, header still parses
+        let res = strip_hash_descriptors_len(&mut img).unwrap();
+        assert!(res < old_total);
+        let h2 = parse_header(&img[..res]).unwrap();
+        assert_eq!(h2.auth_block_size, 0);
+        assert_eq!(h2.hash_size, 0);
+        assert_eq!(h2.signature_size, 0);
+        let ds = h2.descriptors(&img[..res]).unwrap();
+        assert!(ds.iter().all(|d| !matches!(
+            d.kind,
+            AvbDescriptorKind::Hash(_) | AvbDescriptorKind::Hashtree(_)
+        )));
+        // property / chain / cmdline / unknown remain
+        assert_eq!(ds.len(), 4);
+
+        // synthetic vbmeta with hash descriptors
+        let syn = synthetic_vbmeta(FLAG_VERIFICATION_DISABLED, &["boot_a", "system_a"]).unwrap();
+        let sh = parse_header(&syn).unwrap();
+        assert_eq!(sh.flags, FLAG_VERIFICATION_DISABLED);
+        assert_eq!(sh.required_libavb_version_major, 1);
+        let sds = sh.descriptors(&syn).unwrap();
+        assert_eq!(sds.len(), 2);
+        match &sds[0].kind {
+            AvbDescriptorKind::Hash(hd) => {
+                assert_eq!(hd.partition_name, b"boot_a");
+                assert_eq!(hd.hash_algorithm, "sha256");
+            }
+            _ => panic!("expected hash descriptor"),
+        }
+        // synthetic can be stripped (becomes empty aux) and re-parsed
+        let mut syn2 = syn.clone();
+        let n = strip_hash_descriptors_len(&mut syn2).unwrap();
+        let h3 = parse_header(&syn2[..n]).unwrap();
+        assert_eq!(h3.descriptors(&syn2[..n]).unwrap().len(), 0);
     }
 }

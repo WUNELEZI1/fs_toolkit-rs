@@ -9,7 +9,9 @@ pub mod dtb;
 pub use dtb as fdt;
 pub mod gpt;
 pub mod lz4diff;
+pub mod mtk;
 pub mod payload;
+pub mod probe;
 pub mod sparse;
 pub mod superimg;
 pub mod vboot;
@@ -26,16 +28,28 @@ pub use bootimg::{
 };
 pub use dtb::{DeviceTree, DtNode, DtProperty, OverlayFragment};
 pub use fs_toolkit_base::crc32::Crc32;
-pub use gpt::{GUID_EFI, GUID_LINUX_FS, GptEntry, GptTable};
+pub use gpt::{
+    GUID_EFI, GUID_LINUX_FS, GptCrcReport, GptEntry, GptTable, GptValidation, ScatterFile,
+    ScatterGeneral, ScatterLayout, ScatterPartition, scatter,
+};
+pub use mtk::{
+    DaHeader, DaRegion, ImgInfo, LkHeaderInfo, LkMatch, LkPatchResult, LkRule, LkRuleOutcome,
+    LockState, PlainMarker, PreloaderFingerprint, PreloaderInfo, PreloaderSection, ProInfo,
+    ProInfoBlock, SecCfgImage, SecCfgInfo, SecCfgPlain, SecCfgV3, SecCfgV3Header, SecCfgV4,
+    SejDecryptor,
+};
 pub use payload::{
     Extent as PayloadExtent, InstallOp as PayloadInstallOp, Manifest as PayloadManifest,
     PartitionUpdate as PayloadPartition, Payload,
 };
+pub use probe::{ImageCheck, ImageKind, ImageProbe, check_header, probe};
 pub use sparse::{SPARSE_MAGIC, SparseChunk, SparseError, SparseImage};
 pub use superimg::{
-    LP_ATTR_READONLY, LP_ATTR_SLOT_SUFFIXED, LP_HEADER_MAGIC, LpBlockDeviceSpec, LpExtent,
-    LpGroupSpec, LpMetadataSpec, LpPartition, LpPartitionSpec, LpPlaced, LpTranslator, build_super,
-    build_super_with_data,
+    LP_ATTR_READONLY, LP_ATTR_SLOT_SUFFIXED, LP_HEADER_MAGIC, LP_ZERO_TARGET_SENTINEL,
+    LpBlockDevice, LpBlockDeviceSpec, LpExtent, LpGeometry, LpGroup, LpGroupSpec, LpHeaderInfo,
+    LpImage, LpMetadataExtent, LpMetadataSpec, LpPartition, LpPartitionSpec, LpPlaced, LpSegment,
+    LpTranslator, SuperMetadata, build_super, build_super_with_data, pack_partition, parse,
+    resolve_slot_name, unpack_partition,
 };
 pub use vboot::{
     PART_NAMES as VENDOR_BOOT_PART_NAMES, RamdiskEntry, RamdiskType, VendorBootHeader,

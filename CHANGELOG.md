@@ -8,6 +8,15 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
+- Image pre-flight: `image::probe` (`ImageProbe { kind, header_error, detail }`) covering sparse / boot / gpt / ext4 / erofs / f2fs / raw; `FsCollection::detect_checked` now reuses it.
+- GPT: stored/calculated CRC32 fields in `GptValidation` (`GptCrcReport`), `gpt::scatter` generating MTK SP Flash Tool `ScatterFile` / `ScatterLayout` with preloader and physical/logical layout.
+- super/LP: complete `SuperMetadata` parse (geometry, header, partitions with group index, extents with target type/source, groups, block devices), `LpTranslator` zero-extent support, `LpImage<R: RandomRead>`, `unpack_partition` / `pack_partition` (bounds → `ErrorKind::Length`), `resolve_slot_name` for GPT/LP A/B slots.
+- AVB: public `required_libavb_version_major`, `disable_verification`, `strip_hash_descriptors`, `synthetic_vbmeta`.
+- New `image::mtk`: `proinfo` (magic table + separate heuristic scan), `seccfg` V3 header/plaintext scoring/`SejDecryptor` + V4 parse/header build/digest signing callback, `lk` header chain + generic `LkRule` patcher, `preloader` metadata + SHA-256, `da` AllInOne/legacy header + region tables.
+- Filesystems: `fs::ext4::format_empty` / `format_empty_to` (37-block `e2fsck 1.47`-clean mountable empty ext4 prefix), `CallbackReader` in `fs-toolkit-base`, public `Ext4Superblock` / `InodeInfo` / `ExtentInfo` / `RawDirEntry` and inode/extent/logical-block/directory APIs, `ext4` support in `FsCollection::format_fs_image`, malformed-input tests for ext4/f2fs/erofs.
+- Crypto: unified `FscryptPolicy` (`parse_policy`, inline/external xattr helpers), HKDF-SHA512 fscrypt v2 KDF, in-house AES-256-GCM and PKCS#1 unwrap, AES-256-CBC-CTS (CBC-CS3) filename cipher, AES-256-XTS helpers, `fscrypt_io` (`select_master_key` / IVs / content+fname decrypt), metadata key-dir triage, `fstab` triage, `inspect_userdata` layout probe.
+- `FsCollection`: byte-boundary methods `probe`, `verify_gpt`, `gpt_scatter`, `super_parse`/`super_unpack`/`super_pack`, `avb_parse`/`avb_disable_verification`/`avb_strip_descriptors`/`avb_synthetic`, `parse_fscrypt_policy`/`fscrypt_dispatch`, `inspect_userdata`, `mtk_*` parsers.
+- CLI `fstool`: `vbmeta info|disable`, `super unpack|pack`, `seccfg info`, `lk info`, `proinfo info`, `preloader info`, `da info`; `ext4 format` now uses the streaming format prefix. New `examples/fsshell_tour.rs` end-to-end flow.
 - `image::avb` / `image::vbmeta`: AVB0 header validation (auth/aux block + sub-range bounds), descriptors (hash/hashtree/property/kernel_cmdline/chain_partition), AVBf footer, in-place `patch_flags`, AVB RSA public key parsing and SHA-256/512 PKCS#1 v1.5 verify/re-sign via `crypto::rsa`.
 - `archive::cpio::CpioEditor`: safe editing API (path normalization, duplicate/conflict checks, idempotent text edits) and fidelity-preserving rewrite (inode preservation, hard-link data dedup).
 - `image::bootimg::pack_from_parts` explicit in-memory packing (`BootParts` / `PackOptions`), `ramdisk_cpio_bytes`, init_boot v4 support.
