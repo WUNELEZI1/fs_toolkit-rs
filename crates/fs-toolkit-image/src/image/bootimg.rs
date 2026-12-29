@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use fs_toolkit_base::error::{Error, Result};
 use fs_toolkit_base::io::RandomRead;
 
+pub use super::boot_os::{compose_boot_os_version, encode_os_patch_level, encode_os_version};
+
 const BOOT_MAGIC: &[u8; 8] = b"ANDROID!";
 const BOOT_NAME_SIZE: usize = 16;
 const BOOT_ARGS_SIZE: usize = 512;

@@ -1,189 +1,50 @@
-//! Minimal LZ4 codec for the `sendrecv_v2` compression path.
+//! Streaming LZ4 frame encoder/decoder (LZ4 frame format, magic `0x184D2204`).
 //!
-//! ADB negotiates compression through the `SyncFlag` bits of the v2 setup packet,
-//! and carries **one LZ4 frame per file** (streamed, not one frame per block).
-//! That is exactly what AOSP produces with `LZ4F_compressBegin` and consumes with
-//! `LZ4F_decompress`, so the wire format has to be a real frame, not bare blocks.
-//!
-//! This is a trimmed, streaming rewrite of `fs_toolkit-rs/src/compress/lz4.rs`
-//! and `xxhash.rs` (same author). The encoder emits independent 64 KiB blocks,
-//! which every LZ4F decoder accepts; the decoder additionally understands linked
-//! blocks, because AOSP's encoder uses the default (linked) mode.
+//! Used by ADB `sendrecv_v2` (one frame per file) and boot ramdisk repacking. The encoder
+//! emits independent 64 KiB blocks, which every LZ4F decoder accepts; the decoder also
+//! understands linked blocks (AOSP's default encoder mode), verifies header/block/content
+//! XXH32 checksums when present, and bounds each decoded block against its declared size.
 
-use fs_toolkit_base::error::{Error, Result};
+use fs_toolkit_base::error::{Error, ErrorKind, Result};
 
-/// Maximum uncompressed payload of one LZ4 frame block (BD = 0x40).
+pub use super::lz4::compress_block;
+use super::xxhash::{Xxh32, xxh32 as xxhash32};
+
+/// Maximum uncompressed payload of the default 64 KiB block (BD = 0x40).
 pub const BLOCK_SIZE: usize = 64 * 1024;
-
-/// Longest match a single sequence may encode.
-const MAX_MATCH_PER_SEQ: usize = 0xFFFF + 15;
-/// The last 5 bytes of a block must stay literals.
-const MIN_END_LITERALS: usize = 5;
-/// Matches may not start within the last 12 bytes of a block.
-const MFAST_LIMIT: usize = 12;
-const HASH_LOG: u32 = 14;
-const HASH_SIZE: usize = 1 << HASH_LOG;
-const HASH_SEED: u32 = 0x9E37_79B1;
-
-const P1: u32 = 0x9E37_79B1;
-const P2: u32 = 0x85EB_CA77;
-const P3: u32 = 0xC2B2_AE3D;
-const P4: u32 = 0x27D4_EB2F;
-const P5: u32 = 0x1656_67B1;
-
+/// LZ4 linked-block history window (distance limit).
+const HISTORY_SIZE: usize = BLOCK_SIZE;
+/// Largest block size any BD field can declare (4 MiB).
+const MAX_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 const FRAME_MAGIC: u32 = 0x184D_2204;
 
-/// XXH32 with seed 0, used only for the two-byte frame header checksum.
+/// XXH32 with seed 0, used for the frame header/block/content checksums.
 pub fn xxh32(data: &[u8]) -> u32 {
-    let len = data.len();
-    let mut p = 0usize;
-    let mut h = if len >= 16 {
-        let mut v1 = P1.wrapping_add(P2);
-        let mut v2 = P2;
-        let mut v3 = 0u32;
-        let mut v4 = 0u32.wrapping_sub(P1);
-        while p + 16 <= len {
-            v1 = round32(v1, u32::from_le_bytes(data[p..p + 4].try_into().unwrap()));
-            v2 = round32(
-                v2,
-                u32::from_le_bytes(data[p + 4..p + 8].try_into().unwrap()),
-            );
-            v3 = round32(
-                v3,
-                u32::from_le_bytes(data[p + 8..p + 12].try_into().unwrap()),
-            );
-            v4 = round32(
-                v4,
-                u32::from_le_bytes(data[p + 12..p + 16].try_into().unwrap()),
-            );
-            p += 16;
-        }
-        v1.rotate_left(1)
-            .wrapping_add(v2.rotate_left(7))
-            .wrapping_add(v3.rotate_left(12))
-            .wrapping_add(v4.rotate_left(18))
-    } else {
-        P5
-    };
-    h = h.wrapping_add(len as u32);
-    while p + 4 <= len {
-        h = h.wrapping_add(u32::from_le_bytes(data[p..p + 4].try_into().unwrap()).wrapping_mul(P3));
-        h = h.rotate_left(17).wrapping_mul(P4);
-        p += 4;
-    }
-    while p < len {
-        h = h.wrapping_add((data[p] as u32).wrapping_mul(P5));
-        h = h.rotate_left(11).wrapping_mul(P1);
-        p += 1;
-    }
-    h ^= h >> 15;
-    h = h.wrapping_mul(P2);
-    h ^= h >> 13;
-    h = h.wrapping_mul(P3);
-    h ^= h >> 16;
-    h
+    xxhash32(data)
 }
 
-#[inline]
-fn round32(acc: u32, input: u32) -> u32 {
-    acc.wrapping_add(input.wrapping_mul(P2))
-        .rotate_left(13)
-        .wrapping_mul(P1)
-}
-
-#[inline]
-fn hash4(d: &[u8], base: usize) -> usize {
-    let v = u32::from_le_bytes(d[base..base + 4].try_into().unwrap());
-    (v.wrapping_mul(HASH_SEED) >> (32 - HASH_LOG)) as usize
-}
-
-/// Append one LZ4 sequence: token, literals, then an optional match.
-fn push_seq(out: &mut Vec<u8>, lit: &[u8], offset: u16, mlen: usize) {
-    let llt = lit.len().min(15) as u8;
-    let mlt = if mlen == 0 {
-        0u8
-    } else {
-        ((mlen - 4).min(15) as u8) & 0x0F
-    };
-    out.push((llt << 4) | mlt);
-    if lit.len() >= 15 {
-        let mut rem = lit.len() - 15;
-        loop {
-            let b = rem.min(0xFF) as u8;
-            out.push(b);
-            if b != 0xFF {
-                break;
-            }
-            rem -= 0xFF;
-        }
+fn block_max_from_bd(bd: u8) -> Result<usize> {
+    if bd & 0x8F != 0 {
+        return Err(Error::kind(
+            format!("LZ4 frame: invalid BD reserved bits 0x{bd:02X}"),
+            ErrorKind::BadMagic,
+        ));
     }
-    out.extend_from_slice(lit);
-    if mlen > 0 {
-        out.extend_from_slice(&offset.to_le_bytes());
-        let mut rem = mlen - 4 - (mlt as usize & 0x0F);
-        while rem >= 0xFF {
-            out.push(0xFF);
-            rem -= 0xFF;
-        }
-        if mlt & 0x0F == 15 {
-            out.push(rem as u8);
-        } else {
-            debug_assert_eq!(rem, 0);
-        }
+    match bd >> 4 {
+        4 => Ok(BLOCK_SIZE),
+        5 => Ok(256 * 1024),
+        6 => Ok(1024 * 1024),
+        7 => Ok(MAX_BLOCK_SIZE),
+        v => Err(Error::kind(
+            format!("LZ4 frame: invalid BD block size code {v}"),
+            ErrorKind::BadMagic,
+        )),
     }
 }
 
-/// Compress one block. Returns bare LZ4 block bytes (no length prefix).
-pub fn compress_block(src: &[u8]) -> Vec<u8> {
-    let n = src.len();
-    if n < MFAST_LIMIT + MIN_END_LITERALS {
-        let mut out = Vec::with_capacity(n + 8);
-        push_seq(&mut out, src, 0, 0);
-        return out;
-    }
-    let match_end_limit = n - MFAST_LIMIT;
-    let lit_tail_start = n - MIN_END_LITERALS.min(n);
-
-    let mut out = Vec::with_capacity(n + n / 255 + 16);
-    let mut table = vec![u32::MAX; HASH_SIZE];
-    let mut pos = 0usize;
-    let mut lit_start = 0usize;
-
-    while pos < match_end_limit && pos + 4 <= lit_tail_start {
-        let h = hash4(src, pos);
-        let cand = table[h] as usize;
-        table[h] = pos as u32;
-        if cand != u32::MAX as usize {
-            let back = pos - cand;
-            if back <= 0xFFFF && cand + 4 <= n && src[cand..cand + 4] == src[pos..pos + 4] {
-                let mut mlen = 4usize;
-                let max = match_end_limit - pos;
-                while mlen < max && src[cand + mlen] == src[pos + mlen] {
-                    mlen += 1;
-                }
-                let mlen = mlen.min(MAX_MATCH_PER_SEQ);
-                push_seq(&mut out, &src[lit_start..pos], back as u16, mlen);
-                let next = pos + mlen;
-                pos = next;
-                lit_start = next;
-                if pos >= lit_tail_start {
-                    break;
-                }
-                continue;
-            }
-        }
-        pos += 1;
-    }
-    push_seq(&mut out, &src[lit_start..], 0, 0);
-    out
-}
-
-/// Decompress one bare block into `out`, whose existing content is the history
-/// window and therefore a legal match source (linked-block mode).
+/// Decompress one bare block into `out`; existing content is the linked-block history window.
 ///
-/// `limit` caps the total output length. A hostile peer controls both the match
-/// lengths and the repeat counts, so without a cap a few hundred bytes can expand
-/// into gigabytes (a classic decompression bomb).
+/// `limit` caps the total `out` length so a tiny hostile block cannot expand without bound.
 fn decode_block_into(src: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<()> {
     let mut ip = 0usize;
     loop {
@@ -212,7 +73,7 @@ fn decode_block_into(src: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<()> 
         if lit_end > src.len() {
             return Err(Error::msg("LZ4: literals run past block end"));
         }
-        if out.len() + lit > limit {
+        if out.len().saturating_add(lit) > limit {
             return Err(Error::msg("LZ4: block expands past its declared size"));
         }
         out.extend_from_slice(&src[ip..lit_end]);
@@ -236,13 +97,15 @@ fn decode_block_into(src: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<()> 
                     .get(ip)
                     .ok_or_else(|| Error::msg("LZ4: match length escapes block"))?;
                 ip += 1;
-                mlen += b as usize;
+                mlen = mlen
+                    .checked_add(b as usize)
+                    .ok_or_else(|| Error::msg("LZ4: match length overflow"))?;
                 if b != 0xFF {
                     break;
                 }
             }
         }
-        if out.len() + mlen > limit {
+        if out.len().saturating_add(mlen) > limit {
             return Err(Error::msg("LZ4: block expands past its declared size"));
         }
         // Block copy instead of byte-at-a-time: matches inside the window can overlap
@@ -264,10 +127,11 @@ fn decode_block_into(src: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<()> 
     Ok(())
 }
 
-/// Streaming LZ4 frame encoder: header, then independent 64 KiB blocks.
+/// Streaming LZ4 frame encoder: 7-byte header, then independent 64 KiB blocks, then end mark.
 pub struct FrameEncoder {
     header: [u8; 7],
     pending: Vec<u8>,
+    finished: bool,
 }
 
 impl Default for FrameEncoder {
@@ -278,8 +142,8 @@ impl Default for FrameEncoder {
 
 impl FrameEncoder {
     pub fn new() -> Self {
-        // FLG = 0x60: version 01, block-independent, no block/content checksum,
-        // no content size, no dict id. BD = 0x40: 64 KiB max block.
+        // FLG = 0x60: version 01, block-independent, no checksums, no content size, no dict id.
+        // BD = 0x40: 64 KiB max block.
         let (flg, bd) = (0x60u8, 0x40u8);
         let hc = ((xxh32(&[flg, bd]) >> 8) & 0xFF) as u8;
         let mut header = [0u8; 7];
@@ -290,6 +154,7 @@ impl FrameEncoder {
         Self {
             header,
             pending: Vec::with_capacity(BLOCK_SIZE),
+            finished: false,
         }
     }
 
@@ -297,8 +162,11 @@ impl FrameEncoder {
         &self.header
     }
 
-    /// Feed plaintext; completed blocks are appended to `out` as frame bytes.
+    /// Feed plaintext; completed 64 KiB blocks are appended to `out` as frame bytes.
     pub fn push(&mut self, mut data: &[u8], out: &mut Vec<u8>) {
+        if self.finished {
+            return;
+        }
         while !data.is_empty() {
             let take = (BLOCK_SIZE - self.pending.len()).min(data.len());
             self.pending.extend_from_slice(&data[..take]);
@@ -310,13 +178,17 @@ impl FrameEncoder {
         }
     }
 
-    /// Flush the tail block and the frame end mark.
+    /// Flush the tail block and the frame end mark (idempotent).
     pub fn finish(&mut self, out: &mut Vec<u8>) {
+        if self.finished {
+            return;
+        }
         if !self.pending.is_empty() {
             emit_block(&self.pending, out);
             self.pending.clear();
         }
         out.extend_from_slice(&0u32.to_le_bytes());
+        self.finished = true;
     }
 }
 
@@ -331,12 +203,22 @@ fn emit_block(chunk: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// Streaming LZ4 frame decoder that accepts both independent and linked blocks.
+/// Streaming LZ4 frame decoder accepting independent and linked blocks.
+///
+/// Frame header (version, reserved bits, BD block size, header checksum), optional block
+/// checksums, optional content size and content checksum are validated. Use
+/// [`FrameDecoder::with_max_output`] to cap the total decoded bytes of one frame.
 pub struct FrameDecoder {
     buf: Vec<u8>,
     history: Vec<u8>,
     header_done: bool,
+    block_max_size: usize,
     block_checksum: bool,
+    content_checksum: bool,
+    content_size: Option<u64>,
+    content_hasher: Xxh32,
+    total_out: u64,
+    max_output: usize,
     finished: bool,
 }
 
@@ -350,11 +232,33 @@ impl FrameDecoder {
     pub fn new() -> Self {
         Self {
             buf: Vec::new(),
-            history: Vec::with_capacity(BLOCK_SIZE),
+            history: Vec::with_capacity(HISTORY_SIZE),
             header_done: false,
+            block_max_size: BLOCK_SIZE,
             block_checksum: false,
+            content_checksum: false,
+            content_size: None,
+            content_hasher: Xxh32::new(),
+            total_out: 0,
+            max_output: usize::MAX,
             finished: false,
         }
+    }
+
+    /// Limit the total plaintext bytes produced by this frame (decompression-bomb guard).
+    pub fn with_max_output(mut self, max_output: usize) -> Self {
+        self.max_output = max_output;
+        self
+    }
+
+    /// Update the per-frame output limit after construction.
+    pub fn set_max_output(&mut self, max_output: usize) {
+        self.max_output = max_output;
+    }
+
+    /// Total decoded bytes of the current frame so far.
+    pub fn total_output(&self) -> u64 {
+        self.total_out
     }
 
     pub fn is_finished(&self) -> bool {
@@ -374,28 +278,86 @@ impl FrameDecoder {
             if self.finished || self.buf.len() < 4 {
                 break;
             }
-            let raw = u32::from_le_bytes(self.buf[..4].try_into().unwrap());
+            let raw = u32::from_le_bytes(self.buf[..4].try_into().expect("len=4"));
             let size = (raw & 0x7FFF_FFFF) as usize;
             if size == 0 {
+                let need = 4 + if self.content_checksum { 4 } else { 0 };
+                if self.buf.len() < need {
+                    break;
+                }
                 self.buf.drain(..4);
+                if self.content_checksum {
+                    let stored = u32::from_le_bytes(self.buf[..4].try_into().expect("len=4"));
+                    self.buf.drain(..4);
+                    let calc = self.content_hasher.digest();
+                    if stored != calc {
+                        return Err(Error::kind(
+                            format!(
+                                "LZ4 frame: content checksum mismatch (stored 0x{stored:08X}, calculated 0x{calc:08X})"
+                            ),
+                            ErrorKind::Crc,
+                        ));
+                    }
+                }
+                if let Some(expected) = self.content_size
+                    && expected != self.total_out
+                {
+                    return Err(Error::kind(
+                        format!(
+                            "LZ4 frame: content size mismatch (declared {expected}, decoded {})",
+                            self.total_out
+                        ),
+                        ErrorKind::Length,
+                    ));
+                }
                 self.finished = true;
                 break;
+            }
+            if size > self.block_max_size {
+                return Err(Error::kind(
+                    format!(
+                        "LZ4 frame: block size {size} exceeds declared maximum {}",
+                        self.block_max_size
+                    ),
+                    ErrorKind::Length,
+                ));
             }
             let need = 4 + size + if self.block_checksum { 4 } else { 0 };
             if self.buf.len() < need {
                 break;
             }
+            if self.block_checksum {
+                let stored =
+                    u32::from_le_bytes(self.buf[4 + size..4 + size + 4].try_into().expect("len=4"));
+                let calc = xxh32(&self.buf[4..4 + size]);
+                if stored != calc {
+                    return Err(Error::kind(
+                        format!(
+                            "LZ4 frame: block checksum mismatch (stored 0x{stored:08X}, calculated 0x{calc:08X})"
+                        ),
+                        ErrorKind::Crc,
+                    ));
+                }
+            }
             let block = self.buf[4..4 + size].to_vec();
             self.buf.drain(..need);
             if raw & 0x8000_0000 != 0 {
+                self.ensure_output(block.len())?;
                 out.extend_from_slice(&block);
+                self.content_hasher.update(&block);
+                self.total_out += block.len() as u64;
                 self.remember(&block);
             } else {
-                let mut combined = Vec::with_capacity(self.history.len() + BLOCK_SIZE + size);
+                let base = self.history.len();
+                let mut combined = Vec::with_capacity(base + self.block_max_size);
                 combined.extend_from_slice(&self.history);
-                decode_block_into(&block, &mut combined, self.history.len() + BLOCK_SIZE)?;
-                out.extend_from_slice(&combined[self.history.len()..]);
-                let keep = combined.len().saturating_sub(BLOCK_SIZE);
+                decode_block_into(&block, &mut combined, base + self.block_max_size)?;
+                let decoded_len = combined.len() - base;
+                self.ensure_output(decoded_len)?;
+                out.extend_from_slice(&combined[base..]);
+                self.content_hasher.update(&combined[base..]);
+                self.total_out += decoded_len as u64;
+                let keep = combined.len().saturating_sub(HISTORY_SIZE);
                 self.history.clear();
                 self.history.extend_from_slice(&combined[keep..]);
             }
@@ -403,272 +365,96 @@ impl FrameDecoder {
         Ok(())
     }
 
+    fn ensure_output(&self, add: usize) -> Result<()> {
+        let new_total = self
+            .total_out
+            .checked_add(add as u64)
+            .ok_or_else(|| Error::kind("LZ4 frame: output size overflow", ErrorKind::Length))?;
+        if new_total > self.max_output as u64 {
+            return Err(Error::kind(
+                format!("LZ4 frame: output exceeds limit {} bytes", self.max_output),
+                ErrorKind::Length,
+            ));
+        }
+        if let Some(expected) = self.content_size
+            && new_total > expected
+        {
+            return Err(Error::kind(
+                format!("LZ4 frame: decoded output exceeds declared content size {expected}"),
+                ErrorKind::Length,
+            ));
+        }
+        Ok(())
+    }
+
     fn remember(&mut self, block: &[u8]) {
-        let keep = block.len().min(BLOCK_SIZE);
+        let keep = block.len().min(HISTORY_SIZE);
         self.history.clear();
         self.history.extend_from_slice(&block[block.len() - keep..]);
     }
 
-    /// Returns true once the full frame header has been consumed.
+    /// Returns true once the full frame header has been consumed and validated.
     fn parse_header(&mut self) -> Result<bool> {
         if self.buf.len() < 7 {
             return Ok(false);
         }
-        let magic = u32::from_le_bytes(self.buf[..4].try_into().unwrap());
+        let magic = u32::from_le_bytes(self.buf[..4].try_into().expect("len=4"));
         if magic != FRAME_MAGIC {
-            return Err(Error::msg(format!("LZ4 frame: bad magic 0x{magic:08X}")));
+            return Err(Error::kind(
+                format!("LZ4 frame: bad magic 0x{magic:08X}"),
+                ErrorKind::BadMagic,
+            ));
         }
         let flg = self.buf[4];
-        let mut hdr = 7usize;
-        if flg & 0x08 != 0 {
-            hdr += 8; // content size present
+        let bd = self.buf[5];
+        if flg >> 6 != 0b01 {
+            return Err(Error::kind(
+                format!("LZ4 frame: unsupported version bits 0x{flg:02X}"),
+                ErrorKind::BadMagic,
+            ));
+        }
+        if flg & 0x02 != 0 {
+            return Err(Error::kind(
+                "LZ4 frame: reserved FLG bit set",
+                ErrorKind::BadMagic,
+            ));
         }
         if flg & 0x01 != 0 {
-            hdr += 4; // dictionary id present
+            return Err(Error::kind(
+                "LZ4 frame: dictionary-id frames are not supported",
+                ErrorKind::Unsupported,
+            ));
         }
-        if self.buf.len() < hdr {
+        let header_len = 7 + if flg & 0x08 != 0 { 8 } else { 0 };
+        if self.buf.len() < header_len {
             return Ok(false);
         }
+        let stored_hc = self.buf[header_len - 1];
+        let calc_hc = ((xxh32(&self.buf[4..header_len - 1]) >> 8) & 0xFF) as u8;
+        if stored_hc != calc_hc {
+            return Err(Error::kind(
+                format!(
+                    "LZ4 frame: header checksum mismatch (stored 0x{stored_hc:02X}, calculated 0x{calc_hc:02X})"
+                ),
+                ErrorKind::Crc,
+            ));
+        }
+        self.block_max_size = block_max_from_bd(bd)?;
         self.block_checksum = flg & 0x10 != 0;
-        self.buf.drain(..hdr);
+        self.content_checksum = flg & 0x04 != 0;
+        self.content_size = if flg & 0x08 != 0 {
+            Some(u64::from_le_bytes(
+                self.buf[6..14].try_into().expect("len=8"),
+            ))
+        } else {
+            None
+        };
+        self.buf.drain(..header_len);
         self.header_done = true;
         Ok(true)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn roundtrip(data: &[u8]) {
-        let mut enc = FrameEncoder::new();
-        let mut wire = Vec::new();
-        wire.extend_from_slice(enc.header());
-        enc.push(data, &mut wire);
-        enc.finish(&mut wire);
-
-        let mut dec = FrameDecoder::new();
-        let mut got = Vec::new();
-        dec.push(&wire, &mut got).unwrap();
-        assert!(dec.is_finished(), "frame end mark missing");
-        assert_eq!(got, data, "roundtrip mismatch (len {})", data.len());
-    }
-
-    #[test]
-    fn empty_payload() {
-        roundtrip(b"");
-    }
-
-    #[test]
-    fn tiny_payload() {
-        roundtrip(b"hello");
-    }
-
-    #[test]
-    fn repetitive_payload_compresses() {
-        let data = vec![b'a'; 200 * 1024];
-        let mut enc = FrameEncoder::new();
-        let mut wire = Vec::new();
-        enc.push(&data, &mut wire);
-        enc.finish(&mut wire);
-        assert!(wire.len() < data.len() / 10, "LZ4 should shrink runs");
-        roundtrip(&data);
-    }
-
-    #[test]
-    fn block_boundaries() {
-        for len in [
-            BLOCK_SIZE - 1,
-            BLOCK_SIZE,
-            BLOCK_SIZE + 1,
-            BLOCK_SIZE * 2,
-            BLOCK_SIZE * 2 + 7,
-        ] {
-            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
-            roundtrip(&data);
-        }
-    }
-
-    #[test]
-    fn random_payload() {
-        let mut state = 0x1234_5678u32;
-        let data: Vec<u8> = (0..(300 * 1024))
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                (state & 0xFF) as u8
-            })
-            .collect();
-        roundtrip(&data);
-    }
-
-    #[test]
-    fn decodes_linked_blocks() {
-        // Frame with two blocks where the second one references data from the first:
-        // block 1 = 8 bytes of 'A'; block 2 = one sequence, offset 8, match length 8,
-        // so it must read from the previous block's tail.
-        let mut wire = Vec::new();
-        wire.extend_from_slice(&FRAME_MAGIC.to_le_bytes());
-        wire.push(0x40); // version 01, linked blocks (bit5 = 0)
-        wire.push(0x40);
-        wire.push(((xxh32(&[0x40, 0x40]) >> 8) & 0xFF) as u8);
-
-        let first = compress_block(&[b'A'; 8]);
-        wire.extend_from_slice(&(first.len() as u32).to_le_bytes());
-        wire.extend_from_slice(&first);
-
-        // token 0x04 -> no literals, match length 4 + 4 = 8, offset 8 (first block's tail)
-        let second = [0x04u8, 0x08, 0x00];
-        wire.extend_from_slice(&(second.len() as u32).to_le_bytes());
-        wire.extend_from_slice(&second);
-        wire.extend_from_slice(&0u32.to_le_bytes());
-
-        let mut dec = FrameDecoder::new();
-        let mut got = Vec::new();
-        dec.push(&wire, &mut got).unwrap();
-        assert_eq!(got, [b'A'; 16]);
-    }
-
-    #[test]
-    fn xxh32_known_vectors() {
-        assert_eq!(xxh32(b""), 0x02CC_5D05);
-        assert_eq!(xxh32(b"a"), 0x550D_7456);
-        assert_eq!(xxh32(b"abc"), 0x32D1_53FF);
-    }
-
-    /// Interop hook, run manually:
-    ///   cargo test --target x86_64-unknown-linux-gnu interop_export -- --ignored
-    /// then verify `/tmp/adbrs_lz4_frame.bin` with an independent LZ4 decoder.
-    #[test]
-    #[ignore]
-    fn interop_export() {
-        let mut data = Vec::new();
-        for i in 0..200_000u32 {
-            data.push((i % 251) as u8);
-        }
-        data.extend_from_slice(&vec![b'Z'; 150_000]);
-        let mut state = 0xDEAD_BEEFu32;
-        for _ in 0..150_000 {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            data.push((state & 0xFF) as u8);
-        }
-
-        let mut enc = FrameEncoder::new();
-        let mut wire = Vec::new();
-        wire.extend_from_slice(enc.header());
-        enc.push(&data, &mut wire);
-        enc.finish(&mut wire);
-        std::fs::write("/tmp/adbrs_lz4_frame.bin", &wire).unwrap();
-        std::fs::write("/tmp/adbrs_lz4_plain.bin", &data).unwrap();
-    }
-
-    /// Decode a frame produced by an independent encoder (see the Python check).
-    #[test]
-    #[ignore]
-    fn interop_import() {
-        let wire = std::fs::read("/tmp/adbrs_lz4_py.lz4").unwrap();
-        let plain = std::fs::read("/tmp/adbrs_lz4_plain.bin").unwrap();
-        let mut dec = FrameDecoder::new();
-        let mut got = Vec::new();
-        dec.push(&wire, &mut got).unwrap();
-        assert!(dec.is_finished());
-        assert_eq!(got, plain);
-    }
-    /// Throughput probe: `cargo test --release bench_throughput -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn bench_throughput() {
-        use std::time::Instant;
-
-        let mut data = Vec::with_capacity(16 << 20);
-        let mut state = 0x1234_5678u32;
-        while data.len() < (16 << 20) {
-            // Mix of compressible runs and pseudo-random bytes, closer to real payloads.
-            data.extend_from_slice(&vec![b'K'; 96 * 1024]);
-            for _ in 0..(32 * 1024) {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                data.push((state & 0xFF) as u8);
-            }
-        }
-        let mb = data.len() as f64 / (1024.0 * 1024.0);
-
-        let t = Instant::now();
-        let mut enc = FrameEncoder::new();
-        let mut wire = Vec::new();
-        wire.extend_from_slice(enc.header());
-        enc.push(&data, &mut wire);
-        enc.finish(&mut wire);
-        let ct = t.elapsed();
-
-        let t = Instant::now();
-        let mut dec = FrameDecoder::new();
-        let mut out = Vec::new();
-        dec.push(&wire, &mut out).unwrap();
-        let dt = t.elapsed();
-
-        assert_eq!(out, data);
-        println!(
-            "compress   {:>6.1} MB/s | decompress {:>6.1} MB/s | ratio {:.2}x | {:.1} MiB -> {:.1} MiB",
-            mb / ct.as_secs_f64(),
-            mb / dt.as_secs_f64(),
-            data.len() as f64 / wire.len() as f64,
-            mb,
-            wire.len() as f64 / (1024.0 * 1024.0)
-        );
-    }
-    /// A tiny block that claims a gigantic match must be rejected, not expanded.
-    #[test]
-    fn decompression_bomb_is_rejected() {
-        let mut wire = Vec::new();
-        wire.extend_from_slice(&FRAME_MAGIC.to_le_bytes());
-        wire.push(0x60);
-        wire.push(0x40);
-        wire.push(((xxh32(&[0x60, 0x40]) >> 8) & 0xFF) as u8);
-
-        // token 0x1F: one literal, match length 15 (extended), offset 1.
-        let mut block = vec![0x1Fu8, b'A', 0x01, 0x00];
-        block.extend(std::iter::repeat_n(0xFF, 4000));
-        wire.extend_from_slice(&(block.len() as u32).to_le_bytes());
-        wire.extend_from_slice(&block);
-
-        let mut dec = FrameDecoder::new();
-        let mut out = Vec::new();
-        assert!(dec.push(&wire, &mut out).is_err(), "bomb must be rejected");
-        assert!(
-            out.len() <= BLOCK_SIZE,
-            "no over-allocation before rejection"
-        );
-    }
-
-    /// Arbitrary block bodies behind a valid header must never panic.
-    #[test]
-    fn hostile_bodies_do_not_panic() {
-        let mut state = 0x1357_9BDFu32;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state
-        };
-        for _ in 0..400 {
-            let mut wire = Vec::new();
-            wire.extend_from_slice(&FRAME_MAGIC.to_le_bytes());
-            wire.push(0x60);
-            wire.push(0x40);
-            wire.push(((xxh32(&[0x60, 0x40]) >> 8) & 0xFF) as u8);
-            let len = (next() % 128) as usize;
-            wire.extend_from_slice(&(len as u32).to_le_bytes());
-            for _ in 0..len {
-                wire.push((next() & 0xFF) as u8);
-            }
-            let mut dec = FrameDecoder::new();
-            let mut out = Vec::new();
-            let _ = dec.push(&wire, &mut out);
-        }
-    }
-}
+#[path = "lz4_stream_tests.rs"]
+mod tests;

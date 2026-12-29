@@ -10,6 +10,7 @@ pub mod lk;
 pub mod preloader;
 pub mod proinfo;
 pub mod seccfg;
+mod seccfg_plain_ops;
 
 pub use da::{DaHeader, DaRegion, parse_da_header, parse_da_regions};
 pub use lk::{

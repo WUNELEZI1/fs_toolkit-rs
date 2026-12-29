@@ -12,7 +12,7 @@
 //! - Android:      96E22DE6-B1BE-4F7D-A47D-6D6C6E1B4F4E (example; use the vendor value in practice)
 
 use fs_toolkit_base::crc32::Crc32;
-use fs_toolkit_base::error::{Error, Result};
+use fs_toolkit_base::error::{Error, ErrorKind, Result};
 
 pub const GPT_MAGIC: &[u8; 8] = b"EFI PART";
 pub const SECTOR_SIZE: u64 = 512;
@@ -50,7 +50,16 @@ impl GptEntry {
 /// A GPT table (logical offsets are in bytes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GptTable {
+    /// Logical sector size inferred from the header location (512 or 4096).
     pub sector_size: u64,
+    /// Byte offset of the `EFI PART` header inside the parsed buffer.
+    pub base_offset: usize,
+    pub header_size: u32,
+    pub header_crc32: u32,
+    pub num_part_entries: u32,
+    pub part_entry_size: u32,
+    pub part_entry_start_lba: u64,
+    pub entries_crc32: u32,
     pub first_usable_lba: u64,
     pub last_usable_lba: u64,
     pub entries: Vec<GptEntry>,
@@ -77,57 +86,111 @@ fn detect_sector_size(data: &[u8]) -> Result<u64> {
     ))
 }
 
-/// Parse a GPT: read the primary GPT from disk image bytes (sector size auto-detected).
-pub fn parse(data: &[u8]) -> Result<GptTable> {
-    let sector_size = detect_sector_size(data)?;
-    let ss = sector_size as usize;
-    let hdr = &data[ss..ss * 2];
+/// Parse a GPT header located at `base_offset` in `data`.
+///
+/// The header starts at `base_offset` (`"EFI PART"`), and partition entries are read at
+/// `part_entry_start_lba * sector_size`. The sector size is inferred from `base_offset`
+/// when it is 512 or 4096, otherwise 512 (matching MTK GPT blobs whose header is found by
+/// scanning for the magic). Both header and partition-entry CRC32 values are verified.
+pub fn parse_at(data: &[u8], base_offset: usize) -> Result<GptTable> {
+    let sector_size = if base_offset == SECTOR_SIZE as usize {
+        SECTOR_SIZE
+    } else if base_offset == 4096 {
+        4096
+    } else {
+        SECTOR_SIZE
+    };
+    let end = base_offset
+        .checked_add(HEADER_SIZE as usize)
+        .ok_or_else(|| Error::kind("GPT header offset overflow", ErrorKind::Length))?;
+    if end > data.len() {
+        return Err(Error::kind(
+            format!(
+                "GPT header out of bounds: base={base_offset}, data length={}",
+                data.len()
+            ),
+            ErrorKind::Length,
+        ));
+    }
+    if &data[base_offset..base_offset + 8] != GPT_MAGIC {
+        return Err(Error::kind(
+            "GPT header magic mismatch",
+            ErrorKind::BadMagic,
+        ));
+    }
+    let hdr = &data[base_offset..];
     let header_size = u32le(hdr, 12) as usize;
     if header_size < HEADER_SIZE as usize {
-        return Err(Error::msg(format!(
-            "GPT header size too small: {header_size}"
-        )));
+        return Err(Error::kind(
+            format!("GPT header size too small: {header_size}"),
+            ErrorKind::Invalid,
+        ));
     }
-    let num_entries = u32le(hdr, 80) as usize;
-    let entry_size = u32le(hdr, 84) as usize;
+    if base_offset + header_size > data.len() {
+        return Err(Error::kind(
+            format!("GPT header extends past data: base={base_offset}, header_size={header_size}"),
+            ErrorKind::Length,
+        ));
+    }
+    let num_entries = u32le(hdr, 80);
+    let entry_size = u32le(hdr, 84);
+    if num_entries == 0 {
+        return Err(Error::kind(
+            "GPT partition entry count is zero",
+            ErrorKind::Invalid,
+        ));
+    }
+    if entry_size < 128 {
+        return Err(Error::kind(
+            format!("GPT entry size too small: {entry_size}"),
+            ErrorKind::Invalid,
+        ));
+    }
     let table_lba = u64le(hdr, 72);
     let first_usable = u64le(hdr, 40);
     let last_usable = u64le(hdr, 48);
+    let header_crc32 = u32le(hdr, 16);
+    let entries_crc32 = u32le(hdr, 88);
 
-    if entry_size < 128 {
-        return Err(Error::msg(format!(
-            "GPT entry size too small: {entry_size}"
-        )));
-    }
-    let table_off = (table_lba * sector_size) as usize;
-    let table_bytes = num_entries
-        .checked_mul(entry_size)
-        .ok_or_else(|| Error::msg("GPT table size overflow"))?;
-    if table_off + table_bytes > data.len() {
-        return Err(Error::msg("GPT partition table out of bounds"));
+    let table_off = table_lba
+        .checked_mul(sector_size)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| Error::kind("GPT partition table offset overflow", ErrorKind::Length))?;
+    let table_bytes = (num_entries as usize)
+        .checked_mul(entry_size as usize)
+        .ok_or_else(|| Error::kind("GPT table size overflow", ErrorKind::Length))?;
+    let table_end = table_off
+        .checked_add(table_bytes)
+        .ok_or_else(|| Error::kind("GPT table range overflow", ErrorKind::Length))?;
+    if table_end > data.len() {
+        return Err(Error::kind(
+            "GPT partition table out of bounds",
+            ErrorKind::Length,
+        ));
     }
 
-    // header CRC32 (computed with the header_crc32 field temporarily zeroed).
-    let header_crc = u32le(hdr, 16);
-    let mut hdr_copy = hdr[..HEADER_SIZE as usize].to_vec();
+    // Header CRC32 (computed over header_size bytes with the CRC field zeroed).
+    let mut hdr_copy = data[base_offset..base_offset + header_size].to_vec();
     hdr_copy[16..20].fill(0);
     let mut crc = Crc32::new();
     crc.feed(&hdr_copy);
-    if crc.finalize() != header_crc {
-        return Err(Error::msg("GPT header CRC32 check failed"));
+    if crc.finalize() != header_crc32 {
+        return Err(Error::kind("GPT header CRC32 check failed", ErrorKind::Crc));
     }
-
     // Partition table CRC32.
-    let table_crc = u32le(hdr, 88);
     let mut crc2 = Crc32::new();
-    crc2.feed(&data[table_off..table_off + table_bytes]);
-    if crc2.finalize() != table_crc {
-        return Err(Error::msg("GPT partition table CRC32 check failed"));
+    crc2.feed(&data[table_off..table_end]);
+    if crc2.finalize() != entries_crc32 {
+        return Err(Error::kind(
+            "GPT partition table CRC32 check failed",
+            ErrorKind::Crc,
+        ));
     }
 
     let mut entries = Vec::new();
-    for i in 0..num_entries {
-        let e = &data[table_off + i * entry_size..table_off + (i + 1) * entry_size];
+    for i in 0..num_entries as usize {
+        let off = table_off + i * entry_size as usize;
+        let e = &data[off..off + entry_size as usize];
         // All zeros means unused.
         if e.iter().all(|&b| b == 0) {
             continue;
@@ -156,10 +219,25 @@ pub fn parse(data: &[u8]) -> Result<GptTable> {
 
     Ok(GptTable {
         sector_size,
+        base_offset,
+        header_size: header_size as u32,
+        header_crc32,
+        num_part_entries: num_entries,
+        part_entry_size: entry_size,
+        part_entry_start_lba: table_lba,
+        entries_crc32,
         first_usable_lba: first_usable,
         last_usable_lba: last_usable,
         entries,
     })
+}
+
+/// Parse a GPT: read the primary GPT from disk image bytes (sector size auto-detected).
+///
+/// Delegates to [`parse_at`] with the header at LBA1 (512 or 4096).
+pub fn parse(data: &[u8]) -> Result<GptTable> {
+    let sector_size = detect_sector_size(data)?;
+    parse_at(data, sector_size as usize)
 }
 
 /// Common GUID: Linux filesystem (commonly used for Android partitions).
@@ -569,100 +647,8 @@ pub fn verify(data: &[u8]) -> Result<GptValidation> {
     })
 }
 
-/// Recompute the primary GPT partition-entry CRC32 and header CRC32 in place.
-///
-/// The sector size (512 or 4096) is detected from the `EFI PART` magic at LBA1. The
-/// partition-entry array is located through the header's entry count/size and
-/// `partition_entry_lba`; its CRC32 is written at header offset 88, then the header CRC field
-/// (offset 16) is zeroed, the header CRC32 is computed over `header_size` bytes and written back.
-///
-/// Returns a report whose stored and calculated values are equal on success. Fails with
-/// `ErrorKind::Length` when the header or entry array lies outside `data`, and
-/// `ErrorKind::BadMagic` / `ErrorKind::Invalid` for a missing header or malformed geometry.
-pub fn recompute_crc(data: &mut [u8]) -> Result<GptCrcReport> {
-    let sector_size = detect_sector_size(data)?;
-    let ss = sector_size as usize;
-    let hdr_off = ss;
-    if data.len() < hdr_off + HEADER_SIZE as usize {
-        return Err(Error::kind(
-            "GPT header truncated",
-            fs_toolkit_base::error::ErrorKind::Length,
-        ));
-    }
-    if &data[hdr_off..hdr_off + 8] != GPT_MAGIC {
-        return Err(Error::kind(
-            "GPT header magic mismatch",
-            fs_toolkit_base::error::ErrorKind::BadMagic,
-        ));
-    }
-    let header_size = u32le(data, hdr_off + 12) as usize;
-    if header_size < HEADER_SIZE as usize || header_size > ss {
-        return Err(Error::kind(
-            format!("GPT header_size {header_size} invalid for sector size {ss}"),
-            fs_toolkit_base::error::ErrorKind::Invalid,
-        ));
-    }
-    let table_lba = u64le(data, hdr_off + 72);
-    let num_entries = u32le(data, hdr_off + 80);
-    let entry_size = u32le(data, hdr_off + 84);
-    if entry_size < ENTRY_SIZE {
-        return Err(Error::kind(
-            format!("GPT entry size too small: {entry_size}"),
-            fs_toolkit_base::error::ErrorKind::Invalid,
-        ));
-    }
-    if num_entries == 0 {
-        return Err(Error::kind(
-            "GPT partition entry count is zero",
-            fs_toolkit_base::error::ErrorKind::Invalid,
-        ));
-    }
-    let table_off = table_lba
-        .checked_mul(sector_size)
-        .and_then(|v| usize::try_from(v).ok())
-        .ok_or_else(|| {
-            Error::kind(
-                "GPT partition table offset overflow",
-                fs_toolkit_base::error::ErrorKind::Length,
-            )
-        })?;
-    let table_bytes = (num_entries as usize)
-        .checked_mul(entry_size as usize)
-        .ok_or_else(|| {
-            Error::kind(
-                "GPT partition table size overflow",
-                fs_toolkit_base::error::ErrorKind::Length,
-            )
-        })?;
-    let table_end = table_off.checked_add(table_bytes).ok_or_else(|| {
-        Error::kind(
-            "GPT partition table range overflow",
-            fs_toolkit_base::error::ErrorKind::Length,
-        )
-    })?;
-    if table_end > data.len() {
-        return Err(Error::kind(
-            format!(
-                "GPT partition table out of bounds: end={table_end}, data length={}",
-                data.len()
-            ),
-            fs_toolkit_base::error::ErrorKind::Length,
-        ));
-    }
-
-    let entries_crc = crc32_bytes(&data[table_off..table_end]);
-    data[hdr_off + 88..hdr_off + 92].copy_from_slice(&entries_crc.to_le_bytes());
-    data[hdr_off + 16..hdr_off + 20].fill(0);
-    let header_crc = crc32_bytes(&data[hdr_off..hdr_off + header_size]);
-    data[hdr_off + 16..hdr_off + 20].copy_from_slice(&header_crc.to_le_bytes());
-
-    Ok(GptCrcReport {
-        stored_header_crc32: header_crc,
-        calculated_header_crc32: header_crc,
-        stored_partition_entries_crc32: entries_crc,
-        calculated_partition_entries_crc32: entries_crc,
-    })
-}
+/// Re-exported from `image::gpt_ops`.
+pub use super::gpt_ops::recompute_crc;
 
 // ---------------------------------------------------------------------------
 // MTK SP Flash Tool scatter generation

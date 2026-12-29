@@ -23,7 +23,7 @@
 | `fs-toolkit-crypto` | SHA-256/512, HMAC, HKDF-SHA256/512, PBKDF2, SipHash-2-4, AES (+GCM/XTS/CTS-CS3), RSA, полный стек fscrypt (policy/KDF/unwrap/IV/metadata/fstab/layout) |
 | `fs-toolkit-archive` | LZ4 (включая потоковый), DEFLATE/gzip/zlib (включая потоковый inflate), bzip2, xz, zstd, cpio (редактор), tar, zip (потоковое чтение + безопасная распаковка) |
 | `fs-toolkit-image` | `probe`, sparse, GPT (+scatter), super/LP (+`LpImage`/unpack/pack), bootimg, vendor_boot, AVB/vbmeta, payload, DTB/FDT, Zucchini, LZ4DIFF, MTK (`proinfo`/`seccfg`/`lk`/`preloader`/`da`) |
-| `fs-toolkit-fs` | ext4 (+потоковый `format_empty`), f2fs, erofs, FAT12/16/32, разбор layout userdata |
+| `fs-toolkit-fs` | ext4 (+потоковый `format_empty`, `create_minimal_ext4`), f2fs, erofs, FAT12/16/32, разбор layout userdata |
 | `fs-toolkit` | агрегирующий фасад: `api`, `collection`, `session`, `prelude` |
 
 ### 1.1 API высокого уровня (`src/api.rs`, рекомендуемая точка входа)
@@ -44,7 +44,7 @@ Overlay::put / delete(remove) / mkdir / attr   добавить / заменит
 
 | ФС | Чтение | Запись / форматирование | Стирание | Особенности |
 |---|---|---|---|---|
-| ext4 | ✅ | ✅ `build` / `format` (+`format_empty` / `format_empty_to`) | — | inode / extent / xattr, TSV-манифест, большие образы 64BIT (>16 TiB), публичные API superblock/inode/extent/dir, 37-блочный `e2fsck 1.47`-чистый префикс, защита от повреждённых входов |
+| ext4 | ✅ | ✅ `build` / `format` (+`format_empty` / `format_empty_to` / `create_minimal_ext4`) | — | inode / extent / xattr, TSV-манифест, большие образы 64BIT (>16 TiB), публичные API superblock/inode/extent/dir, 37-блочный `e2fsck 1.47`-чистый префикс, защита от повреждённых входов |
 | f2fs | ✅ | ✅ `create_minimal_f2fs` | ✅ `F2fsEraser` | сегменты / control point, 923 прямых блока + косвенные узлы |
 | erofs | ✅ | ✅ `commit` | — | legacy full index, COMPRESSED_COMPACT, big pcluster, FLAT_INLINE, CHUNK_BASED (layout4), fragment / packed inode, deflate / lz4 / zstd, xattr |
 
@@ -55,13 +55,14 @@ READ-часть erofs реализует компактный индекс в с
 | Модуль | Возможности |
 |---|---|
 | `sparse` | парсинг / развёртывание Android sparse (`expand_to(writer)` потоково с проверкой CRC), chunk 0xCAC1 RAW / 0xCAC2 FILL / 0xCAC3 DON'T_CARE / CRC32 |
-| `gpt` | парсинг таблицы GPT, перечень разделов / GUID; отчёт `verify` (protective MBR, **stored/calculated** CRC32 заголовков/таблиц, границы разделов); генерация `scatter` (`ScatterFile`/`ScatterLayout` → MTK SP Flash Tool YAML) |, `recompute_crc(data)` (пересчёт CRC заголовка/таблицы GPT на месте)
-| `superimg` | полный разбор `SuperMetadata` (geometry, header, разделы, экстенты с target type/source, группы, блочные устройства), запись, `LpTranslator` (`identity`/`logical_to_abs`/`translate_range`/`map_range` с ZERO), адаптер `LpImage<R>: RandomRead`, `unpack_partition` / `pack_partition` (выход за границы → `ErrorKind::Length`), `resolve_slot_name` (GPT/LP A/B) |
-| `bootimg` | boot / recovery v0–v4 и init_boot v4; явный `pack_from_parts(&BootHeader, BootParts, PackOptions)` (сжатие, сохранение/сброс v4 signature, политика header_size/id/reserved, лимит размера, обрезка хвостового padding); `ramdisk_cpio_bytes` для сжатого и несжатого CPIO; распаковка / упаковка; пересжатие gzip / lz4-frame / lz4-legacy / xz / zstd / raw |
+| `gpt` | парсинг таблицы GPT, перечень разделов / GUID; `parse_at(data, base_offset)` (произвольное смещение, все поля заголовка), отчёт `verify` (protective MBR, **stored/calculated** CRC32 заголовков/таблиц, границы разделов); `recompute_crc(data)` (пересчёт CRC заголовка/таблицы GPT на месте); генерация `scatter` (`ScatterFile`/`ScatterLayout` → MTK SP Flash Tool YAML)
+| `superimg` | полный разбор `SuperMetadata` (geometry, header, разделы, экстенты с target type/source, группы, блочные устройства), запись, `LpTranslator` (`identity`/`logical_to_abs`/`translate_range`/`map_range` с ZERO), адаптер `LpImage<R>: RandomRead`, `unpack_partition` / `pack_partition` / `pack_partitions` (выход за границы → `ErrorKind::Length`), `resolve_slot_name` (GPT/LP A/B) |
+| `bootimg` | boot / recovery v0–v4 и init_boot v4; `encode_os_version`/`encode_os_patch_level`/`compose_boot_os_version`; явный `pack_from_parts(&BootHeader, BootParts, PackOptions)` (сжатие, сохранение/сброс v4 signature, политика header_size/id/reserved, лимит размера, обрезка хвостового padding); `ramdisk_cpio_bytes` для сжатого и несжатого CPIO; распаковка / упаковка; пересжатие gzip / lz4-frame / lz4-legacy / xz / zstd / raw |
 | `vboot` | vendor_boot v3/v4; распаковка / упаковка; для v4 `VendorRamdiskFragment` (декомпрессия → правка CPIO → пересжатие в исходный формат), `build_vendor_ramdisk_and_table`, `pack_from_parts`; `BootConfig` key/value; v3 явно отклоняется |
-| `avb` / `vbmeta` | заголовок `AVB0` (256 Б, все поля публичны) + строгие границы auth/aux и поддиапазонов; дескрипторы; `AVBf` footer 64 Б; `patch_flags`; `disable_verification(image, flags)`, `strip_hash_descriptors(image)`, `synthetic_vbmeta(flags, names)`; ключ AVB RSA; проверка/переподпись SHA-256/512 RSA PKCS#1 v1.5 |
+| `avb` / `vbmeta` | заголовок `AVB0` (256 Б, все поля публичны) + строгие границы auth/aux и поддиапазонов; дескрипторы; `AVBf` footer 64 Б; `patch_flags`; `disable_verification(image, flags)`, `set_disable_flags`, `trim_footer`, `strip_hash_descriptors(image)`, `synthetic_vbmeta(flags, names)`; ключ AVB RSA; проверка/переподпись SHA-256/512 RSA PKCS#1 v1.5 |
 | `probe` | предварительная классификация заголовка `probe(bytes) -> ImageProbe`: sparse / boot / gpt / ext4 / erofs / f2fs / raw; используется `FsCollection::detect_checked` |
-| `mtk` | MediaTek: `proinfo` (таблица magic + отдельный эвристический `scan`), `seccfg` (заголовок/скоринг plaintext V3 + хелперы пересборки `SecCfgV3Header::new`/`with_payload` + callback `SejDecryptor`, разбор/сборка/подпись V4), `lk` (цепочка заголовков `0x58881688`/`0x58891689`, cert2, универсальный патчер `LkRule`), `preloader` (`MTK_BLOADER_INFO_vNN`, board/project/build_time/имя, SHA-256), `da` (AllInOne / `MTK_DA_v6` / старый заголовок + таблица region) |
+| `android_info` | чистый парсер `android-info.txt`: `require` / `reject` / `require-for-product:`, `board` -> `product`, `partition-exists`, варианты через `|`, хвостовой `*`; структурированные `Requirement` + диагностика с номером строки |
+| `mtk` | MediaTek: `proinfo` (таблица magic + отдельный эвристический `scan`), `seccfg` (заголовок/скоринг plaintext V3 + хелперы пересборки `SecCfgV3Header::new`/`with_payload` + callback `SejDecryptor`, `SecCfgPlain::encode`, разбор/сборка/подпись V4), `lk` (цепочка заголовков `0x58881688`/`0x58891689`, cert2, универсальный патчер `LkRule`), `preloader` (`MTK_BLOADER_INFO_vNN`, board/project/build_time/имя, SHA-256), `da` (AllInOne / `MTK_DA_v6` / старый заголовок + таблица region) |
 | `dtb` / `fdt` | разбор и сериализация DTB (FDT v17, FDT_NOP); чтение/правка узлов и свойств; `/chosen` bootargs и токены; снятие/установка `skip_initramfs`; чтение overlay-фрагментов и `apply_overlay` (target-path / phandle) |
 | `payload` | парсинг OTA `payload.bin` + извлечение разделов (REPLACE, ZERO/DISCARD, MOVE, SOURCE_COPY, BSDIFF / SOURCE_BSDIFF, PUFFDIFF и др.); потоковый `extract_to(writer)` и `extract_incremental_to(writer)` |
 | `sha256` | собственная SHA-256 (FIPS 180-4), `digest` + потоковый `Sha256` |
@@ -72,14 +73,14 @@ READ-часть erofs реализует компактный индекс в с
 | Модуль | Реализация |
 |---|---|
 | `lz4` | block / legacy / frame — декодирование и кодирование (frame: блоки 64 КиБ + XXH32) |
-| `lz4_stream` | потоковые `FrameEncoder` / `FrameDecoder` (64 КиБ блоки, linked-block, защита от decompression bomb); совместим с liblz4 |
+| `lz4_stream` | потоковые `FrameEncoder` / `FrameDecoder` (64 КиБ блоки, linked-block, проверка XXH32 заголовка/блоков/контента, content size, лимит вывода `with_max_output`); совместим с liblz4 |
 | `gcm` / `xts` / `cts` | собственный AES-256-GCM (GHASH, GCTR, constant-time tag); AES-256-XTS in-place/секторные хелперы; AES-256-CBC-CTS (CBC-CS3) + `cts_decrypt_filename` / `cts_encrypt_filename` с padding, векторы OpenSSL |
-| `xts_io` / `sej` | AES-256-XTS адаптер `RandomRead` с выравниванием по секторам и расшифровкой (`XtsBlockReader`, `from_callback`, ключ затирается при drop) для dm-default-key; SEJ software AES-256-CBC с фиксированным ключом (`sej_sec_cfg_sw_encrypt`/`decrypt`) и `xor_g_hacc_cfg_1` |
+| `xts_io` / `sej` | AES-256-XTS адаптер `RandomRead` с выравниванием по секторам и расшифровкой (`XtsBlockReader`, `from_callback`, ключ затирается при drop) для dm-default-key; SEJ software AES-256-CBC (`sej_sec_cfg_sw_encrypt`/`decrypt`), V2/V3 hardware-режимы (`sej_hw_*`, `sej_hw_v3_*`) и `xor_g_hacc_cfg_1` |
 | `fscrypt` / `fscrypt_io` / `metadata` / `fstab` / `layout` | HKDF-SHA512 KDF (context 1..7), GCM `unwrap_key_blob` + `wrapping_key_from_blob` (0x0d), per-file/per-mode ключи, `select_master_key`, IV/`decrypt_content_block`/`decrypt_filename` (IV_INO_LBLK_64/32 через SipHash; DIRECT_KEY/Adiantum/HCTR2 → `Unsupported`), триаж metadata key dir, `parse_fstab` → `Triage`, `inspect_userdata` |
 | `deflate` | inflate + gzip; потоковый `InflateReader` (вход по частям, окно 32 КиБ); fixed Huffman + LZ77 (gzip-запись) |
 | `bzip2` | полный декодер (BWT + MTF + Huffman) и кодер (RLE1 + BWT + MTF + RLE2 + Huffman), двусторонняя проверка с Python `bz2` |
 | `xz` | декодирование + кодирование (LZMA2 range encoder / LZ77 hash chain / полный контейнер) |
-| `xxhash` | XXH64 + XXH32; Content_Checksum для zstd, HC-контрольная сумма LZ4 frame |
+| `xxhash` | XXH64 + XXH32 + потоковый `Xxh32`; Content_Checksum для zstd, контрольные суммы LZ4 frame |
 | `crc32c` | CRC32C |
 | `cpio` | newc 070701 / 070702 (CRC); сохраняющая пересборка (inode и дедупликация данных жёстких ссылок); `CpioEditor` (`add_file`/`replace_file`/`replace_entry`/`remove`/`mkdir`/`add_symlink`, нормализация путей с отказом для absolute/`..`/дубликатов/конфликтов, идемпотентные `append_text_once`/`replace_text`) |
 | `zip` | парсинг Central Directory, извлечение `payload.bin` из OTA zip; потоковые `open_entry_reader` / `copy_entry_to` (Stored/Deflate — настоящий поток, проверка размера/CRC); `safe_extract` (защита от traversal, дубликатов, symlink-побега, CRC и лимитов размера) |

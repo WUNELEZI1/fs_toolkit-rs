@@ -1,19 +1,24 @@
 //! Image layer: sparse / gpt / super (lp_metadata) / bootimg.
 
+pub mod android_info;
 pub mod avb;
+mod avb_flash;
 /// Alias module path for Android vbmeta / AVB operations.
 pub use avb as vbmeta;
+mod boot_os;
 pub mod bootimg;
 pub mod dtb;
 /// Alias module path (`image::fdt`).
 pub use dtb as fdt;
 pub mod gpt;
+mod gpt_ops;
 pub mod lz4diff;
 pub mod mtk;
 pub mod payload;
 pub mod probe;
 pub mod sparse;
 pub mod superimg;
+mod superimg_ops;
 pub mod vboot;
 pub mod zucchini;
 mod zucchini_dex;
@@ -22,6 +27,10 @@ pub mod zucchini_exe;
 mod zucchini_pe;
 mod zucchini_ztf;
 
+pub use android_info::{
+    AndroidInfo, IssueKind, ParseIssue, Requirement, RequirementKind, parse as parse_android_info,
+    parse_strict as parse_android_info_strict,
+};
 pub use bootimg::{
     BootHeader, PART_NAMES as BOOT_PART_NAMES, Part as BootPart, Version as BootVersion,
     open as bootimg_open, repack as bootimg_repack, unpack as bootimg_unpack,
@@ -48,8 +57,8 @@ pub use superimg::{
     LP_ATTR_READONLY, LP_ATTR_SLOT_SUFFIXED, LP_HEADER_MAGIC, LP_ZERO_TARGET_SENTINEL,
     LpBlockDevice, LpBlockDeviceSpec, LpExtent, LpGeometry, LpGroup, LpGroupSpec, LpHeaderInfo,
     LpImage, LpMetadataExtent, LpMetadataSpec, LpPartition, LpPartitionSpec, LpPlaced, LpSegment,
-    LpTranslator, SuperMetadata, build_super, build_super_with_data, pack_partition, parse,
-    resolve_slot_name, unpack_partition,
+    LpTranslator, SuperMetadata, build_super, build_super_with_data, pack_partition,
+    pack_partitions, parse, resolve_slot_name, unpack_partition,
 };
 pub use vboot::{
     PART_NAMES as VENDOR_BOOT_PART_NAMES, RamdiskEntry, RamdiskType, VendorBootHeader,

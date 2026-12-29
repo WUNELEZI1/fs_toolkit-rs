@@ -87,6 +87,80 @@ impl std::fmt::Debug for SecretBuf {
     }
 }
 
+/// In-place zeroing for fixed buffers and owned byte vectors, used by [`Zeroizing`].
+pub trait Zeroize {
+    fn zeroize_self(&mut self);
+}
+
+impl<const N: usize> Zeroize for [u8; N] {
+    fn zeroize_self(&mut self) {
+        zeroize(self);
+    }
+}
+
+impl Zeroize for Vec<u8> {
+    fn zeroize_self(&mut self) {
+        zeroize(self.as_mut_slice());
+        self.clear();
+    }
+}
+
+impl Zeroize for [u8] {
+    fn zeroize_self(&mut self) {
+        zeroize(self);
+    }
+}
+
+/// Generic wrapper that wipes its value on drop (`Deref`/`DerefMut` to the inner value).
+///
+/// Supports `[u8; N]`, `Vec<u8>` and `[u8]` through [`Zeroize`]; use it for short-lived key
+/// material that does not fit [`SecretBuf`]'s fixed byte-vector role.
+pub struct Zeroizing<T: Zeroize> {
+    inner: T,
+}
+
+impl<T: Zeroize> Zeroizing<T> {
+    pub fn new(inner: T) -> Self {
+        Self { inner }
+    }
+
+    /// Borrow the inner value.
+    pub fn get(&self) -> &T {
+        &self.inner
+    }
+
+    /// Mutably borrow the inner value.
+    pub fn get_mut(&mut self) -> &mut T {
+        &mut self.inner
+    }
+}
+
+impl<T: Zeroize> std::ops::Deref for Zeroizing<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl<T: Zeroize> std::ops::DerefMut for Zeroizing<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
+impl<T: Zeroize> Drop for Zeroizing<T> {
+    fn drop(&mut self) {
+        self.inner.zeroize_self();
+    }
+}
+
+impl<T: Zeroize + std::fmt::Debug> std::fmt::Debug for Zeroizing<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Zeroizing").field(&self.inner).finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,6 +190,39 @@ mod tests {
         assert_eq!(ct_select_u8(false, 0xAA, 0x55), 0x55);
         assert_eq!(ct_select_u32(true, 0xDEAD_BEEF, 0), 0xDEAD_BEEF);
         assert_eq!(ct_select_u32(false, 0xDEAD_BEEF, 0), 0);
+    }
+
+    #[test]
+    fn zeroizing_wipes_arrays_and_vecs() {
+        let mut arr = Zeroizing::new([0xAAu8; 4]);
+        assert_eq!(&arr[..], &[0xAA; 4]);
+        arr[0] = 0x11;
+        assert_eq!(arr.get()[0], 0x11);
+        assert_eq!(arr.get_mut()[1], 0xAA);
+
+        let mut v = Zeroizing::new(vec![0x55u8; 8]);
+        v.push(0x66);
+        assert_eq!(v.len(), 9);
+        assert_eq!(v.get().len(), 9);
+        // explicit zeroize via trait (same path Drop uses)
+        Zeroize::zeroize_self(v.get_mut());
+        assert!(v.is_empty());
+
+        // Drop calls Zeroize on the inner value.
+        use std::cell::Cell;
+        use std::rc::Rc;
+        struct Probe(Rc<Cell<bool>>);
+        impl Zeroize for Probe {
+            fn zeroize_self(&mut self) {
+                self.0.set(true);
+            }
+        }
+        let flag = Rc::new(Cell::new(false));
+        {
+            let _probe = Zeroizing::new(Probe(flag.clone()));
+            assert!(!flag.get());
+        }
+        assert!(flag.get());
     }
 
     #[test]

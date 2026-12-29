@@ -3,6 +3,8 @@
 
 use fs_toolkit_base::error::{Error, Result};
 
+pub use super::lz4_stream::{FrameDecoder, FrameEncoder};
+
 /// Decompress an LZ4 block, returning the decompressed bytes.
 /// When `expected_size` > 0, verify the decompressed size exactly (erofs knows the original size from the inode).
 pub fn decompress(src: &[u8], expected_size: usize) -> Result<Vec<u8>> {
@@ -114,65 +116,19 @@ pub fn decompress_legacy(src: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// LZ4 frame container (magic 0x184D2204): FLG/BD/optional fields/HC + block sequence, ends at size==0.
+///
+/// Delegates to [`super::lz4_stream::FrameDecoder`], so header/block/content checksums
+/// and linked blocks are handled exactly like the streaming decoder. A truncated frame
+/// (missing end mark or checksum) returns an error.
 pub fn decompress_frame(src: &[u8]) -> Result<Vec<u8>> {
-    if src.len() < 7 {
-        return Err(Error::msg("LZ4 frame: data too short"));
-    }
-    let magic = u32::from_le_bytes(src[0..4].try_into().unwrap());
-    if magic != 0x184D_2204 {
-        return Err(Error::msg(format!(
-            "LZ4 frame: magic mismatch 0x{magic:08X}"
-        )));
-    }
-    let mut pos = 4usize;
-    let flg = src[pos];
-    pos += 1;
-    pos += 1; // BD
-    let content_size = flg & 0x08 != 0;
-    let dict_id = flg & 0x01 != 0;
-    let block_chksum = flg & 0x10 != 0;
-    if content_size {
-        pos = pos
-            .checked_add(8)
-            .ok_or_else(|| Error::msg("LZ4 frame: overflow"))?;
-    }
-    if dict_id {
-        pos = pos
-            .checked_add(4)
-            .ok_or_else(|| Error::msg("LZ4 frame: overflow"))?;
-    }
-    pos += 1; // HC
-    if pos > src.len() {
-        return Err(Error::msg("LZ4 frame: header truncated"));
-    }
-
+    let mut dec = super::lz4_stream::FrameDecoder::new();
     let mut out = Vec::new();
-    loop {
-        if pos + 4 > src.len() {
-            break;
-        }
-        let raw = u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap());
-        pos += 4;
-        if raw == 0 {
-            break;
-        }
-        let uncompressed = raw & 0x8000_0000 != 0;
-        let size = (raw & 0x7FFF_FFFF) as usize;
-        if pos + size > src.len() {
-            return Err(Error::msg("LZ4 frame: block length out of bounds"));
-        }
-        let block = &src[pos..pos + size];
-        pos += size;
-        if block_chksum {
-            pos = pos
-                .checked_add(4)
-                .ok_or_else(|| Error::msg("LZ4 frame: checksum out of bounds"))?;
-        }
-        if uncompressed {
-            out.extend_from_slice(block);
-        } else {
-            out.extend_from_slice(&decompress(block, 0)?);
-        }
+    dec.push(src, &mut out)?;
+    if !dec.is_finished() {
+        return Err(Error::kind(
+            "LZ4 frame: truncated frame (missing end mark)",
+            fs_toolkit_base::error::ErrorKind::Length,
+        ));
     }
     Ok(out)
 }
@@ -310,37 +266,16 @@ pub fn compress_legacy(src: &[u8]) -> Vec<u8> {
     out
 }
 
-/// LZ4 frame compression (magic 0x184D2204): 64 KiB blocks, no content checksum, header XXH32 checksum.
-/// blocks with insufficient compression gain are stored uncompressed (top bit set to 1).
+/// LZ4 frame compression (magic 0x184D2204): 64 KiB independent blocks, header XXH32
+/// checksum, uncompressed blocks flagged when compression does not shrink the payload.
+///
+/// Delegates to [`super::lz4_stream::FrameEncoder`].
 pub fn compress_frame(src: &[u8]) -> Vec<u8> {
-    const BLOCK_SIZE: usize = 1 << 16; // BD=0x40 -> max block 64 KiB
-
+    let mut enc = super::lz4_stream::FrameEncoder::new();
     let mut out = Vec::with_capacity(src.len() + src.len() / 4 + 64);
-    out.extend_from_slice(&0x184D_2204u32.to_le_bytes());
-    // FLG：version=01, B.Indep=0, B.Checksum=0, C.Size=0, C.Checksum=0, DictID=0
-    let flg: u8 = 0b0110_0000;
-    let bd: u8 = 0x40;
-    out.push(flg);
-    out.push(bd);
-    // HC = top 8 bits of xxh32(FLG..BD) (spec: second byte)
-    let hc = ((crate::compress::xxhash::xxh32(&[flg, bd]) >> 8) & 0xFF) as u8;
-    out.push(hc);
-
-    let mut pos = 0usize;
-    while pos < src.len() {
-        let take = BLOCK_SIZE.min(src.len() - pos);
-        let chunk = &src[pos..pos + take];
-        let comp = compress_block(chunk);
-        pos += take;
-        if comp.len() < chunk.len() {
-            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
-            out.extend_from_slice(&comp);
-        } else {
-            out.extend_from_slice(&(0x8000_0000u32 | chunk.len() as u32).to_le_bytes());
-            out.extend_from_slice(chunk);
-        }
-    }
-    out.extend_from_slice(&0u32.to_le_bytes()); // EndMark
+    out.extend_from_slice(enc.header());
+    enc.push(src, &mut out);
+    enc.finish(&mut out);
     out
 }
 
@@ -391,27 +326,37 @@ mod tests {
         assert_eq!(decompress_legacy(&src).unwrap(), b"hello");
     }
 
+    fn frame_prefix(flg: u8, bd: u8) -> Vec<u8> {
+        let hc = ((crate::compress::xxhash::xxh32(&[flg, bd]) >> 8) & 0xFF) as u8;
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x184D_2204u32.to_le_bytes());
+        out.push(flg);
+        out.push(bd);
+        out.push(hc);
+        out
+    }
+
     #[test]
     fn lz4_frame_container() {
-        // frame: magic + FLG(0x00) + BD(0x00) + HC(0x00) + block + end(0)
         let block = [0x50, b'h', b'e', b'l', b'l', b'o'];
-        let mut src = Vec::new();
-        src.extend_from_slice(&0x184D_2204u32.to_le_bytes());
-        src.push(0x00); // FLG: no content_size/dict_id/block_chksum
-        src.push(0x00); // BD
-        src.push(0x00); // HC
+        let mut src = frame_prefix(0x60, 0x40);
         src.extend_from_slice(&(block.len() as u32).to_le_bytes());
         src.extend_from_slice(&block);
         src.extend_from_slice(&0u32.to_le_bytes());
         assert_eq!(decompress_frame(&src).unwrap(), b"hello");
+
+        // truncated frame (no end mark) must error
+        assert!(decompress_frame(&src[..src.len() - 4]).is_err());
+        // corrupted header checksum must error
+        let mut bad = src.clone();
+        bad[6] ^= 0xFF;
+        assert!(decompress_frame(&bad).is_err());
     }
 
     #[test]
     fn lz4_frame_uncompressed_block() {
         // uncompressed block (top bit set) passes through directly
-        let mut src = Vec::new();
-        src.extend_from_slice(&0x184D_2204u32.to_le_bytes());
-        src.extend_from_slice(&[0x00, 0x00, 0x00]);
+        let mut src = frame_prefix(0x60, 0x40);
         src.extend_from_slice(&(0x8000_0003u32).to_le_bytes());
         src.extend_from_slice(b"abc");
         src.extend_from_slice(&0u32.to_le_bytes());

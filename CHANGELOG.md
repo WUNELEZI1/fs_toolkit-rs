@@ -8,6 +8,15 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
+- LZ4 frames: `compress::lz4_stream` `FrameDecoder` verifies frame header/block/content XXH32 checksums, BD block sizes, content size and supports linked blocks plus `with_max_output` / `set_max_output` output caps; `compress::lz4` `compress_frame` / `decompress_frame` now delegate to the streaming codec, and `compress::xxhash::Xxh32` provides streaming XXH32. Cross-implementation fixtures generated with an independent LZ4 encoder are covered by tests.
+- ext4: `fs::ext4::create_minimal_ext4(partition_size)` builds the fixed size structural prefix (`EXT4_FORMAT_PREFIX_SIZE`) for arbitrarily large partitions, with 128 MB / 238 GB and sparse-wrapping tests.
+- AVB: `image::avb::set_disable_flags(image, disable_verity, disable_verification)` patches the big-endian flags word at offset 120; `image::avb::trim_footer(image)` trims an `AVBf` footer to its big-endian `original_image_size` with bounds/magic validation.
+- bootimg: `encode_os_version`, `encode_os_patch_level` and `compose_boot_os_version` encode the boot header OS version/patch bit fields; `Version::default_header_size` remains public.
+- `image::android_info`: pure parser for `android-info.txt` (`require`, `reject`, `require-for-product:`, `board` -> `product`, `partition-exists`, `|` candidates and trailing `*` wildcards) returning structured requirements plus line-numbered diagnostics; strict mode returns an error on malformed lines.
+- GPT: `GptTable` exposes `base_offset`, `header_size`, `header_crc32`, `num_part_entries`, `part_entry_size`, `part_entry_start_lba`, `entries_crc32`; `parse_at(data, base_offset)` parses a header at an arbitrary offset; `recompute_crc(data)` repairs primary header/entry CRC32 in place.
+- super/LP: `pack_partitions(super_bytes, &[(&str, &[u8])])` writes several partitions atomically (short payloads zero-filled, failures leave the input untouched).
+- MTK `seccfg`: `SecCfgPlain::encode` / `encode_with` re-encode parsed V3 plaintext including the marker record with optional lock/status overrides.
+- Crypto: `sej` adds `SEJ_HW_KEY`, V2 `sej_hw_encrypt`/`decrypt` and V3/V4 `sej_hw_v3_encrypt`/`decrypt` (AES-128-CBC with HACC IV) plus `seccfg`-named aliases; `fs-toolkit-base` adds generic `Zeroizing<T>` (`[u8; N]`, `Vec<u8>`) with the `Zeroize` trait.
 - Image pre-flight: `image::probe` (`ImageProbe { kind, header_error, detail }`) covering sparse / boot / gpt / ext4 / erofs / f2fs / raw; `FsCollection::detect_checked` now reuses it.
 - GPT: stored/calculated CRC32 fields in `GptValidation` (`GptCrcReport`), `gpt::scatter` generating MTK SP Flash Tool `ScatterFile` / `ScatterLayout` with preloader and physical/logical layout.
 - super/LP: complete `SuperMetadata` parse (geometry, header, partitions with group index, extents with target type/source, groups, block devices), `LpTranslator` zero-extent support, `LpImage<R: RandomRead>`, `unpack_partition` / `pack_partition` (bounds → `ErrorKind::Length`), `resolve_slot_name` for GPT/LP A/B slots.

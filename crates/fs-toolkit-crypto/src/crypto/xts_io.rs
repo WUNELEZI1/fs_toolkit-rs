@@ -140,15 +140,15 @@ pub fn decrypt_range<R: RandomRead + ?Sized>(
     }
 
     let sector_count = last - first + 1;
+    base_sector
+        .checked_add(last)
+        .ok_or_else(|| Error::kind("XTS sector number overflow", ErrorKind::Invalid))?;
     let sector_size_usize = usize::try_from(sector_size)
         .map_err(|_| Error::kind("sector size overflow", ErrorKind::Length))?;
     for i in 0..sector_count {
         let start = (i as usize) * sector_size_usize;
         let end = start + sector_size_usize;
-        let physical_sector = base_sector
-            .checked_add(first + i)
-            .ok_or_else(|| Error::kind("XTS sector number overflow", ErrorKind::Invalid))?;
-        decrypt_sector(key, physical_sector, &mut buf[start..end])?;
+        decrypt_sector(key, base_sector + first + i, &mut buf[start..end])?;
     }
 
     let skip = (offset - aligned_start) as usize;
@@ -391,6 +391,40 @@ mod tests {
         }
         let mut r = XtsBlockReader::new(ShortReader, &k, 512, 0).unwrap();
         assert_eq!(r.read(0, 512).unwrap_err().error_kind(), ErrorKind::Length);
+
+        // An overlong raw read is rejected just like a short one.
+        struct LongReader;
+        impl RandomRead for LongReader {
+            fn read_at(&mut self, _offset: u64, len: u64) -> Result<Vec<u8>> {
+                Ok(vec![0u8; len as usize + 1])
+            }
+            fn size(&self) -> u64 {
+                1024
+            }
+        }
+        let mut r = XtsBlockReader::new(LongReader, &k, 512, 0).unwrap();
+        assert_eq!(r.read(0, 512).unwrap_err().error_kind(), ErrorKind::Length);
+
+        // base_sector overflow across a multi-sector read is rejected up front.
+        let mut r = XtsBlockReader::new(img(), &k, 512, u64::MAX).unwrap();
+        assert_eq!(
+            r.read(0, 1024).unwrap_err().error_kind(),
+            ErrorKind::Invalid
+        );
+        // direct decrypt_range geometry validation
+        let mut raw = img();
+        assert_eq!(
+            decrypt_range(&k[..63], 512, 0, 0, 16, &mut raw)
+                .unwrap_err()
+                .error_kind(),
+            ErrorKind::Length
+        );
+        assert_eq!(
+            decrypt_range(&k, 48, 0, 0, 16, &mut raw)
+                .unwrap_err()
+                .error_kind(),
+            ErrorKind::Invalid
+        );
 
         // CallbackReader itself rejects short callback output before XTS sees it.
         let mut r =

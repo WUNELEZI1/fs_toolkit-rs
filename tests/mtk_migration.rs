@@ -562,14 +562,18 @@ fn gpt_recompute_crc_repairs_both_crcs() {
     img[512 + 88] ^= 0xFF; // stored entries CRC
     let bad = gpt::verify(&img).unwrap();
     assert!(!bad.primary_header_crc_ok && !bad.primary_entries_crc_ok);
-    let report = gpt::recompute_crc(&mut img).unwrap();
-    assert!(report.header_ok() && report.partition_entries_ok());
-    assert_eq!(report.stored_partition_entries_crc32, original_entries_crc);
+    gpt::recompute_crc(&mut img).unwrap();
     let good = gpt::verify(&img).unwrap();
     assert!(good.is_valid(), "{:?}", good.errors);
-    assert_eq!(good.crc_report(), report);
+    let report = good.crc_report();
+    assert!(report.header_ok() && report.partition_entries_ok());
+    assert_eq!(
+        report.calculated_partition_entries_crc32,
+        original_entries_crc
+    );
     // idempotent
-    assert_eq!(gpt::recompute_crc(&mut img).unwrap(), report);
+    gpt::recompute_crc(&mut img).unwrap();
+    assert_eq!(gpt::verify(&img).unwrap().crc_report(), report);
     // bounds errors
     assert!(gpt::recompute_crc(&mut img[..600]).is_err());
     assert!(gpt::recompute_crc(&mut [0u8; 512]).is_err());

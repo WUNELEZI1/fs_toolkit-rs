@@ -13,6 +13,8 @@ use fs_toolkit_base::error::{Error, Result};
 use fs_toolkit_crypto::crypto::rsa;
 use fs_toolkit_crypto::{sha256, sha512};
 
+pub use super::avb_flash::{set_disable_flags, trim_footer};
+
 pub const AVB_MAGIC: &[u8; 4] = b"AVB0";
 pub const AVB_HEADER_SIZE: usize = 256;
 pub const AVB_FOOTER_MAGIC: &[u8; 4] = b"AVBf";

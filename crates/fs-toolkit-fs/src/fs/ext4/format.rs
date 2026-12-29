@@ -69,6 +69,20 @@ pub fn format_empty(total_size: u64) -> Result<Vec<u8>> {
     Ok(img)
 }
 
+/// Build the minimal ext4 structure prefix (`fastboot-rs` compatible entry point).
+///
+/// `partition_size` is only validated against the structure size; the returned buffer is
+/// always [`EXT4_FORMAT_PREFIX_SIZE`] bytes and never scales with the partition, so a 238 GB
+/// partition allocates the same small prefix as a 128 MB one. Use [`format_empty`] when a
+/// structured `Result` is preferred over a panic on insufficient partitions.
+pub fn create_minimal_ext4(partition_size: u64) -> Vec<u8> {
+    assert!(
+        partition_size >= EXT4_FORMAT_PREFIX_SIZE as u64,
+        "partition too small for the ext4 structure area (need at least {EXT4_FORMAT_PREFIX_SIZE} bytes)"
+    );
+    format_empty(partition_size).expect("partition size validated above")
+}
+
 /// Stream the structure prefix to `out` without allocating a partition-sized buffer.
 ///
 /// Returns the number of bytes written ([`EXT4_FORMAT_PREFIX_SIZE`]).
@@ -279,5 +293,61 @@ mod tests {
         let n = format_empty_to(128 * 1024 * 1024, &mut out).unwrap();
         assert_eq!(n as usize, EXT4_FORMAT_PREFIX_SIZE);
         assert_eq!(out, img);
+    }
+
+    #[test]
+    fn create_minimal_ext4_128mb_238gb_and_sparse_wrap() {
+        use fs_toolkit_image::image::sparse::SparseImage;
+
+        for size in [128u64 * 1024 * 1024, 238u64 * 1024 * 1024 * 1024] {
+            let image = create_minimal_ext4(size);
+            assert_eq!(image.len(), EXT4_FORMAT_PREFIX_SIZE);
+            assert_eq!(image.len(), 37 * 4096);
+            assert_eq!(
+                u16::from_le_bytes([image[1024 + 0x38], image[1024 + 0x39]]),
+                EXT4_MAGIC
+            );
+            assert_eq!(
+                u32::from_le_bytes(image[1024 + 0x04..1024 + 0x08].try_into().unwrap()),
+                EXT4_TOTAL_BLOCKS
+            );
+            // root inode + root dir entries unchanged
+            let root = 4 * 4096 + 256;
+            assert_eq!(
+                u16::from_le_bytes(image[root..root + 2].try_into().unwrap()),
+                0x41ED
+            );
+            assert_eq!(
+                u32::from_le_bytes(image[root + 0x28..root + 0x2C].try_into().unwrap()),
+                ROOT_DIR_BLOCK
+            );
+            let dir = ROOT_DIR_BLOCK as usize * 4096;
+            assert_eq!(image[dir + 8], b'.');
+            assert_eq!(image[dir + 20], b'.');
+            assert_eq!(image[dir + 21], b'.');
+
+            // Wrap with sparse: expanded_size equals the prefix length, CRC self-consistent.
+            let mut sparse = Vec::new();
+            SparseImage::write_partition_sparse(
+                &image,
+                4096,
+                image.len() as u64,
+                &mut sparse,
+                true,
+            )
+            .unwrap();
+            let parsed = SparseImage::parse(&sparse).unwrap();
+            assert_eq!(parsed.expanded_size(), image.len() as u64);
+            parsed.verify_crc().unwrap();
+            let mut expanded = Vec::new();
+            parsed.expand_to(&mut expanded).unwrap();
+            assert_eq!(expanded, image);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "partition too small")]
+    fn create_minimal_ext4_rejects_tiny_partition() {
+        let _ = create_minimal_ext4(1024);
     }
 }

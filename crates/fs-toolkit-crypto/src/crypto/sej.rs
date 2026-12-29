@@ -12,6 +12,8 @@ use super::aes::{cbc_decrypt, cbc_encrypt};
 
 /// Embedded software-mode AES-256 key (`"25A1763A..."`, ASCII bytes).
 pub const SEJ_SW_KEY: [u8; 32] = *b"25A1763A21BC854CD569DC23B4782B63";
+/// Hardware-mode simulation key (all zero; real keys come from HACC/HUK).
+pub const SEJ_HW_KEY: [u8; 16] = [0u8; 16];
 /// Embedded software-mode CBC IV.
 pub const SEJ_IV: [u8; 16] = [
     0x57, 0x32, 0x5A, 0x5A, 0x12, 0x54, 0x97, 0x66, 0x12, 0x54, 0x97, 0x66, 0x57, 0x32, 0x5A, 0x5A,
@@ -41,13 +43,105 @@ pub fn xor_g_hacc_cfg_1(data: &mut [u8]) {
 ///
 /// Input shorter than a block (or not block-aligned) is zero-padded to 16 bytes, matching the
 /// reference implementation; nothing is stripped on decryption.
-pub fn sej_sec_cfg_sw_encrypt(data: &[u8]) -> Result<Vec<u8>> {
+pub fn sej_sw_encrypt(data: &[u8]) -> Result<Vec<u8>> {
     sej_sec_cfg_sw_encrypt_with_key(data, &SEJ_SW_KEY)
 }
 
 /// Software-mode AES-256-CBC decryption with the built-in key/IV (no padding removal).
-pub fn sej_sec_cfg_sw_decrypt(data: &[u8]) -> Result<Vec<u8>> {
+pub fn sej_sw_decrypt(data: &[u8]) -> Result<Vec<u8>> {
     sej_sec_cfg_sw_decrypt_with_key(data, &SEJ_SW_KEY)
+}
+
+/// Alias of [`sej_sw_encrypt`] kept for callers using the `seccfg` cipher names.
+pub fn sej_sec_cfg_sw_encrypt(data: &[u8]) -> Result<Vec<u8>> {
+    sej_sw_encrypt(data)
+}
+
+/// Alias of [`sej_sw_decrypt`] kept for callers using the `seccfg` cipher names.
+pub fn sej_sec_cfg_sw_decrypt(data: &[u8]) -> Result<Vec<u8>> {
+    sej_sw_decrypt(data)
+}
+
+fn hacc_iv() -> [u8; 16] {
+    let mut iv = [0u8; 16];
+    for (i, w) in G_HACC_CFG_1[..4].iter().enumerate() {
+        iv[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    iv
+}
+
+/// Hardware-mode V2 encryption simulation: XOR the leading 16 bytes with
+/// [`G_HACC_CFG_1`], then AES-128-CBC with [`SEJ_HW_KEY`] and the HACC IV.
+pub fn sej_hw_encrypt(data: &[u8]) -> Result<Vec<u8>> {
+    let padded_len = data.len().next_multiple_of(16);
+    let mut buf = data.to_vec();
+    xor_g_hacc_cfg_1(&mut buf);
+    buf.resize(padded_len, 0);
+    cbc_encrypt(&SEJ_HW_KEY, &hacc_iv(), &buf)
+}
+
+/// Hardware-mode V2 decryption simulation: AES-128-CBC then XOR the leading 16 bytes
+/// with [`G_HACC_CFG_1`].
+pub fn sej_hw_decrypt(data: &[u8]) -> Result<Vec<u8>> {
+    if !data.len().is_multiple_of(16) {
+        return Err(Error::kind(
+            format!(
+                "sej_hw_decrypt data length is not a multiple of 16: {}",
+                data.len()
+            ),
+            ErrorKind::Length,
+        ));
+    }
+    let mut buf = cbc_decrypt(&SEJ_HW_KEY, &hacc_iv(), data)?;
+    xor_g_hacc_cfg_1(&mut buf);
+    Ok(buf)
+}
+
+/// Hardware-mode V3/V4 encryption simulation: AES-128-CBC with [`SEJ_HW_KEY`] and the
+/// first four words of [`G_HACC_CFG_1`] as IV, zero-padding to 16 bytes.
+pub fn sej_hw_v3_encrypt(data: &[u8]) -> Result<Vec<u8>> {
+    let padded_len = data.len().next_multiple_of(16);
+    let mut buf = data.to_vec();
+    buf.resize(padded_len, 0);
+    cbc_encrypt(&SEJ_HW_KEY, &hacc_iv(), &buf)
+}
+
+/// Hardware-mode V3/V4 decryption simulation (16-byte-multiple input, no padding removal).
+pub fn sej_hw_v3_decrypt(data: &[u8]) -> Result<Vec<u8>> {
+    if !data.len().is_multiple_of(16) {
+        return Err(Error::kind(
+            format!(
+                "sej_hw_v3_decrypt data length is not a multiple of 16: {}",
+                data.len()
+            ),
+            ErrorKind::Length,
+        ));
+    }
+    cbc_decrypt(&SEJ_HW_KEY, &hacc_iv(), data)
+}
+
+/// `seccfg`-named alias of [`sej_hw_encrypt`] (V2).
+pub fn sej_sec_cfg_hw_encrypt(data: &[u8]) -> Result<Vec<u8>> {
+    sej_hw_encrypt(data)
+}
+
+/// `seccfg`-named alias of [`sej_hw_decrypt`] (V2).
+pub fn sej_sec_cfg_hw_decrypt(data: &[u8]) -> Result<Vec<u8>> {
+    sej_hw_decrypt(data)
+}
+
+/// `seccfg`-named alias of [`sej_hw_v3_encrypt`] (V3/V4 share the same pure algorithm;
+/// `legacy` is accepted for call-site compatibility).
+pub fn sej_sec_cfg_hw_v3_encrypt(data: &[u8], legacy: bool) -> Result<Vec<u8>> {
+    let _ = legacy;
+    sej_hw_v3_encrypt(data)
+}
+
+/// `seccfg`-named alias of [`sej_hw_v3_decrypt`] (V3/V4 share the same pure algorithm;
+/// `legacy` is accepted for call-site compatibility).
+pub fn sej_sec_cfg_hw_v3_decrypt(data: &[u8], legacy: bool) -> Result<Vec<u8>> {
+    let _ = legacy;
+    sej_hw_v3_decrypt(data)
 }
 
 /// Software-mode AES-256-CBC encryption with an explicit 32-byte key.
@@ -150,6 +244,48 @@ mod tests {
             let ct = sej_sec_cfg_sw_encrypt_with_key(&pt, &key).unwrap();
             assert_ne!(ct, pt);
             assert_eq!(sej_sec_cfg_sw_decrypt_with_key(&ct, &key).unwrap(), pt);
+        }
+        assert_eq!(
+            sej_sw_encrypt(b"0123456789abcdef").unwrap(),
+            sej_sec_cfg_sw_encrypt(b"0123456789abcdef").unwrap()
+        );
+    }
+
+    #[test]
+    fn hw_v2_and_v3_roundtrip_and_separation() {
+        for len in [16, 32, 48, 64, 160] {
+            let pt = patterned(len);
+            let ct2 = sej_hw_encrypt(&pt).unwrap();
+            assert_eq!(ct2.len(), pt.len());
+            assert_ne!(ct2, pt);
+            assert_eq!(sej_hw_decrypt(&ct2).unwrap(), pt);
+            assert_eq!(sej_sec_cfg_hw_encrypt(&pt).unwrap(), ct2);
+
+            let ct3 = sej_hw_v3_encrypt(&pt).unwrap();
+            assert_eq!(ct3.len(), pt.len());
+            assert_ne!(ct3, pt);
+            assert_eq!(sej_hw_v3_decrypt(&ct3).unwrap(), pt);
+            assert_eq!(sej_sec_cfg_hw_v3_encrypt(&pt, true).unwrap(), ct3);
+            assert_eq!(sej_sec_cfg_hw_v3_decrypt(&ct3, false).unwrap(), pt);
+            // V2 applies the extra G_HACC_CFG_1 XOR, so its ciphertext differs from V3.
+            assert_ne!(ct2, ct3);
+        }
+        // zero padding on short input for V2/V3 encryption
+        let ct = sej_hw_v3_encrypt(b"abc").unwrap();
+        assert_eq!(ct.len(), 16);
+        let pt = sej_hw_v3_decrypt(&ct).unwrap();
+        assert_eq!(&pt[..3], b"abc");
+        assert!(pt[3..].iter().all(|&b| b == 0));
+        // non-block-aligned decrypt rejected
+        for len in [1, 15, 17, 31] {
+            assert_eq!(
+                sej_hw_decrypt(&vec![0u8; len]).unwrap_err().error_kind(),
+                ErrorKind::Length
+            );
+            assert_eq!(
+                sej_hw_v3_decrypt(&vec![0u8; len]).unwrap_err().error_kind(),
+                ErrorKind::Length
+            );
         }
     }
 }

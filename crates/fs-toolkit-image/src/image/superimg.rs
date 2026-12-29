@@ -10,6 +10,8 @@
 //! consistent with the behavior of mtkclient-rs fs_shell's LpTranslator.
 
 use super::sha256;
+
+pub use super::superimg_ops::pack_partitions;
 use fs_toolkit_base::error::{Error, Result};
 use fs_toolkit_base::io::RandomRead;
 
