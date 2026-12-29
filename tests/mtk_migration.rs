@@ -478,3 +478,141 @@ fn ext4_format_and_fs_collection_roundtrip() {
     let lj = String::from_utf8(c.inspect_userdata(&img).unwrap()).unwrap();
     assert!(lj.contains("\"kind\":\"ext4\""));
 }
+
+#[test]
+fn xts_io_wraps_ext4_and_callback() {
+    let key: Vec<u8> = (0..64u8).collect();
+    let ext4 = format_empty(4 * 1024 * 1024).unwrap();
+    assert!(ext4.len().is_multiple_of(512));
+    let mut ct = ext4.clone();
+    for s in 0..ct.len() / 512 {
+        fs_toolkit::crypto::xts::encrypt_sector(&key, s as u64, &mut ct[s * 512..(s + 1) * 512])
+            .unwrap();
+    }
+    assert_ne!(ct, ext4);
+    let mut r =
+        fs_toolkit::crypto::xts_io::XtsBlockReader::new(MemImage::new(ct.clone()), &key, 512, 0)
+            .unwrap();
+    assert_eq!(r.read(0, 512).unwrap(), ext4[..512]);
+    let mut reader = Ext4Reader::open(&mut r).unwrap();
+    assert_eq!(reader.inode(2).unwrap().mode, 0x41ED);
+    assert_eq!(reader.read_logical_block(2, 0).unwrap()[8], b'.');
+    assert_eq!(reader.resolve_path("/").unwrap(), 2);
+
+    // CallbackReader path with an unaligned range
+    let size = ct.len() as u64;
+    let src = ct.clone();
+    let mut r = fs_toolkit::crypto::xts_io::XtsBlockReader::from_callback(
+        size,
+        move |off, len| {
+            let a = off as usize;
+            Ok(src
+                .get(a..a + len)
+                .ok_or_else(|| fs_toolkit::Error::msg("out of range"))?
+                .to_vec())
+        },
+        &key,
+        512,
+        0,
+    )
+    .unwrap();
+    assert_eq!(r.read(100, 700).unwrap(), ext4[100..800]);
+    assert_eq!(
+        fs_toolkit::crypto::xts_io::XtsBlockReader::new(MemImage::new(ct), &key[..32], 512, 0)
+            .unwrap_err()
+            .error_kind(),
+        ErrorKind::Length
+    );
+}
+
+#[test]
+fn crypto_sej_software_mode_vectors() {
+    let ct = fs_toolkit::crypto::sej::sej_sec_cfg_sw_encrypt(b"0123456789abcdef").unwrap();
+    let hex: String = ct.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, "db2d71492847d3322e7676dc9b660d3d");
+    assert_eq!(
+        fs_toolkit::crypto::sej::sej_sec_cfg_sw_decrypt(&ct).unwrap(),
+        b"0123456789abcdef"
+    );
+    let mut buf = [0xAAu8; 20];
+    fs_toolkit::crypto::sej::xor_g_hacc_cfg_1(&mut buf);
+    fs_toolkit::crypto::sej::xor_g_hacc_cfg_1(&mut buf);
+    assert_eq!(buf, [0xAAu8; 20]);
+    assert_eq!(
+        fs_toolkit::crypto::sej::sej_sec_cfg_sw_decrypt(&[0u8; 17])
+            .unwrap_err()
+            .error_kind(),
+        ErrorKind::Length
+    );
+}
+
+#[test]
+fn gpt_recompute_crc_repairs_both_crcs() {
+    let mk = |name: &str, first: u64, last: u64| gpt::GptEntry {
+        type_guid: gpt::GUID_LINUX_FS,
+        unique_guid: [0x11; 16],
+        first_lba: first,
+        last_lba: last,
+        attributes: 0,
+        name: name.into(),
+    };
+    let mut img = gpt::build(&[mk("boot_a", 100, 199), mk("system", 200, 399)], 4096, 512).unwrap();
+    let original_entries_crc = u32::from_le_bytes(img[512 + 88..512 + 92].try_into().unwrap());
+    img[512 + 16] ^= 0xFF; // stored header CRC
+    img[512 + 88] ^= 0xFF; // stored entries CRC
+    let bad = gpt::verify(&img).unwrap();
+    assert!(!bad.primary_header_crc_ok && !bad.primary_entries_crc_ok);
+    let report = gpt::recompute_crc(&mut img).unwrap();
+    assert!(report.header_ok() && report.partition_entries_ok());
+    assert_eq!(report.stored_partition_entries_crc32, original_entries_crc);
+    let good = gpt::verify(&img).unwrap();
+    assert!(good.is_valid(), "{:?}", good.errors);
+    assert_eq!(good.crc_report(), report);
+    // idempotent
+    assert_eq!(gpt::recompute_crc(&mut img).unwrap(), report);
+    // bounds errors
+    assert!(gpt::recompute_crc(&mut img[..600]).is_err());
+    assert!(gpt::recompute_crc(&mut [0u8; 512]).is_err());
+}
+
+struct SwSej;
+
+impl mtk::seccfg::SejDecryptor for SwSej {
+    fn decrypt(&mut self, hwtype: &str, ciphertext: &[u8]) -> Option<Vec<u8>> {
+        if hwtype == "SW" {
+            fs_toolkit::crypto::sej::sej_sec_cfg_sw_decrypt(ciphertext).ok()
+        } else {
+            None
+        }
+    }
+}
+
+#[test]
+fn seccfg_v3_header_constructors_roundtrip() {
+    let plain = mtk::seccfg::build_v3_plain(
+        &mtk::seccfg::PlainMarker::Img.bytes(),
+        &[mtk::seccfg::ImgInfo::new("boot", &[0x2000]).unwrap()],
+        0x1234,
+        0x4343_4343,
+        0x4444_4444,
+        &[],
+    )
+    .unwrap();
+    let enc = fs_toolkit::crypto::sej::sej_sec_cfg_sw_encrypt(&plain).unwrap();
+    let base = mtk::seccfg::SecCfgV3Header::new(3, 0x0100_0000, 0x200, 0);
+    let header = base.with_payload(0x07F2_0000, enc).unwrap();
+    assert_eq!(
+        header.seccfg_size as usize,
+        0x2C + header.encrypted.len() + 4
+    );
+    let img = mtk::seccfg::build_v3_image(&header, &header.encrypted).unwrap();
+    let parsed = mtk::seccfg::SecCfgV3Header::parse(&img).unwrap();
+    assert_eq!(parsed.seccfg_enc_len, 0x07F2_0000);
+    assert_eq!(parsed.page_size, 0x200);
+    let mut dec = SwSej;
+    let info = mtk::seccfg::inspect_with(&img, &mut dec).unwrap();
+    assert_eq!(info.hwtype, "SW");
+    assert_eq!(info.lock_state, mtk::seccfg::LockState::Unlocked);
+    assert_eq!(info.siu_status, Some(0x1234));
+    assert_eq!(info.imginfo[1].name, "boot");
+}

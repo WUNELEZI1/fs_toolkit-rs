@@ -569,6 +569,101 @@ pub fn verify(data: &[u8]) -> Result<GptValidation> {
     })
 }
 
+/// Recompute the primary GPT partition-entry CRC32 and header CRC32 in place.
+///
+/// The sector size (512 or 4096) is detected from the `EFI PART` magic at LBA1. The
+/// partition-entry array is located through the header's entry count/size and
+/// `partition_entry_lba`; its CRC32 is written at header offset 88, then the header CRC field
+/// (offset 16) is zeroed, the header CRC32 is computed over `header_size` bytes and written back.
+///
+/// Returns a report whose stored and calculated values are equal on success. Fails with
+/// `ErrorKind::Length` when the header or entry array lies outside `data`, and
+/// `ErrorKind::BadMagic` / `ErrorKind::Invalid` for a missing header or malformed geometry.
+pub fn recompute_crc(data: &mut [u8]) -> Result<GptCrcReport> {
+    let sector_size = detect_sector_size(data)?;
+    let ss = sector_size as usize;
+    let hdr_off = ss;
+    if data.len() < hdr_off + HEADER_SIZE as usize {
+        return Err(Error::kind(
+            "GPT header truncated",
+            fs_toolkit_base::error::ErrorKind::Length,
+        ));
+    }
+    if &data[hdr_off..hdr_off + 8] != GPT_MAGIC {
+        return Err(Error::kind(
+            "GPT header magic mismatch",
+            fs_toolkit_base::error::ErrorKind::BadMagic,
+        ));
+    }
+    let header_size = u32le(data, hdr_off + 12) as usize;
+    if header_size < HEADER_SIZE as usize || header_size > ss {
+        return Err(Error::kind(
+            format!("GPT header_size {header_size} invalid for sector size {ss}"),
+            fs_toolkit_base::error::ErrorKind::Invalid,
+        ));
+    }
+    let table_lba = u64le(data, hdr_off + 72);
+    let num_entries = u32le(data, hdr_off + 80);
+    let entry_size = u32le(data, hdr_off + 84);
+    if entry_size < ENTRY_SIZE {
+        return Err(Error::kind(
+            format!("GPT entry size too small: {entry_size}"),
+            fs_toolkit_base::error::ErrorKind::Invalid,
+        ));
+    }
+    if num_entries == 0 {
+        return Err(Error::kind(
+            "GPT partition entry count is zero",
+            fs_toolkit_base::error::ErrorKind::Invalid,
+        ));
+    }
+    let table_off = table_lba
+        .checked_mul(sector_size)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| {
+            Error::kind(
+                "GPT partition table offset overflow",
+                fs_toolkit_base::error::ErrorKind::Length,
+            )
+        })?;
+    let table_bytes = (num_entries as usize)
+        .checked_mul(entry_size as usize)
+        .ok_or_else(|| {
+            Error::kind(
+                "GPT partition table size overflow",
+                fs_toolkit_base::error::ErrorKind::Length,
+            )
+        })?;
+    let table_end = table_off.checked_add(table_bytes).ok_or_else(|| {
+        Error::kind(
+            "GPT partition table range overflow",
+            fs_toolkit_base::error::ErrorKind::Length,
+        )
+    })?;
+    if table_end > data.len() {
+        return Err(Error::kind(
+            format!(
+                "GPT partition table out of bounds: end={table_end}, data length={}",
+                data.len()
+            ),
+            fs_toolkit_base::error::ErrorKind::Length,
+        ));
+    }
+
+    let entries_crc = crc32_bytes(&data[table_off..table_end]);
+    data[hdr_off + 88..hdr_off + 92].copy_from_slice(&entries_crc.to_le_bytes());
+    data[hdr_off + 16..hdr_off + 20].fill(0);
+    let header_crc = crc32_bytes(&data[hdr_off..hdr_off + header_size]);
+    data[hdr_off + 16..hdr_off + 20].copy_from_slice(&header_crc.to_le_bytes());
+
+    Ok(GptCrcReport {
+        stored_header_crc32: header_crc,
+        calculated_header_crc32: header_crc,
+        stored_partition_entries_crc32: entries_crc,
+        calculated_partition_entries_crc32: entries_crc,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // MTK SP Flash Tool scatter generation
 // ---------------------------------------------------------------------------

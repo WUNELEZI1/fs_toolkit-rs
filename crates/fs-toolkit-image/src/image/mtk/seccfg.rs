@@ -556,6 +556,57 @@ impl SecCfgV3Header {
             encrypted,
         })
     }
+
+    /// Build a canonical V3 header from the layout parameters.
+    ///
+    /// `info_header`, `magic` and `endflag` receive the standard constants, `seccfg_enc_offset`
+    /// and the software-lock flags are zero, and no payload is attached yet. `seccfg_size` stays
+    /// 0 until a payload is attached with [`SecCfgV3Header::with_payload`] or written by
+    /// [`build_v3_image`].
+    pub fn new(seccfg_ver: u32, enc_len: u32, page_size: u16, page_count: u32) -> Self {
+        Self {
+            info_header: SECCFG_V3_INFO_HEADER,
+            magic: SECCFG_V3_MAGIC,
+            seccfg_ver,
+            seccfg_size: 0,
+            seccfg_enc_offset: 0,
+            seccfg_enc_len: enc_len,
+            sw_sec_lock_try: 0,
+            sw_sec_lock_done: 0,
+            page_size,
+            page_count,
+            endflag: SECCFG_ENDFLAG,
+            encrypted: Vec::new(),
+        }
+    }
+
+    /// Derive a header for a rewritten image, keeping the device layout fields.
+    ///
+    /// `seccfg_ver`, `seccfg_enc_offset`, both software-lock flags and the page geometry are
+    /// copied from `self`; `seccfg_enc_len` is replaced by `enc_len`, `encrypted` by the new body
+    /// and `seccfg_size` is recomputed as `0x2C + encrypted.len() + 4`.
+    pub fn with_payload(&self, enc_len: u32, encrypted: Vec<u8>) -> Result<Self> {
+        if encrypted.is_empty() {
+            return Err(Error::kind(
+                "seccfg V3 encrypted body is empty",
+                ErrorKind::Length,
+            ));
+        }
+        let body_len = u32::try_from(encrypted.len())
+            .map_err(|_| Error::kind("seccfg V3 body too large", ErrorKind::Length))?;
+        let size = 0x2Cu32
+            .checked_add(body_len)
+            .and_then(|v| v.checked_add(4))
+            .ok_or_else(|| Error::kind("seccfg V3 size overflow", ErrorKind::Length))?;
+        if size as usize > MAX_SECCFG_SIZE {
+            return Err(Error::kind("seccfg V3 image too large", ErrorKind::Length));
+        }
+        let mut header = self.clone();
+        header.seccfg_enc_len = enc_len;
+        header.seccfg_size = size;
+        header.encrypted = encrypted;
+        Ok(header)
+    }
 }
 
 /// Parsed V3 seccfg: header + optional decrypted plaintext.
@@ -1023,20 +1074,7 @@ mod tests {
         assert_eq!(plain[..4], *b"IIII");
 
         // V3 image around the encrypted body
-        let header = SecCfgV3Header {
-            info_header: SECCFG_V3_INFO_HEADER,
-            magic: SECCFG_V3_MAGIC,
-            seccfg_ver: 3,
-            seccfg_size: 0,
-            seccfg_enc_offset: 0,
-            seccfg_enc_len: 0x0100_0000,
-            sw_sec_lock_try: 0,
-            sw_sec_lock_done: 0,
-            page_size: 0x200,
-            page_count: 0,
-            endflag: SECCFG_ENDFLAG,
-            encrypted: Vec::new(),
-        };
+        let header = SecCfgV3Header::new(3, 0x0100_0000, 0x200, 0);
         let img = build_v3_image(&header, b"ciphertext-v3").unwrap();
         assert!(img.len().is_multiple_of(0x200));
         // parse without decryptor: header only, plain None
@@ -1086,5 +1124,50 @@ mod tests {
         let endflag_off = 0x2C + b"ciphertext-v3".len();
         bad[endflag_off] ^= 0xFF;
         assert!(SecCfgV3Header::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn v3_header_constructors_and_with_payload() {
+        let base = SecCfgV3Header::new(3, 0x0100_0000, 0x200, 7);
+        assert_eq!(base.info_header, SECCFG_V3_INFO_HEADER);
+        assert_eq!(base.magic, SECCFG_V3_MAGIC);
+        assert_eq!(base.endflag, SECCFG_ENDFLAG);
+        assert_eq!(base.seccfg_ver, 3);
+        assert_eq!(base.seccfg_enc_offset, 0);
+        assert_eq!(base.sw_sec_lock_try, 0);
+        assert_eq!(base.sw_sec_lock_done, 0);
+        assert_eq!(base.page_size, 0x200);
+        assert_eq!(base.page_count, 7);
+        assert_eq!(base.seccfg_size, 0);
+        assert!(base.encrypted.is_empty());
+
+        let first = build_v3_image(&base, b"ciphertext-v3").unwrap();
+        let parsed = SecCfgV3Header::parse(&first).unwrap();
+        assert_eq!(
+            parsed.seccfg_size as usize,
+            0x2C + b"ciphertext-v3".len() + 4
+        );
+
+        let next = parsed.with_payload(0x07F2_0000, vec![0x5A; 0x30]).unwrap();
+        assert_eq!(next.seccfg_ver, parsed.seccfg_ver);
+        assert_eq!(next.seccfg_enc_offset, parsed.seccfg_enc_offset);
+        assert_eq!(next.sw_sec_lock_try, parsed.sw_sec_lock_try);
+        assert_eq!(next.sw_sec_lock_done, parsed.sw_sec_lock_done);
+        assert_eq!(next.page_size, parsed.page_size);
+        assert_eq!(next.page_count, parsed.page_count);
+        assert_eq!(next.seccfg_enc_len, 0x07F2_0000);
+        assert_eq!(next.seccfg_size, 0x2C + 0x30 + 4);
+        assert_eq!(next.encrypted, vec![0x5A; 0x30]);
+
+        let rebuilt = build_v3_image(&next, &next.encrypted).unwrap();
+        let again = SecCfgV3Header::parse(&rebuilt).unwrap();
+        assert_eq!(again.seccfg_size, next.seccfg_size);
+        assert_eq!(again.seccfg_enc_len, 0x07F2_0000);
+        assert_eq!(again.page_count, 7);
+        assert_eq!(again.encrypted, vec![0x5A; 0x30]);
+        assert_eq!(
+            parsed.with_payload(0, Vec::new()).unwrap_err().error_kind(),
+            ErrorKind::Length
+        );
     }
 }

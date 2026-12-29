@@ -15,8 +15,10 @@ pub mod kdf;
 pub mod layout;
 pub mod metadata;
 pub mod rsa;
+pub mod sej;
 pub mod siphash;
 pub mod xts;
+pub mod xts_io;
 
 pub use fscrypt_policy::{
     FLAG_DIRECT_KEY, FLAG_IV_INO_LBLK_32, FLAG_IV_INO_LBLK_64, FLAG_PAD_MASK, FSCRYPT_XATTR_INDEX,

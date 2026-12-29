@@ -40,8 +40,8 @@ pub mod prelude {
         parse_keymaster_blob, parse_stretching,
     };
     pub use crate::crypto::{
-        aes, cts, fscrypt, fscrypt_io, fscrypt_policy, fstab, gcm, kdf, layout, metadata, rsa,
-        siphash, xts,
+        aes, cts, fscrypt, fscrypt_io, fscrypt_policy, fstab, gcm, kdf, layout, metadata, rsa, sej,
+        siphash, xts, xts_io,
     };
     pub use crate::{
         Aes, Sha256, Sha512, SipHasher24, cbc_decrypt, cbc_encrypt, ctr_crypt, ecb_decrypt,

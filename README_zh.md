@@ -60,13 +60,13 @@ erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、
 | 模块 | 能力 |
 |---|---|
 | `sparse` | Android sparse 解析 / 展开（`expand_to(writer)` 流式展开并校验 CRC），chunk 0xCAC1 RAW / 0xCAC2 FILL / 0xCAC3 DON'T_CARE / CRC32 |
-| `gpt` | GPT 分区表解析，列出分区 / GUID；`verify` 校验报告（protective MBR、主/备 GPT 头与分区表 CRC32 **存储值/计算值**、分区边界）；`scatter` 生成（`ScatterFile`/`ScatterLayout` → MTK SP Flash Tool YAML，含 preloader 与物理/逻辑布局） |
+| `gpt` | GPT 分区表解析，列出分区 / GUID；`verify` 校验报告（protective MBR、主/备 GPT 头与分区表 CRC32 **存储值/计算值**、分区边界）；`recompute_crc(data)` 原地重算主 GPT 头/分区表 CRC；`scatter` 生成（`ScatterFile`/`ScatterLayout` → MTK SP Flash Tool YAML，含 preloader 与物理/逻辑布局） |
 | `superimg` | 完整 `SuperMetadata` 解析（geometry/header/分区/区间含 target type 与 source/组/块设备）、写侧、`LpTranslator`（`identity`/`logical_to_abs`/`translate_range`/`map_range` 支持 ZERO 区间）、`LpImage<R>` `RandomRead` 适配器、`unpack_partition` / `pack_partition`（越界返回 `ErrorKind::Length`）、`resolve_slot_name`（GPT/LP A/B slot） |
 | `bootimg` | boot / recovery v0–v4 与 init_boot v4 完整头；显式 `pack_from_parts(&BootHeader, BootParts, PackOptions)`（压缩格式、保留/丢弃 v4 signature、header_size/id/reserved 策略、输出大小上限、尾部页填充裁剪）；`ramdisk_cpio_bytes` 统一提取（压缩或原始 CPIO）；解包 / 打包；ramdisk 重压 gzip / lz4-frame / lz4-legacy / xz / zstd / raw |
 | `vboot` | vendor_boot v3/v4 解析；解包 / 打包；v4 片段级 `VendorRamdiskFragment`（解压 → CPIO 编辑 → 原格式重压）、`build_vendor_ramdisk_and_table`、`pack_from_parts`；`BootConfig` key/value 解析与增删查；v3 片段 API 明确拒绝 |
 | `avb` / `vbmeta` | `AVB0` 头（256B，全部字段公开含 `required_libavb_version_major`）与 auth/aux 块及子区间严格边界校验；descriptor 遍历（hash / hashtree / property / kernel_cmdline / chain_partition，未知 tag 安全跳过）；`AVBf` 64B footer；原位 `patch_flags`；`disable_verification(image, flags)`、`strip_hash_descriptors(image)`（保留公钥与 property/cmdline/chain）、`synthetic_vbmeta(flags, names)`；AVB 公钥；基于 `crypto::rsa` 的 SHA-256/512 RSA 验签与重签 |
 | `probe` | 纯头部预检 `probe(bytes) -> ImageProbe { kind, header_error, detail }`：sparse / boot / gpt / ext4 / erofs / f2fs / raw；`FsCollection::detect_checked` 复用 |
-| `mtk` | MediaTek 专有解析：`proinfo`（magic 表 + 独立启发式 `scan`）、`seccfg`（V3 头 + 明文评分 + `SejDecryptor` 回调 + V4 解析/锁头构造/签名辅助）、`lk`（MTK 双头链 `0x58881688`/`0x58891689`、cert2 检测、通用 `LkRule` 首命中打补丁）、`preloader`（`MTK_BLOADER_INFO_vNN`、board/project/build_time/镜像名、SHA-256）、`da`（AllInOne / `MTK_DA_v6` / 旧版头 + region 表） |
+| `mtk` | MediaTek 专有解析：`proinfo`（magic 表 + 独立启发式 `scan`）、`seccfg`（V3 头 + `SecCfgV3Header::new`/`with_payload` 重写构造辅助 + 明文评分 + `SejDecryptor` 回调 + V4 解析/锁头构造/签名辅助）、`lk`（MTK 双头链 `0x58881688`/`0x58891689`、cert2 检测、通用 `LkRule` 首命中打补丁）、`preloader`（`MTK_BLOADER_INFO_vNN`、board/project/build_time/镜像名、SHA-256）、`da`（AllInOne / `MTK_DA_v6` / 旧版头 + region 表） |
 | `dtb` / `fdt` | DTB 解析与序列化（FDT v17、FDT_NOP）；节点/属性读写；`/chosen` bootargs 读写与 token 增删；`skip_initramfs` 去除/设置；overlay fragment 读取与 `apply_overlay`（target-path / phandle） |
 | `payload` | OTA `payload.bin` 解析 + 全量/增量分区提取（REPLACE 系列、ZERO/DISCARD、MOVE、SOURCE_COPY、BSDIFF / SOURCE_BSDIFF、PUFFDIFF 等）；全量流式 `extract_to(writer)` 与 `extract_incremental_to(writer)` |
 | `sha256` | 自研 SHA-256（FIPS 180-4），一次性 `digest` + 流式 `Sha256` |
@@ -79,6 +79,7 @@ erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、
 | `lz4` | block / legacy / frame 解压与压缩（frame 64KiB 块 + XXH32 头校验） |
 | `lz4_stream` | 流式 `FrameEncoder` / `FrameDecoder`（push 式、64KiB 块、支持 linked block、解压炸弹防护）；line 兼容 liblz4，经 python-lz4 交叉验证 |
 | `gcm` / `xts` / `cts` | 自研 AES-256-GCM（GHASH/GCTR/常数时间 tag）；AES-256-XTS 原位/扇区接口；AES-256-CBC-CTS（CBC-CS3）+ `cts_decrypt_filename`/`cts_encrypt_filename`（含 padding），OpenSSL 向量 |
+| `xts_io` / `sej` | 扇区对齐的 AES-256-XTS 透明解密 `RandomRead` 适配器（`XtsBlockReader`、`from_callback`，密钥随 drop 擦除），用于 dm-default-key 整盘/分区镜像；SEJ 固定密钥软件 AES-256-CBC（`sej_sec_cfg_sw_encrypt`/`decrypt`）与 `xor_g_hacc_cfg_1` |
 | `fscrypt` / `fscrypt_io` / `metadata` / `fstab` / `layout` | HKDF-SHA512 KDF（context 1..7）、GCM `unwrap_key_blob` 与 `wrapping_key_from_blob`（偏移 0x0d）、per-file/per-mode 密钥、`select_master_key`、IV/`decrypt_content_block`/`decrypt_filename`（IV_INO_LBLK_64/32 走 SipHash；DIRECT_KEY/Adiantum/HCTR2 → `Unsupported`）、metadata key 目录探测、`parse_fstab` → `Triage`、`inspect_userdata` |
 | `gcm` | 自研 AES-256-GCM（GF(2^128) GHASH、GCTR、常数时间 tag 比较），NIST KAT 校验 |
 | `xts` / `cts` | AES-256-XTS 原位/扇区接口；AES-256-CBC-CTS（内核 CBC-CS3）+ `cts_decrypt_filename` / `cts_encrypt_filename`（含 fscrypt padding），OpenSSL CS3 向量 |
