@@ -8,6 +8,9 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
+- Base `Crc32`: `from_crc(crc)` resumes from a finalized checksum (`state = !crc`) and `current()` returns the checksum without consuming the hasher; continuation matches one-shot `crc32(A || B)` across empty, split and multi-chunk inputs.
+- Crypto `rng`: OS CSPRNG only (`BCryptGenRandom` on Windows, `getrandom(2)` with `/dev/urandom` fallback on Unix), `fill` / `bytes` fail closed with no time/PID/PRNG fallback, zero-length fast path and non-panicking allocation errors.
+- Crypto `x25519`: RFC 7748 X25519 (`clamp_scalar`, `public_key`, `x25519`, `diffie_hellman`, `SecretKey`) with constant-time montgomery ladder/cswap, masked peer high bit, all-zero shared secret rejection (`ErrorKind::Invalid`), and `SecretKey` wiping on drop; RFC §5.2/§6.1 and 1000-iteration vectors tested.
 - LZ4 frames: `compress::lz4_stream` `FrameDecoder` verifies frame header/block/content XXH32 checksums, BD block sizes, content size and supports linked blocks plus `with_max_output` / `set_max_output` output caps; `compress::lz4` `compress_frame` / `decompress_frame` now delegate to the streaming codec, and `compress::xxhash::Xxh32` provides streaming XXH32. Cross-implementation fixtures generated with an independent LZ4 encoder are covered by tests.
 - ext4: `fs::ext4::create_minimal_ext4(partition_size)` builds the fixed size structural prefix (`EXT4_FORMAT_PREFIX_SIZE`) for arbitrarily large partitions, with 128 MB / 238 GB and sparse-wrapping tests.
 - AVB: `image::avb::set_disable_flags(image, disable_verity, disable_verification)` patches the big-endian flags word at offset 120; `image::avb::trim_footer(image)` trims an `AVBf` footer to its big-endian `original_image_size` with bounds/magic validation.

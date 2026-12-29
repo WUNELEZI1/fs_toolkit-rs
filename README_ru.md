@@ -19,8 +19,8 @@
 
 | crate | Назначение |
 |---|---|
-| `fs-toolkit-base` | ошибки, IO, traits, CRC-32, константное время, `SecretBuf` |
-| `fs-toolkit-crypto` | SHA-256/512, HMAC, HKDF-SHA256/512, PBKDF2, SipHash-2-4, AES (+GCM/XTS/CTS-CS3), RSA, полный стек fscrypt (policy/KDF/unwrap/IV/metadata/fstab/layout) |
+| `fs-toolkit-base` | ошибки, IO, traits, CRC-32 (+`from_crc`/`current`), константное время, `SecretBuf` |
+| `fs-toolkit-crypto` | SHA-256/512, HMAC, HKDF-SHA256/512, PBKDF2, SipHash-2-4, AES (+GCM/XTS/CTS-CS3), RSA, X25519, OS CSPRNG, полный стек fscrypt (policy/KDF/unwrap/IV/metadata/fstab/layout) |
 | `fs-toolkit-archive` | LZ4 (включая потоковый), DEFLATE/gzip/zlib (включая потоковый inflate), bzip2, xz, zstd, cpio (редактор), tar, zip (потоковое чтение + безопасная распаковка) |
 | `fs-toolkit-image` | `probe`, sparse, GPT (+scatter), super/LP (+`LpImage`/unpack/pack), bootimg, vendor_boot, AVB/vbmeta, payload, DTB/FDT, Zucchini, LZ4DIFF, MTK (`proinfo`/`seccfg`/`lk`/`preloader`/`da`) |
 | `fs-toolkit-fs` | ext4 (+потоковый `format_empty`, `create_minimal_ext4`), f2fs, erofs, FAT12/16/32, разбор layout userdata |
@@ -82,6 +82,7 @@ READ-часть erofs реализует компактный индекс в с
 | `xz` | декодирование + кодирование (LZMA2 range encoder / LZ77 hash chain / полный контейнер) |
 | `xxhash` | XXH64 + XXH32 + потоковый `Xxh32`; Content_Checksum для zstd, контрольные суммы LZ4 frame |
 | `crc32c` | CRC32C |
+| `rng` / `x25519` | только OS CSPRNG (`BCryptGenRandom` / `getrandom(2)` / `/dev/urandom`, fail-closed, `fill`/`bytes`); RFC 7748 X25519 (`clamp_scalar`, `public_key`, `x25519`, `diffie_hellman` отклоняет нулевой общий ключ, `SecretKey` затирается при drop) |
 | `cpio` | newc 070701 / 070702 (CRC); сохраняющая пересборка (inode и дедупликация данных жёстких ссылок); `CpioEditor` (`add_file`/`replace_file`/`replace_entry`/`remove`/`mkdir`/`add_symlink`, нормализация путей с отказом для absolute/`..`/дубликатов/конфликтов, идемпотентные `append_text_once`/`replace_text`) |
 | `zip` | парсинг Central Directory, извлечение `payload.bin` из OTA zip; потоковые `open_entry_reader` / `copy_entry_to` (Stored/Deflate — настоящий поток, проверка размера/CRC); `safe_extract` (защита от traversal, дубликатов, symlink-побега, CRC и лимитов размера) |
 | `rsa` | проверка подписи PKCS#1 v1.5 SHA-256, парсинг X.509 SPKI / сертификатов DER, модульная экспоненция |

@@ -39,6 +39,10 @@ pub mod prelude {
         MetadataKeyInfo, analyze_metadata_keys, inspect_metadata_key_dir, parse_encrypted_key,
         parse_keymaster_blob, parse_stretching,
     };
+    pub use crate::crypto::rng::{self, bytes as random_bytes, fill as random_fill};
+    pub use crate::crypto::x25519::{
+        self, SecretKey as X25519SecretKey, clamp_scalar, diffie_hellman, public_key, x25519,
+    };
     pub use crate::crypto::{
         aes, cts, fscrypt, fscrypt_io, fscrypt_policy, fstab, gcm, kdf, layout, metadata, rsa, sej,
         siphash, xts, xts_io,

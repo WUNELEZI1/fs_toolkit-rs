@@ -19,8 +19,8 @@
 
 | crate | 职责 |
 |---|---|
-| `fs-toolkit-base` | 错误、随机读 IO（`FileImage`、`MemImage`、`CallbackReader`）、traits、CRC-32、常数时间原语、`SecretBuf` |
-| `fs-toolkit-crypto` | SHA-256/512、HMAC、HKDF-SHA256/512、PBKDF2、SipHash-2-4、常数时间 AES（含 GCM/XTS/CTS-CS3）、RSA、完整 fscrypt 栈（policy/KDF/unwrap/IV/metadata/fstab/layout） |
+| `fs-toolkit-base` | 错误、随机读 IO（`FileImage`、`MemImage`、`CallbackReader`）、traits、CRC-32（含 `from_crc`/`current` 续算）、常数时间原语、`SecretBuf` |
+| `fs-toolkit-crypto` | SHA-256/512、HMAC、HKDF-SHA256/512、PBKDF2、SipHash-2-4、常数时间 AES（含 GCM/XTS/CTS-CS3）、RSA、X25519、OS CSPRNG、完整 fscrypt 栈（policy/KDF/unwrap/IV/metadata/fstab/layout） |
 | `fs-toolkit-archive` | LZ4（含流式 frame）、DEFLATE/gzip/zlib（含流式 inflate）、bzip2、xz、zstd、cpio（编辑层）、tar、zip（流式 + 安全解包） |
 | `fs-toolkit-image` | `probe`、sparse、GPT（含 scatter）、super/LP（含 `LpImage`/unpack/pack）、bootimg、vendor_boot、AVB/vbmeta、OTA payload、DTB/FDT、Zucchini、LZ4DIFF、MTK（`proinfo`/`seccfg`/`lk`/`preloader`/`da`） |
 | `fs-toolkit-fs` | ext4（含流式 `format_empty`）、f2fs、erofs、FAT12/16/32、userdata 布局探测 |
@@ -91,6 +91,7 @@ erofs 压缩读侧覆盖内核 `zmap.c` 风格 compact index、`big pcluster`、
 | `xz` | xz 解压 + 压缩（LZMA2 range encoder / LZ77 hash chain / 完整容器，Python `lzma` 严格校验） |
 | `xxhash` | XXH64 + XXH32 + 流式 `Xxh32`；zstd Content_Checksum、LZ4 帧头/块/内容校验 |
 | `crc32c` | CRC32C |
+| `rng` / `x25519` | 仅 OS CSPRNG 适配（`BCryptGenRandom` / `getrandom(2)` / `/dev/urandom`，fail-closed，`fill`/`bytes`）；RFC 7748 X25519（`clamp_scalar`、`public_key`、`x25519`、`diffie_hellman` 拒绝全零共享密钥、`SecretKey` drop 清零） |
 | `cpio` | newc 070701 / 070702(CRC)；保真重写（保留 inode 号、硬链接数据去重）；`CpioEditor`（`add_file`/`replace_file`/`replace_entry`/`remove`/`mkdir`/`add_symlink`，路径规范化拒绝绝对路径/`..`/重复/冲突，幂等 `append_text_once`/`replace_text`） |
 | `zip` | Central Directory 解析，OTA zip 内 `payload.bin` 提取；流式 `open_entry_reader` / `copy_entry_to`（Stored/Deflate 真流式，带大小与 CRC 校验）；`safe_extract` 安全解包（拒绝路径穿越、重复/冲突、symlink 逃逸，限制 CRC/大小） |
 | `brotli` | 纯 Rust RFC 7932 Brotli 解码器（WBITS 10..=24、上下文模型、122,784 字节静态字典） |

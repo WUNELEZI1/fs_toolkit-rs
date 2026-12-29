@@ -17,8 +17,8 @@ English · [简体中文](README_zh.md) · [Русский](README_ru.md)
 
 | Crate | Scope |
 |---|---|
-| `fs-toolkit-base` | error, random-read IO (`FileImage`, `MemImage`, `CallbackReader`), traits, CRC-32, constant-time primitives, `SecretBuf` |
-| `fs-toolkit-crypto` | SHA-256/512, HMAC, HKDF-SHA256/512, PBKDF2, SipHash-2-4, constant-time AES (+GCM/XTS/CTS-CS3), RSA, full fscrypt stack (policy/KDF/unwrap/IV/metadata/fstab/layout) |
+| `fs-toolkit-base` | error, random-read IO (`FileImage`, `MemImage`, `CallbackReader`), traits, CRC-32 (incl. `from_crc`/`current` continuation), constant-time primitives, `SecretBuf` |
+| `fs-toolkit-crypto` | SHA-256/512, HMAC, HKDF-SHA256/512, PBKDF2, SipHash-2-4, constant-time AES (+GCM/XTS/CTS-CS3), RSA, X25519, OS CSPRNG, full fscrypt stack (policy/KDF/unwrap/IV/metadata/fstab/layout) |
 | `fs-toolkit-archive` | LZ4 (incl. streaming), DEFLATE/gzip/zlib (incl. streaming inflate), bzip2, xz (BCJ/Delta), zstd, Brotli decoder, cpio (editor), tar, zip (streaming + safe extract) |
 | `fs-toolkit-image` | `probe`, sparse, GPT (+scatter), super/LP (+`LpImage`/unpack/pack), bootimg, vendor_boot, AVB/vbmeta, OTA payload, DTB/FDT, Zucchini, LZ4DIFF, MTK (`proinfo`/`seccfg`/`lk`/`preloader`/`da`) |
 | `fs-toolkit-fs` | ext4 (+`format_empty` streaming, `create_minimal_ext4`), f2fs, erofs, FAT12/16/32, userdata layout inspection |
@@ -89,6 +89,7 @@ The erofs reader implements kernel `zmap.c`-style compact indexing, big pcluster
 | `xz` | xz decode + encode (LZMA2, BCJ x86/ARM/ARMThumb/ARM64/PowerPC/IA64/SPARC/RISC-V and Delta filters, verified against Python `lzma`) |
 | `xxhash` | XXH64 + XXH32 + streaming `Xxh32`; zstd Content_Checksum, LZ4 frame header/block/content checksums |
 | `crc32c` | CRC32C |
+| `rng` / `x25519` | OS CSPRNG adapter only (`BCryptGenRandom` / `getrandom(2)` / `/dev/urandom`, fail-closed, `fill`/`bytes`); RFC 7748 X25519 (`clamp_scalar`, `public_key`, `x25519`, `diffie_hellman` rejects all-zero shared secrets, `SecretKey` zeroizes on drop) |
 | `cpio` | newc 070701 / 070702 (CRC); fidelity-preserving rewrite (inode numbers + hard-link data dedup); `CpioEditor` (`add_file` / `replace_file` / `replace_entry` / `remove` / `mkdir` / `add_symlink`, path normalization rejecting absolute/`..`/duplicates/conflicts, idempotent `append_text_once` / `replace_text`) |
 | `zip` | Central Directory parse, `payload.bin` extraction from OTA zip; stored / deflate / bzip2 / LZMA / zstd / xz methods; streaming `open_entry_reader` / `copy_entry_to` (Stored & Deflate true streaming, bounded size/CRC checks); `safe_extract` (path traversal, duplicate/conflict, symlink escape, CRC, max size limits) |
 | `brotli` | pure-Rust RFC 7932 Brotli decoder (WBITS 10..=24, context maps, 122,784-byte static dictionary) |

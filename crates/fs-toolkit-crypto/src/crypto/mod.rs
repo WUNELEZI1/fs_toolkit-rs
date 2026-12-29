@@ -14,9 +14,11 @@ pub mod gcm;
 pub mod kdf;
 pub mod layout;
 pub mod metadata;
+pub mod rng;
 pub mod rsa;
 pub mod sej;
 pub mod siphash;
+pub mod x25519;
 pub mod xts;
 pub mod xts_io;
 
