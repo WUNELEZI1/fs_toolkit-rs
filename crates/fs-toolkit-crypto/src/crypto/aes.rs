@@ -170,11 +170,11 @@ impl Aes {
     pub fn encrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
         let mut s = *block;
         add_round_key(&mut s, &self.rk[0]);
-        for r in 1..self.rk.len() - 1 {
+        for rk in &self.rk[1..self.rk.len() - 1] {
             sub_bytes(&mut s, false);
             shift_rows(&mut s, false);
             mix_columns(&mut s, false);
-            add_round_key(&mut s, &self.rk[r]);
+            add_round_key(&mut s, rk);
         }
         let last = self.rk.len() - 1;
         sub_bytes(&mut s, false);

@@ -17,7 +17,6 @@ rust-version = "1.87"
 description = "Zero-dependency, in-house Android filesystem and image read/write/erase toolkit (ext4, f2fs, erofs, sparse, gpt, super, boot, payload, compression)"
 license = "Apache-2.0"
 authors = ["The fs-toolkit contributors"]
-homepage = "https://github.com/WUNELEZI1/fs_toolkit-rs"
 repository = "https://github.com/WUNELEZI1/fs_toolkit-rs"
 readme = "README.md"
 keywords = ["android", "ext4", "f2fs", "erofs", "bootimg"]

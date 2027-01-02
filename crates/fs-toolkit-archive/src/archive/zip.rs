@@ -608,16 +608,23 @@ impl ZipArchive {
                 if target.exists() && opts.overwrite && !target.is_dir() {
                     fs::remove_file(&target)?;
                 }
-                #[cfg(unix)]
-                {
-                    std::os::unix::fs::symlink(&link_target, &target)?;
-                }
-                #[cfg(not(unix))]
-                {
-                    return Err(Error::msg(
-                        "ZIP symlink extraction is unsupported on this platform",
-                    ));
-                }
+                // 两个平台分支都以块尾表达式收尾（而不是 return 语句），
+                // 统一在一处传播错误，避免 cfg(not(unix)) 下后续代码不可达。
+                let create_link = || -> fs_toolkit_base::error::Result<()> {
+                    #[cfg(unix)]
+                    {
+                        std::os::unix::fs::symlink(&link_target, &target)?;
+                        Ok(())
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = &target;
+                        Err(Error::msg(
+                            "ZIP symlink extraction is unsupported on this platform",
+                        ))
+                    }
+                };
+                create_link()?;
                 extracted.push(norm.clone());
                 continue;
             }
